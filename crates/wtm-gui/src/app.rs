@@ -567,6 +567,8 @@ struct UiState {
     skip_version: Option<String>,
     /// "Later" on the update bar: hidden until the next start.
     update_later: bool,
+    /// Tag for which the modal update prompt was already dismissed.
+    update_prompt_dismissed_tag: Option<String>,
     /// "Update now" was clicked (its failure is shown).
     update_started: bool,
     /// Preserve the discovered location for manual recovery after an install error.
@@ -955,6 +957,7 @@ impl Default for UiState {
             check_updates: true,
             skip_version: None,
             update_later: false,
+            update_prompt_dismissed_tag: None,
             update_started: false,
             update_release_page: None,
             last_update_check: None,
@@ -1190,6 +1193,7 @@ impl eframe::App for App {
         // Before the pages: a text field that Esc just left keeps it.
         shortcuts(&ctx, state);
         update_bar(ui, &data, state, &mut service_cmds);
+        update_prompt(&ctx, &data, state, &mut service_cmds);
 
         let window_width = ui.ctx().content_rect().width();
         let inspector = state.tab == Tab::Processes
@@ -1865,6 +1869,7 @@ impl eframe::App for App {
                             crate::about::Asked::ShowUpdate => {
                                 state.update_later = false;
                                 state.skip_version = None;
+                                state.update_prompt_dismissed_tag = None;
                             }
                             crate::about::Asked::SupportBundle => {
                                 state.support_bundle = Some(Default::default());
@@ -2657,7 +2662,76 @@ impl App {
 }
 
 /// How often Housecat TaskMan asks GitHub for a newer release.
-const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Modal prompt asking the user whether to install a newly detected release.
+fn update_prompt(
+    ctx: &egui::Context,
+    data: &Data,
+    state: &mut UiState,
+    commands: &mut Vec<UiCommand>,
+) {
+    use crate::backend::UpdateState;
+    let release = match &data.update {
+        UpdateState::Available(r)
+            if !state.update_later
+                && state.skip_version.as_deref() != Some(&r.tag)
+                && state.update_prompt_dismissed_tag.as_deref() != Some(&r.tag) =>
+        {
+            r
+        }
+        _ => return,
+    };
+    egui::Window::new("Update Available")
+        .id(egui::Id::unique("update_prompt_dialog"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(420.0, 0.0))
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "A new version of Housecat TaskMan ({}) is ready.",
+                    release.version_text(),
+                ))
+                .strong(),
+            );
+            ui.weak(format!("Current version: {}", env!("CARGO_PKG_VERSION")));
+            ui.add_space(6.0);
+            if data.installable && release.msi.is_some() {
+                ui.label(
+                    "Would you like to download and install this update now? Housecat TaskMan will verify the installer, update automatically, and restart.",
+                );
+            } else {
+                ui.label(
+                    "Would you like to open the GitHub release page to download the new version?",
+                );
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if data.installable && release.msi.is_some() {
+                    if ui
+                        .button(
+                            RichText::new("Install now")
+                                .strong()
+                                .color(crate::theme::text_color(ui, GOOD)),
+                        )
+                        .clicked()
+                    {
+                        commands.push(UiCommand::InstallUpdate(release.clone()));
+                        state.update_started = true;
+                        state.update_prompt_dismissed_tag = Some(release.tag.clone());
+                    }
+                } else {
+                    ui.hyperlink_to("Open release page", &release.page);
+                }
+                if ui.button("Not now").clicked() {
+                    state.update_prompt_dismissed_tag = Some(release.tag.clone());
+                }
+            });
+        });
+}
 
 /// A bar above everything when a newer release is out (or being installed).
 fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<UiCommand>) {
@@ -2914,7 +2988,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             ui,
             crate::theme::icon::SYNC,
             crate::i18n::tr("Check for updates automatically"),
-            crate::i18n::tr("Asks GitHub for a newer release at start and twice a day"),
+            "Checks GitHub for a newer release at start and every 5 minutes",
             &mut state.check_updates,
         );
         let mut on = *state
@@ -9942,6 +10016,51 @@ o-such-folder",
         h.state().backend.data().update = UpdateState::Checking;
         h.run_steps(2);
         assert!(h.query_by_label("Checking for updates…").is_some());
+    }
+
+    #[test]
+    fn update_prompt_checks_every_five_minutes_and_installs_on_confirm() {
+        use crate::backend::UpdateState;
+        assert_eq!(UPDATE_CHECK_EVERY, Duration::from_secs(5 * 60));
+        assert_eq!(
+            wtm_core::update::LATEST_URL,
+            "https://api.github.com/repos/bellja96/housecat-taskman/releases/latest"
+        );
+        let release = wtm_core::update::Release {
+            version: (99, 2, 0),
+            tag: "v99.2.0".into(),
+            page: "https://github.com/bellja96/housecat-taskman/releases/tag/v99.2.0".into(),
+            msi: Some((
+                "https://github.com/bellja96/housecat-taskman/releases/download/v99.2.0/HousecatTaskMan-99.2.0-x64.msi".into(),
+                "https://github.com/bellja96/housecat-taskman/releases/download/v99.2.0/HousecatTaskMan-99.2.0-x64.msi.sha256".into(),
+            )),
+        };
+        let mut d = data();
+        d.update = UpdateState::Available(release);
+        d.installable = true;
+        let (backend, rx) = Backend::offline(d);
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size([1400.0, 900.0])
+            .build_eframe(|_| App {
+                backend,
+                state: UiState::default(),
+                tray: None,
+                frames: Default::default(),
+            });
+        h.run_steps(2);
+        let _ = rx.try_iter().count();
+        assert!(h.query_by_label("Update Available").is_some());
+        assert!(
+            h.query_by_label_contains("Would you like to download and install this update now?")
+                .is_some()
+        );
+        h.get_by_label("Install now").click();
+        h.run_steps(2);
+        let cmds: Vec<_> = rx.try_iter().map(describe_command).collect();
+        assert_eq!(cmds, ["install update v99.2.0"]);
+        assert!(h.state().state.update_started);
+        assert!(h.query_by_label("Update Available").is_none());
     }
 
     #[test]
