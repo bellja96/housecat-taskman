@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        timeout-minutes: 30
+        run: cargo test --workspace
+        env:
+          HCK_SCM_TESTS: '1'
+          HCK_ALLOW_ANY_INSTALL_DIR: '1'
+
+      - name: Hardware provider
+        shell: pwsh
+        run: scripts/build-hardware.ps1 -OutputDir target/debug/hardware
+
+      - name: Verify MSI installer build
+        shell: pwsh
+        run: |
+          cargo build --workspace
+          dotnet tool restore
+          dotnet wix extension add WixToolset.Util.wixext/5.0.2
+          $toml = Get-Content Cargo.toml -Raw
+          $version = ([regex]::Match($toml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          dotnet wix build installer/HousecatTaskMan.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=$version -d BinDir=target/debug -o "dist/HousecatTaskMan-$version-x64.msi"
+          if ($LASTEXITCODE -ne 0) { exit 1 }

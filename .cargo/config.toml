@@ -1,0 +1,5 @@
+# Link the C runtime into every program, so that none needs the Visual C++
+# Redistributable: on a Windows without it the service could not start
+# (issue #11). crates/wtm-sys/tests/static_crt.rs checks this.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
