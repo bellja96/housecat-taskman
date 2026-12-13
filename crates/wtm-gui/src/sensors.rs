@@ -156,7 +156,19 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
         }
     });
     if !report.notice.is_empty() {
-        ui.label(RichText::new(crate::i18n::message(&report.notice).as_ref()).weak());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(crate::i18n::message(&report.notice).as_ref()).weak());
+            if report.notice.contains("PawnIO")
+                && ui
+                    .button(RichText::new("Install PawnIO driver").strong())
+                    .on_hover_text(
+                        "Installs the signed PawnIO kernel driver via winget so CPU temperatures, power, and clocks can be read.",
+                    )
+                    .clicked()
+            {
+                commands.push(UiCommand::InstallPawnIo);
+            }
+        });
     }
     if !fresh && !report.sensors.is_empty() {
         ui.colored_label(

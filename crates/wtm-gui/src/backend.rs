@@ -667,6 +667,8 @@ pub enum UiCommand {
     CheckUpdate,
     /// Download, verify and install this release, then restart.
     InstallUpdate(wtm_core::update::Release),
+    /// Launch winget to install the signed PawnIO sensor driver.
+    InstallPawnIo,
 }
 
 impl UiCommand {
@@ -1802,6 +1804,24 @@ impl Worker {
                         }
                     }
                 });
+            }
+            UiCommand::InstallPawnIo => {
+                let result = wtm_sys::shell::launch(
+                    "winget.exe",
+                    "install --id namazso.PawnIO --exact --accept-package-agreements --accept-source-agreements",
+                    false,
+                );
+                self.data().message = Some(match result {
+                    Ok(()) => (
+                        EventLevel::Info,
+                        "PawnIO installer launched. Restart the Housecat TaskMan service (or Windows) after installation finishes to enable CPU temperatures.".into(),
+                    ),
+                    Err(e) => (
+                        EventLevel::Error,
+                        format!("Could not launch PawnIO installer via winget: {e}"),
+                    ),
+                });
+                self.ctx.request_repaint();
             }
             UiCommand::CloseAlert(started, quiet) => {
                 let closed = self

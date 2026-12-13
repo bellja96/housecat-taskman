@@ -1206,6 +1206,8 @@ pub fn overview(
             disk,
             network,
         } = Bands::of(data, s);
+        let cpu_temp = cpu_package_temp(&data.hardware);
+        let gpu_temp = gpu_package_temp(&data.hardware);
         let mut stats = vec![
             Stat {
                 resource: Resource::Cpu,
@@ -1215,7 +1217,15 @@ pub fn overview(
                 value: String::new(),
                 detail: {
                     let __wtm_i18n_0 = &(s.logical_cpus);
-                    crate::i18n::format("{0} logical CPUs", &[format!("{}", __wtm_i18n_0)])
+                    let base =
+                        crate::i18n::format("{0} logical CPUs", &[format!("{}", __wtm_i18n_0)]);
+                    match cpu_temp {
+                        Some(t) => format!(
+                            "{base} · {}",
+                            crate::i18n::decimal(format!("{t:.0} °C"))
+                        ),
+                        None => base,
+                    }
                 },
                 band: Band::Cores(&s.core_percent),
                 series: vec![(&h.cpu, CPU)],
@@ -1245,7 +1255,16 @@ pub fn overview(
                 accent: GPU,
                 ring: Some(s.gpu_percent),
                 value: String::new(),
-                detail: crate::i18n::tr("busiest engine").into(),
+                detail: {
+                    let base = crate::i18n::tr("busiest engine");
+                    match gpu_temp {
+                        Some(t) => format!(
+                            "{base} · {}",
+                            crate::i18n::decimal(format!("{t:.0} °C"))
+                        ),
+                        None => base.into(),
+                    }
+                },
                 band: gpu,
                 series: vec![(&h.gpu, GPU)],
                 max: Some(100.0),
@@ -1578,6 +1597,115 @@ fn busiest_table(
                 }
             });
     });
+}
+
+/// Overall CPU package/die temperature (never a single core reading).
+pub(crate) fn cpu_package_temp(report: &wtm_core::hardware::HardwareReport) -> Option<f32> {
+    use wtm_core::hardware::SensorKind;
+    let mut best: Option<(u8, f32)> = None;
+    for s in &report.sensors {
+        if s.kind != SensorKind::Temperature {
+            continue;
+        }
+        let Some(value) = s.value.filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        let id = s.id.to_ascii_lowercase();
+        let dev = s.device.to_ascii_lowercase();
+        let is_gpu = id.contains("gpu")
+            || dev.contains("nvidia")
+            || dev.contains("geforce")
+            || dev.contains("radeon")
+            || dev.contains("rtx")
+            || dev.contains("gtx")
+            || dev.contains("intel arc");
+        let is_cpu = !is_gpu
+            && (id.contains("cpu")
+                || dev.contains("intel")
+                || dev.contains("amd")
+                || dev.contains("ryzen")
+                || dev.contains("core")
+                || dev.contains("xeon")
+                || dev.contains("epyc")
+                || dev.contains("processor"));
+        if !is_cpu {
+            continue;
+        }
+        let name = s.name.trim().to_ascii_lowercase();
+        let rank = match name.as_str() {
+            "cpu package" | "package" => Some(0),
+            "core (tctl/tdie)" | "tctl/tdie" | "cpu (tctl/tdie)" => Some(1),
+            "tctl" | "tdie" => Some(2),
+            "soc package" => Some(3),
+            "core average" => Some(4),
+            _ => None,
+        };
+        if let Some(rank) = rank
+            && best.is_none_or(|(best_rank, _)| rank < best_rank)
+        {
+            best = Some((rank, value));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// Overall GPU core/package temperature (excludes hot spot and memory junction).
+pub(crate) fn gpu_package_temp(report: &wtm_core::hardware::HardwareReport) -> Option<f32> {
+    use wtm_core::hardware::SensorKind;
+    let mut best: Option<(u8, f32)> = None;
+    for s in &report.sensors {
+        if s.kind != SensorKind::Temperature {
+            continue;
+        }
+        let Some(value) = s.value.filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        let id = s.id.to_ascii_lowercase();
+        let dev = s.device.to_ascii_lowercase();
+        let is_gpu = id.contains("gpu")
+            || dev.contains("nvidia")
+            || dev.contains("geforce")
+            || dev.contains("rtx")
+            || dev.contains("gtx")
+            || dev.contains("radeon")
+            || dev.contains("intel arc")
+            || dev.contains("gpu");
+        if !is_gpu {
+            continue;
+        }
+        let name = s.name.trim().to_ascii_lowercase();
+        if name.contains("hot spot")
+            || name.contains("hotspot")
+            || name.contains("memory")
+            || name.contains("vrm")
+        {
+            continue;
+        }
+        let base_rank = match name.as_str() {
+            "gpu core" => Some(0),
+            "gpu temperature" | "temperature" | "gpu edge" | "edge" => Some(1),
+            "gpu package" | "package" => Some(2),
+            _ => None,
+        };
+        if let Some(base_rank) = base_rank {
+            // Prefer discrete GPUs when both discrete and integrated GPUs report.
+            let discrete_penalty = if dev.contains("nvidia")
+                || dev.contains("geforce")
+                || dev.contains("rtx")
+                || dev.contains("gtx")
+                || dev.contains("rx ")
+            {
+                0
+            } else {
+                10
+            };
+            let rank = base_rank + discrete_penalty;
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, value));
+            }
+        }
+    }
+    best.map(|(_, v)| v)
 }
 
 /// A fixed-width bar on the left and a right-aligned value in a separate slot
@@ -2128,6 +2256,82 @@ mod tests {
                 "Busiest apps Details button {rect:?} overlapped Recent automatic actions {recent:?}"
             );
         }
+    }
+
+    #[test]
+    fn overview_shows_package_cpu_and_gpu_temperatures_not_single_core() {
+        use egui_kittest::kittest::Queryable;
+        use wtm_core::hardware::{HardwareReport, Sensor, SensorKind};
+        // Only a single core reading: must NOT be used as CPU package temp.
+        let single_core_only = HardwareReport {
+            provider: "LibreHardwareMonitor".into(),
+            sampled_at_ms: 1000,
+            sensors: vec![Sensor {
+                id: "/intelcpu/0/temperature/0".into(),
+                device: "Intel Core i9-14900HX".into(),
+                name: "CPU Core #1".into(),
+                kind: SensorKind::Temperature,
+                value: Some(81.0),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(cpu_package_temp(&single_core_only), None);
+
+        // Package temp + single core + GPU core + GPU hot spot: picks package & GPU core.
+        let full = HardwareReport {
+            provider: "LibreHardwareMonitor".into(),
+            sampled_at_ms: 1000,
+            sensors: vec![
+                Sensor {
+                    id: "/intelcpu/0/temperature/0".into(),
+                    device: "Intel Core i9-14900HX".into(),
+                    name: "CPU Core #1".into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(81.0),
+                },
+                Sensor {
+                    id: "/intelcpu/0/temperature/24".into(),
+                    device: "Intel Core i9-14900HX".into(),
+                    name: "CPU Package".into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(62.0),
+                },
+                Sensor {
+                    id: "/gpu-nvidia/0/temperature/1".into(),
+                    device: "NVIDIA GeForce RTX 4090".into(),
+                    name: "GPU Hot Spot".into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(74.0),
+                },
+                Sensor {
+                    id: "/gpu-nvidia/0/temperature/0".into(),
+                    device: "NVIDIA GeForce RTX 4090".into(),
+                    name: "GPU Core".into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(53.0),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cpu_package_temp(&full), Some(62.0));
+        assert_eq!(gpu_package_temp(&full), Some(53.0));
+
+        let mut d = crate::ui_tests::data();
+        d.hardware = full;
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size([1300.0, 1400.0])
+            .build_ui_state(
+                |ui, d: &mut Data| {
+                    overview(ui, d, &Default::default());
+                },
+                d,
+            );
+        h.run();
+        assert!(h.query_all_by_label_contains("62 °C").next().is_some());
+        assert!(h.query_all_by_label_contains("53 °C").next().is_some());
+        assert!(h.query_all_by_label_contains("81 °C").next().is_none());
+        assert!(h.query_all_by_label_contains("74 °C").next().is_none());
     }
 
     #[test]

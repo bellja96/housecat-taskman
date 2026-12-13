@@ -115,8 +115,8 @@ internal static class Program
     }
 
     internal static string Notice(bool admin, bool pawnIo) =>
-        !admin ? "CPU temperature, power and clocks, motherboard sensors and fan controls need administrator rights: run elevated, or read them through the RustWTM service."
-        : !pawnIo ? "CPU temperature, power and clocks and motherboard sensors need the PawnIO driver, which is not installed. Install it from https://pawnio.eu or with winget install namazso.PawnIO, then restart the RustWTM service or Windows."
+        !admin ? "CPU temperature, power and clocks, motherboard sensors and fan controls need administrator rights: run elevated, or read them through the Housecat TaskMan service."
+        : !pawnIo ? "CPU temperature, power and clocks and motherboard sensors need the PawnIO driver, which is not installed. Install it from https://pawnio.eu or with winget install namazso.PawnIO, then restart the Housecat TaskMan service or Windows."
         : "";
 
     private static async Task<string?> ReadLineBounded()

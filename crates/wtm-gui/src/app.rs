@@ -2515,6 +2515,15 @@ impl eframe::App for App {
             state.last_load.insert(panel, now);
             backend.send(UiCommand::Load(panel));
         }
+        if state.tab == Tab::Overview
+            && state
+                .last_load
+                .get(&Panel::Sensors)
+                .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(2))
+        {
+            state.last_load.insert(Panel::Sensors, now);
+            backend.send(UiCommand::Load(Panel::Sensors));
+        }
         // The details panel lists the selected process's ports.
         if state.tab == Tab::Processes
             && state.processes.selected.is_some()
@@ -9459,6 +9468,7 @@ mod tests {
             UiCommand::HoldAlert(_) => "hold alert".into(),
             UiCommand::CheckUpdate => "check update".into(),
             UiCommand::InstallUpdate(r) => format!("install update {}", r.tag),
+            UiCommand::InstallPawnIo => "install pawnio".into(),
         }
     }
 
