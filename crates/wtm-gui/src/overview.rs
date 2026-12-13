@@ -818,45 +818,19 @@ fn hero(ui: &mut Ui, color: Color32, text: &str, vitals: &[Vital]) {
     });
 }
 
-/// Processes, threads, handles and the hottest sensor while it is fresh.
-fn vitals(data: &Data, s: &wtm_core::SystemStats) -> Vec<Vital> {
+/// Processes, threads and handles.
+fn vitals(_data: &Data, s: &wtm_core::SystemStats) -> Vec<Vital> {
     let count = |label: &'static str, n: u64| Vital {
         label,
         value: n.to_string(),
         color: None,
         hint: None,
     };
-    let mut out = vec![
+    vec![
         count(crate::i18n::tr("Processes"), s.process_count as u64),
         count(crate::i18n::tr("Threads"), s.thread_count),
         count(crate::i18n::tr("Handles"), s.handle_count),
-    ];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    let hottest = data
-        .hardware
-        .fresh(now)
-        .then(|| {
-            data.hardware
-                .sensors
-                .iter()
-                .filter(|s| s.kind == wtm_core::hardware::SensorKind::Temperature)
-                // An unconnected sensor often reads 0, -128, 127 or 128 °C:
-                // only readings a running part can have.
-                .filter_map(|s| Some((s, s.value.filter(|v| (1.0..=120.0).contains(v))?)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-        })
-        .flatten();
-    if let Some((sensor, celsius)) = hottest {
-        out.push(Vital {
-            label: crate::i18n::tr("Temperature"),
-            value: format!("{} °C", crate::i18n::decimal(format!("{celsius:.0}"))),
-            color: (celsius >= 70.0).then_some(if celsius >= 85.0 { BAD } else { WARN }),
-            hint: Some(format!("{} · {}", sensor.device, sensor.name)),
-        });
-    }
-    out
+    ]
 }
 
 /// A tinted notice with a glyph: what the service does right now.

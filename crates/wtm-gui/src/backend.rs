@@ -1806,11 +1806,21 @@ impl Worker {
                 });
             }
             UiCommand::InstallPawnIo => {
-                let result = wtm_sys::shell::launch(
-                    "winget.exe",
-                    "install --id namazso.PawnIO --exact --accept-package-agreements --accept-source-agreements",
-                    false,
-                );
+                // Prefer the bundled signed PawnIO_setup.exe next to our binary;
+                // fall back to winget if running from a dev checkout without it.
+                let bundled = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("hardware").join("PawnIO_setup.exe")))
+                    .filter(|p| p.is_file());
+                let result = if let Some(setup) = bundled {
+                    wtm_sys::shell::launch(&setup.to_string_lossy(), "-install", true)
+                } else {
+                    wtm_sys::shell::launch(
+                        "winget.exe",
+                        "install --id namazso.PawnIO --exact --accept-package-agreements --accept-source-agreements",
+                        false,
+                    )
+                };
                 self.data().message = Some(match result {
                     Ok(()) => (
                         EventLevel::Info,
@@ -1818,7 +1828,7 @@ impl Worker {
                     ),
                     Err(e) => (
                         EventLevel::Error,
-                        format!("Could not launch PawnIO installer via winget: {e}"),
+                        format!("Could not launch PawnIO installer: {e}"),
                     ),
                 });
                 self.ctx.request_repaint();

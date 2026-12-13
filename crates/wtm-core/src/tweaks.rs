@@ -382,6 +382,15 @@ fn hklm_dword(path: &'static str, name: &'static str, v: u32) -> TweakOp {
     }
 }
 
+fn hkcu_str(path: &'static str, name: &'static str, v: &'static str) -> TweakOp {
+    TweakOp::Reg {
+        hklm: false,
+        path,
+        name,
+        value: RegValue::String(v),
+    }
+}
+
 fn hklm_str(path: &'static str, name: &'static str, v: &'static str) -> TweakOp {
     TweakOp::Reg {
         hklm: true,
@@ -405,7 +414,7 @@ pub fn catalog() -> Vec<TweakDef> {
             recommended: true,
             win11_only: false,
             name: "Minimize Windows diagnostic telemetry",
-            description: "Sets Windows diagnostic data collection to the lowest level supported by your edition.",
+            description: "Sets Windows diagnostic data collection and feedback frequency to the lowest level supported.",
             ops: vec![
                 hklm_dword(
                     r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
@@ -416,6 +425,26 @@ pub fn catalog() -> Vec<TweakDef> {
                     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection",
                     "AllowTelemetry",
                     0,
+                ),
+                hkcu_dword(
+                    r"Software\Microsoft\Siuf\Rules",
+                    "NumberOfSIUFInPeriod",
+                    0,
+                ),
+                hkcu_dword(
+                    r"Software\Microsoft\Input\TIPC",
+                    "Enabled",
+                    0,
+                ),
+                hkcu_dword(
+                    r"Software\Microsoft\InputPersonalization",
+                    "RestrictImplicitInkCollection",
+                    1,
+                ),
+                hkcu_dword(
+                    r"Software\Microsoft\InputPersonalization",
+                    "RestrictImplicitTextCollection",
+                    1,
                 ),
             ],
         },
@@ -450,8 +479,8 @@ pub fn catalog() -> Vec<TweakDef> {
             group: TweakGroup::Privacy,
             recommended: true,
             win11_only: false,
-            name: "Disable Activity History & Timeline upload",
-            description: "Stops Windows from collecting and syncing local activity history.",
+            name: "Disable Activity History & app launch tracking",
+            description: "Stops Windows from collecting and syncing local activity history and Start app launch tracking.",
             ops: vec![
                 hklm_dword(
                     r"SOFTWARE\Policies\Microsoft\Windows\System",
@@ -468,7 +497,55 @@ pub fn catalog() -> Vec<TweakDef> {
                     "UploadUserActivities",
                     0,
                 ),
+                hkcu_dword(ADV, "Start_TrackProgs", 0),
             ],
+        },
+        TweakDef {
+            id: "location_tracking",
+            group: TweakGroup::Privacy,
+            recommended: false,
+            win11_only: false,
+            name: "Disable Windows location tracking",
+            description: "Denies system-wide location sensor access and disables offline map auto-updates.",
+            ops: vec![
+                hklm_str(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+                    "Value",
+                    "Deny",
+                ),
+                hklm_dword(
+                    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}",
+                    "SensorPermissionState",
+                    0,
+                ),
+                hklm_dword(r"SYSTEM\Maps", "AutoUpdateEnabled", 0),
+            ],
+        },
+        TweakDef {
+            id: "delivery_optimization",
+            group: TweakGroup::Privacy,
+            recommended: true,
+            win11_only: false,
+            name: "Disable P2P Delivery Optimization",
+            description: "Stops Windows Update from downloading or uploading update pieces over peer-to-peer.",
+            ops: vec![hklm_dword(
+                r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
+                "DODownloadMode",
+                0,
+            )],
+        },
+        TweakDef {
+            id: "wpbt",
+            group: TweakGroup::Privacy,
+            recommended: true,
+            win11_only: false,
+            name: "Disable Windows Platform Binary Table (WPBT)",
+            description: "Blocks OEM motherboard firmware from injecting vendor executables during Windows startup.",
+            ops: vec![hklm_dword(
+                r"SYSTEM\CurrentControlSet\Control\Session Manager",
+                "DisableWpbtExecution",
+                1,
+            )],
         },
         TweakDef {
             id: "ceip_tasks",
@@ -491,6 +568,19 @@ pub fn catalog() -> Vec<TweakDef> {
         },
         // Ads, Suggestions & AI
         TweakDef {
+            id: "consumer_features",
+            group: TweakGroup::AdsAndAi,
+            recommended: true,
+            win11_only: false,
+            name: "Disable Windows Consumer Features",
+            description: "Prevents Windows from automatically installing sponsored Microsoft Store apps and promotions.",
+            ops: vec![hklm_dword(
+                r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+                "DisableWindowsConsumerFeatures",
+                1,
+            )],
+        },
+        TweakDef {
             id: "start_suggestions",
             group: TweakGroup::AdsAndAi,
             recommended: true,
@@ -505,6 +595,26 @@ pub fn catalog() -> Vec<TweakDef> {
                 hkcu_dword(CDM, "SubscribedContent-353696Enabled", 0),
                 hkcu_dword(CDM, "SilentInstalledAppsEnabled", 0),
                 hkcu_dword(CDM, "SystemPaneSuggestionsEnabled", 0),
+            ],
+        },
+        TweakDef {
+            id: "start_recommendations",
+            group: TweakGroup::AdsAndAi,
+            recommended: true,
+            win11_only: true,
+            name: "Hide Start menu Recommended section",
+            description: "Hides the Recommended files and promotions section in the Windows 11 Start menu.",
+            ops: vec![
+                hklm_dword(
+                    r"SOFTWARE\Policies\Microsoft\Windows\Explorer",
+                    "HideRecommendedSection",
+                    1,
+                ),
+                hklm_dword(
+                    r"SOFTWARE\Microsoft\PolicyManager\current\device\Start",
+                    "HideRecommendedSection",
+                    1,
+                ),
             ],
         },
         TweakDef {
@@ -545,7 +655,7 @@ pub fn catalog() -> Vec<TweakDef> {
             recommended: true,
             win11_only: false,
             name: "Disable Windows Copilot",
-            description: "Turns off the Windows Copilot policy and hides the Copilot button.",
+            description: "Turns off the Windows Copilot policy and hides the Copilot entry points.",
             ops: vec![
                 hklm_dword(
                     r"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot",
@@ -565,7 +675,7 @@ pub fn catalog() -> Vec<TweakDef> {
             recommended: true,
             win11_only: true,
             name: "Disable Windows Recall snapshots",
-            description: "Prevents Windows 11 Recall from capturing screen snapshots.",
+            description: "Prevents Windows 11 Recall from capturing screen snapshots via Windows AI policy.",
             ops: vec![
                 hklm_dword(WIN_AI, "DisableAIDataAnalysis", 1),
                 hkcu_dword(WIN_AI, "DisableAIDataAnalysis", 1),
@@ -576,31 +686,15 @@ pub fn catalog() -> Vec<TweakDef> {
             group: TweakGroup::AdsAndAi,
             recommended: true,
             win11_only: true,
-            name: "Hide Taskbar Widgets & News",
-            description: "Hides the Windows 11 Widgets button and disables News and Interests feed.",
-            ops: vec![
-                hkcu_dword(ADV, "TaskbarDa", 0),
-                hklm_dword(
-                    r"SOFTWARE\Policies\Microsoft\Dsh",
-                    "AllowNewsAndInterests",
-                    0,
-                ),
-            ],
-        },
-        // Performance
-        TweakDef {
-            id: "startup_delay",
-            group: TweakGroup::Performance,
-            recommended: true,
-            win11_only: false,
-            name: "Remove startup app launch delay",
-            description: "Sets StartupDelayInMSec to 0 so desktop startup items launch immediately.",
-            ops: vec![hkcu_dword(
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize",
-                "StartupDelayInMSec",
+            name: "Disable Taskbar Widgets & News feed",
+            description: "Disables Windows 11 Widgets and News and Interests via system policy.",
+            ops: vec![hklm_dword(
+                r"SOFTWARE\Policies\Microsoft\Dsh",
+                "AllowNewsAndInterests",
                 0,
             )],
         },
+        // Performance
         TweakDef {
             id: "menu_delay",
             group: TweakGroup::Performance,
@@ -608,25 +702,7 @@ pub fn catalog() -> Vec<TweakDef> {
             win11_only: false,
             name: "Speed up menu open animation",
             description: "Reduces MenuShowDelay from 400 ms to 20 ms for snappier classic menus.",
-            ops: vec![TweakOp::Reg {
-                hklm: false,
-                path: r"Control Panel\Desktop",
-                name: "MenuShowDelay",
-                value: RegValue::String("20"),
-            }],
-        },
-        TweakDef {
-            id: "background_apps",
-            group: TweakGroup::Performance,
-            recommended: false,
-            win11_only: false,
-            name: "Disable UWP background app execution",
-            description: "Stops Microsoft Store apps from running background tasks when closed.",
-            ops: vec![hkcu_dword(
-                r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
-                "GlobalUserDisabled",
-                1,
-            )],
+            ops: vec![hkcu_str(r"Control Panel\Desktop", "MenuShowDelay", "20")],
         },
         TweakDef {
             id: "game_dvr",
@@ -643,6 +719,45 @@ pub fn catalog() -> Vec<TweakDef> {
                 ),
                 hkcu_dword(r"System\GameConfigStore", "GameDVR_Enabled", 0),
             ],
+        },
+        TweakDef {
+            id: "mouse_acceleration",
+            group: TweakGroup::Performance,
+            recommended: false,
+            win11_only: false,
+            name: "Disable mouse acceleration",
+            description: "Turns off 'Enhance pointer precision' for raw 1:1 mouse movement.",
+            ops: vec![
+                hkcu_str(r"Control Panel\Mouse", "MouseSpeed", "0"),
+                hkcu_str(r"Control Panel\Mouse", "MouseThreshold1", "0"),
+                hkcu_str(r"Control Panel\Mouse", "MouseThreshold2", "0"),
+            ],
+        },
+        TweakDef {
+            id: "long_paths",
+            group: TweakGroup::Performance,
+            recommended: true,
+            win11_only: false,
+            name: "Enable Win32 Long Paths (>260 chars)",
+            description: "Removes the legacy MAX_PATH (260 character) file path limit for modern apps.",
+            ops: vec![hklm_dword(
+                r"SYSTEM\CurrentControlSet\Control\FileSystem",
+                "LongPathsEnabled",
+                1,
+            )],
+        },
+        TweakDef {
+            id: "sticky_keys",
+            group: TweakGroup::Performance,
+            recommended: true,
+            win11_only: false,
+            name: "Disable Sticky Keys shortcut popup",
+            description: "Stops pressing Shift five times from triggering the Sticky Keys dialog.",
+            ops: vec![hkcu_str(
+                r"Control Panel\Accessibility\StickyKeys",
+                "Flags",
+                "58",
+            )],
         },
         // Appearance & Usability
         TweakDef {
@@ -666,6 +781,15 @@ pub fn catalog() -> Vec<TweakDef> {
             ops: vec![hkcu_dword(ADV, "HideFileExt", 0)],
         },
         TweakDef {
+            id: "show_hidden_files",
+            group: TweakGroup::Appearance,
+            recommended: false,
+            win11_only: false,
+            name: "Show hidden files & folders in Explorer",
+            description: "Makes hidden files and folders visible in File Explorer.",
+            ops: vec![hkcu_dword(ADV, "Hidden", 1)],
+        },
+        TweakDef {
             id: "taskbar_align_left",
             group: TweakGroup::Appearance,
             recommended: false,
@@ -687,6 +811,31 @@ pub fn catalog() -> Vec<TweakDef> {
                 1,
             )],
         },
+        TweakDef {
+            id: "detailed_bsod",
+            group: TweakGroup::Appearance,
+            recommended: false,
+            win11_only: false,
+            name: "Enable detailed BSoD & verbose logon status",
+            description: "Shows detailed technical parameters on stop screens and verbose service status during sign-in/shutdown.",
+            ops: vec![
+                hklm_dword(
+                    r"SYSTEM\CurrentControlSet\Control\CrashControl",
+                    "DisplayParameters",
+                    1,
+                ),
+                hklm_dword(
+                    r"SYSTEM\CurrentControlSet\Control\CrashControl",
+                    "DisableEmoticon",
+                    1,
+                ),
+                hklm_dword(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                    "VerboseStatus",
+                    1,
+                ),
+            ],
+        },
         // Microsoft Edge
         TweakDef {
             id: "edge_background",
@@ -705,12 +854,17 @@ pub fn catalog() -> Vec<TweakDef> {
             group: TweakGroup::Edge,
             recommended: true,
             win11_only: false,
-            name: "Disable Edge shopping, sidebar & telemetry",
-            description: "Turns off Edge shopping assistant, sidebar hubs, and diagnostic reporting.",
+            name: "Debloat Microsoft Edge (shopping, sidebar, telemetry & rewards)",
+            description: "Disables Edge shopping assistant, sidebar hubs, recommendations, Microsoft Rewards, first-run nagging, and diagnostic data.",
             ops: vec![
                 hklm_dword(EDGE_POL, "EdgeShoppingAssistantEnabled", 0),
                 hklm_dword(EDGE_POL, "HubsSidebarEnabled", 0),
-                hklm_str(EDGE_POL, "DiagnosticData", "0"),
+                hklm_dword(EDGE_POL, "DiagnosticData", 0),
+                hklm_dword(EDGE_POL, "PersonalizationReportingEnabled", 0),
+                hklm_dword(EDGE_POL, "ShowRecommendationsEnabled", 0),
+                hklm_dword(EDGE_POL, "ShowMicrosoftRewards", 0),
+                hklm_dword(EDGE_POL, "HideFirstRunExperience", 1),
+                hklm_dword(EDGE_POL, "DefaultBrowserSettingsCampaignEnabled", 0),
             ],
         },
     ]

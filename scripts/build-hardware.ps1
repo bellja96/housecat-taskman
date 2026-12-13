@@ -8,7 +8,7 @@ $project = Join-Path $root 'hardware/Wtm.Hardware/Wtm.Hardware.csproj'
 $output = if ([IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $root $OutputDir }
 dotnet publish $project -c Release -r win-x64 --self-contained ($FrameworkDependent.IsPresent -eq $false).ToString().ToLowerInvariant() -p:RestoreLockedMode=true -o $output
 if ($LASTEXITCODE -ne 0) { throw 'Hardware provider build failed.' }
-$notices = @('RustWTM hardware provider: LibreHardwareMonitorLib 0.9.6 (MPL-2.0).',
+$notices = @('Housecat TaskMan hardware provider: LibreHardwareMonitorLib 0.9.6 (MPL-2.0).',
     'Unmodified upstream library. Source: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/3d331e3370efb858411f19511373eff65a218701',
     'The following upstream and .NET runtime license notices accompany this optional provider.')
 foreach ($file in Get-ChildItem (Join-Path $root 'hardware/licenses') -Filter '*.txt') {
@@ -45,3 +45,9 @@ foreach ($name in 'LICENSE.TXT', 'THIRD-PARTY-NOTICES.TXT') {
 $notices | Set-Content -LiteralPath (Join-Path $output 'PROVIDER-NOTICES.txt') -Encoding utf8
 & (Join-Path $output 'wtm-hardware.exe') --self-test
 if ($LASTEXITCODE -ne 0) { throw 'Hardware provider self-test failed.' }
+
+$pawnIo = Join-Path $output 'PawnIO_setup.exe'
+if (-not (Test-Path -LiteralPath $pawnIo)) {
+    Write-Host 'Downloading signed PawnIO_setup.exe (v2.2.0)...' -ForegroundColor Cyan
+    Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe' -OutFile $pawnIo -UseBasicParsing
+}
