@@ -6,15 +6,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <Version>0.41.6</Version>
-    <Company>OXOGNET OÜ</Company>
-    <Authors>OXOGNET OÜ</Authors>
-    <Product>RustWTM hardware provider</Product>
-    <Description>An oxog.net project, maintained by OXOGNET OÜ, Estonia.</Description>
+    <Company>Housecat</Company>
+    <Authors>Housecat</Authors>
+    <Product>Housecat TaskMan hardware provider</Product>
+    <Description>Housecat TaskMan hardware sensor and fan provider.</Description>
     <Copyright>MIT licensed. See LICENSE for copyright notices.</Copyright>
-    <RepositoryUrl>https://github.com/rustwtm/rustwtm</RepositoryUrl>
-    <PackageProjectUrl>https://rustwtm.com</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/bellja96/housecat-taskman</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/bellja96/housecat-taskman</PackageProjectUrl>
     <RuntimeFrameworkVersion>8.0.31</RuntimeFrameworkVersion>
     <PublishSingleFile>true</PublishSingleFile>
     <!-- Native libraries stay next to the program, in the install folder only
