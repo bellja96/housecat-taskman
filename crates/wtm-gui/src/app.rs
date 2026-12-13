@@ -284,6 +284,16 @@ fn workspace_budget(
 
 fn nav_width(ctx: &egui::Context) -> f32 {
     ctx.fonts_mut(|fonts| {
+        let brand = fonts
+            .layout_no_wrap(
+                "Housecat TaskMan".to_owned(),
+                egui::FontId::proportional(18.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+            // 28 px logo + 24 px collapse toggle + frame margins and spacing.
+            + 96.0;
         NAV.iter()
             .map(|(_, _, label)| {
                 fonts
@@ -297,10 +307,10 @@ fn nav_width(ctx: &egui::Context) -> f32 {
                     // The row's label offset and gap, and the panel's margins.
                     + crate::navigation::LABEL_LEFT
                     + crate::navigation::LABEL_RIGHT_GAP
-                    + 20.0
+                    + 28.0
             })
-            .fold(216.0, f32::max)
-            .min(280.0)
+            .fold(brand.max(256.0), f32::max)
+            .min(310.0)
     })
 }
 
@@ -2705,26 +2715,23 @@ fn update_prompt(
                 );
             } else {
                 ui.label(
-                    "Would you like to open the GitHub release page to download the new version?",
+                    "Automatic updates require an MSI installation of Housecat TaskMan.",
                 );
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if data.installable && release.msi.is_some() {
-                    if ui
+                if data.installable && release.msi.is_some()
+                    && ui
                         .button(
                             RichText::new("Install now")
                                 .strong()
                                 .color(crate::theme::text_color(ui, GOOD)),
                         )
                         .clicked()
-                    {
-                        commands.push(UiCommand::InstallUpdate(release.clone()));
-                        state.update_started = true;
-                        state.update_prompt_dismissed_tag = Some(release.tag.clone());
-                    }
-                } else {
-                    ui.hyperlink_to("Open release page", &release.page);
+                {
+                    commands.push(UiCommand::InstallUpdate(release.clone()));
+                    state.update_started = true;
+                    state.update_prompt_dismissed_tag = Some(release.tag.clone());
                 }
                 if ui.button("Not now").clicked() {
                     state.update_prompt_dismissed_tag = Some(release.tag.clone());
@@ -2755,13 +2762,6 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
                         crate::theme::colored(ui, BAD, {
                             crate::i18n::format("The update failed: {0}", std::slice::from_ref(e))
                         });
-                        ui.hyperlink_to(
-                            crate::i18n::tr("Release page"),
-                            state
-                                .update_release_page
-                                .as_deref()
-                                .unwrap_or(wtm_core::update::RELEASES_PAGE),
-                        );
                         if ui.button(crate::i18n::tr("Dismiss")).clicked() {
                             state.update_started = false;
                         }
@@ -2797,10 +2797,8 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
                     state.update_started = true;
                 }
             } else {
-                ui.hyperlink_to(crate::i18n::tr("Download"), &release.page)
-                    .on_hover_text(crate::i18n::tr("This copy was not installed with the installer"));
+                ui.weak("Install via MSI to enable automatic updates");
             }
-            ui.hyperlink_to(crate::i18n::tr("What's new"), &release.page);
             if ui.button(crate::i18n::tr("Later")).clicked() {
                 state.update_later = true;
             }
@@ -2988,7 +2986,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             ui,
             crate::theme::icon::SYNC,
             crate::i18n::tr("Check for updates automatically"),
-            "Checks GitHub for a newer release at start and every 5 minutes",
+            "Checks for a newer release at start and every 5 minutes",
             &mut state.check_updates,
         );
         let mut on = *state
@@ -5697,41 +5695,30 @@ fn service_bar(ui: &mut Ui, data: &Data, selected: Option<&str>) -> Option<UiCom
 #[cfg(test)]
 mod tests {
     #[test]
-    fn failed_update_keeps_the_release_page_from_discovery_across_transfer() {
-        for repository in ["bellja96/housecat-taskman", "bellja96/housecat-taskman"] {
-            let page = format!("https://github.com/{repository}/releases/tag/v0.28.0");
-            let mut d = data();
-            d.update = crate::backend::UpdateState::Available(wtm_core::update::Release {
-                version: (0, 28, 0),
-                tag: "v0.28.0".into(),
-                page: page.clone(),
-                msi: None,
-            });
-            let mut h = Harness::builder()
-                .allow_missing_glyphs()
-                .with_size([1000.0, 500.0])
-                .build_ui_state(
-                    |ui, s: &mut (Data, UiState)| {
-                        update_bar(ui, &s.0, &mut s.1, &mut Vec::new());
-                    },
-                    (d, UiState::default()),
-                );
-            h.run_steps(2);
-            h.state_mut().1.update_started = true;
-            h.state_mut().0.update = crate::backend::UpdateState::Failed("injected failure".into());
-            h.run_steps(2);
-            h.get_by_label("Release page").click();
-            h.step();
-            assert!(
-                h.output()
-                    .platform_output
-                    .commands
-                    .iter()
-                    .any(|command| matches!(command,
-                egui::OutputCommand::OpenUrl(url) if url.url == page)),
-                "manual recovery must keep the resolved release source"
+    fn failed_update_shows_error_without_external_links() {
+        let mut d = data();
+        d.update = crate::backend::UpdateState::Available(wtm_core::update::Release {
+            version: (0, 28, 0),
+            tag: "v0.28.0".into(),
+            page: "https://github.com/bellja96/housecat-taskman/releases/tag/v0.28.0".into(),
+            msi: None,
+        });
+        let mut h = Harness::builder()
+            .allow_missing_glyphs()
+            .with_size([1000.0, 500.0])
+            .build_ui_state(
+                |ui, s: &mut (Data, UiState)| {
+                    update_bar(ui, &s.0, &mut s.1, &mut Vec::new());
+                },
+                (d, UiState::default()),
             );
-        }
+        h.run_steps(2);
+        h.state_mut().1.update_started = true;
+        h.state_mut().0.update = crate::backend::UpdateState::Failed("injected failure".into());
+        h.run_steps(2);
+        assert!(h.query_by_label("The update failed: injected failure").is_some());
+        assert!(h.query_by_label("Release page").is_none());
+        assert!(h.query_by_label("Dismiss").is_some());
     }
     #[test]
     fn quick_navigation_localized_results_fit_and_open_by_click() {
@@ -9972,12 +9959,13 @@ o-such-folder",
         h.run_steps(2);
         assert!(h.query_by_label_contains("The update failed").is_none());
 
-        // Not installed with the installer: a download link instead.
+        // Not installed with the installer: no automatic update button or external link.
         h.state().backend.data().installable = false;
         h.state().backend.data().update = UpdateState::Available(release("v99.1.0", true));
         h.run_steps(2);
         assert!(h.query_by_label("Update now").is_none());
-        assert!(h.query_by_label("Download").is_some());
+        assert!(h.query_by_label("Download").is_none());
+        assert!(h.query_by_label("Install via MSI to enable automatic updates").is_some());
         // Skip remembers the version; Later hides it for this run.
         h.get_by_label("Skip this version").click();
         h.run_steps(2);
@@ -12584,9 +12572,11 @@ o-such-folder",
         nav_to(&mut h, "About");
         h.run_steps(2);
         assert!(
-            h.query_by_label("github.com/bellja96/housecat-taskman")
+            h.query_by_label(&format!("Version {}", env!("CARGO_PKG_VERSION")))
                 .is_some()
         );
+        assert!(h.query_by_label_contains("github").is_none());
+        assert!(h.query_by_label_contains("MIT").is_none());
     }
 
     #[test]

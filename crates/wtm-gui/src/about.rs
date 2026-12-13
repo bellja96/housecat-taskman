@@ -2,7 +2,6 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-pub const REPO: &str = wtm_core::project::PUBLIC_REPOSITORY;
 const ACCENT: Color32 = Color32::from_rgb(222, 120, 60);
 
 const HIGHLIGHTS: [(&str, &str); 6] = [
@@ -100,13 +99,7 @@ pub fn about(
                     ))
                     .size(18.0),
                 );
-                let version = ui.weak({
-                    let __wtm_i18n_0 = &(env!("CARGO_PKG_VERSION"));
-                    crate::i18n::format(
-                        "Version {0}  ·  MIT license  ·  written in Rust",
-                        &[__wtm_i18n_0.to_string()],
-                    )
-                });
+                let version = ui.weak(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 crate::context_actions::menu(
                     &version.interact(egui::Sense::click()),
                     "about-version",
@@ -176,18 +169,6 @@ pub fn about(
                     }
                 });
                 ui.add_space(0.0);
-
-                ui.label(
-                    RichText::new("Housecat TaskMan")
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink_to(
-                        RichText::new("github.com/bellja96/housecat-taskman").size(16.0),
-                        REPO,
-                    );
-                });
             });
         });
         ui.add_space(0.0);
@@ -219,13 +200,6 @@ pub fn about(
         crate::theme::divider(ui);
 
         ui.horizontal_wrapped(|ui| {
-            ui.hyperlink_to(crate::i18n::tr("Releases"), format!("{REPO}/releases"));
-            ui.label("·");
-            ui.hyperlink_to(
-                crate::i18n::tr("Report a problem or request a feature"),
-                format!("{REPO}/issues"),
-            );
-            ui.label("·");
             if ui
                 .link(crate::i18n::tr("Copy diagnostic information"))
                 .on_hover_text(crate::i18n::tr(
@@ -245,19 +219,7 @@ pub fn about(
             {
                 bundle = true;
             }
-            ui.label("·");
-            ui.hyperlink_to(
-                crate::i18n::tr("Configuration reference"),
-                format!("{REPO}/blob/main/docs/configuration.md"),
-            );
-            ui.label("·");
-            ui.hyperlink_to(
-                crate::i18n::tr("License (MIT)"),
-                format!("{REPO}/blob/main/LICENSE"),
-            );
         });
-        ui.add_space(0.0);
-        ui.weak(crate::i18n::tr("MIT-licensed open source software."));
         if let Some(f) = frames {
             ui.add_space(0.0);
             ui.weak(frame_timing(f));
@@ -306,7 +268,8 @@ mod tests {
             });
         h.run();
         assert!(h.query_all_by_label("Housecat TaskMan").next().is_some());
-        assert!(h.query_by_label("github.com/bellja96/housecat-taskman").is_some());
+        assert!(h.query_by_label_contains("github").is_none());
+        assert!(h.query_by_label_contains("MIT").is_none());
         assert!(h.query_by_label_contains("Ersin").is_none());
         assert!(
             h.query_all_by_label_contains(env!("CARGO_PKG_VERSION"))

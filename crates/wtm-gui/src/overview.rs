@@ -1612,10 +1612,6 @@ fn protection(ui: &mut Ui, data: &Data, commands: &mut Vec<UiCommand>) {
                     &[error.to_string(), __wtm_i18n_0.to_string()],
                 )
             });
-            ui.hyperlink_to(
-                crate::i18n::tr("Download the latest release"),
-                format!("{}/releases/latest", crate::about::REPO),
-            );
         } else if problem == crate::backend::ServiceProblem::Newer {
             crate::theme::colored(
                 ui,
@@ -1624,10 +1620,6 @@ fn protection(ui: &mut Ui, data: &Data, commands: &mut Vec<UiCommand>) {
                     "The installed Housecat TaskMan service is newer than this window ({0}). Restart Housecat TaskMan to use it; if this window stays older, update it with the latest installer.",
                     &[error.to_string()],
                 ),
-            );
-            ui.hyperlink_to(
-                crate::i18n::tr("Download the latest release"),
-                format!("{}/releases/latest", crate::about::REPO),
             );
         } else if problem == crate::backend::ServiceProblem::Impostor {
             crate::theme::colored(

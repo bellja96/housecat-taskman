@@ -149,10 +149,6 @@ pub fn show(ui: &mut Ui) {
         }
         // Expand/collapse all applies once; afterwards each group is free.
         ui.data_mut(|d| d.insert_temp::<Option<bool>>(id, None));
-        ui.hyperlink_to(
-            crate::i18n::tr("Full changelog"),
-            format!("{}/blob/main/CHANGELOG.md", crate::about::REPO),
-        );
     });
 }
 
