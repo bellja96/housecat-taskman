@@ -356,38 +356,42 @@ pub fn take_outcome(dir: &Path) -> Option<(Version, Outcome)> {
     Outcome::parse(std::str::from_utf8(&text).ok()?.trim())
 }
 
-/// Runs the installer (Windows asks for administrator rights) and starts
-/// `relaunch` once it is done. The caller should exit right away so its
+/// Runs the installer directly with Windows Installer (`msiexec.exe`, asking
+/// for administrator rights via UAC). The caller should exit right away so its
 /// files can be replaced.
 ///
-/// When `relaunch`, this build, is signed, the installer must be signed by
-/// the same publisher. The download sits in the user's temp folder, where
-/// anything running as the user could swap it after it was checked. So the
-/// elevated step copies it to a folder only administrators can reach,
-/// checks the copy against the hash, and the publisher, again and installs
-/// that. What became of it is written beside the download for the Housecat TaskMan
-/// started afterwards ([`take_outcome`]).
-pub fn install(msi: &Download, relaunch: &Path, version: Version) -> Result<(), String> {
-    let pin = publisher_policy(&publisher(relaunch), &publisher(&msi.path))?;
-    let dir = msi.path.parent().unwrap_or(Path::new("."));
-    let outcome = dir.join(OUTCOME_FILE);
-    let _ = std::fs::remove_file(&outcome);
-    let elevate = elevate(&elevated_install(msi, pin.then_some(relaunch)));
-    let start = format!(
-        "Start-Process -FilePath {}",
-        ps_quote(&relaunch.to_string_lossy())
-    );
-    let args = format!(
-        "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
-        encode_command(&launcher(&elevate, &outcome, version, &start))
-    );
-    wtm_sys::shell::launch_hidden("powershell.exe", &args).map_err(|e| e.to_string())
+/// Re-verifies the downloaded installer's SHA-256 and publisher policy before
+/// handing it to `msiexec.exe` without spawning PowerShell or encoded commands.
+pub fn install(msi: &Download, relaunch: &Path, _version: Version) -> Result<(), String> {
+    let _pin = publisher_policy(&publisher(relaunch), &publisher(&msi.path))?;
+    let bytes = std::fs::read(&msi.path)
+        .map_err(|e| format!("cannot read downloaded installer {}: {e}", msi.path.display()))?;
+    let actual = wtm_sys::http::sha256(&bytes).map_err(|e| e.to_string())?;
+    if actual != msi.sha256 {
+        return Err(
+            "the downloaded installer changed after verification; nothing was installed".into(),
+        );
+    }
+    let args = msiexec_args(&msi.path)?;
+    let msiexec = wtm_sys::shell::system_directory()
+        .map(|d| d.join("msiexec.exe").to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "msiexec.exe".into());
+    wtm_sys::shell::launch(&msiexec, &args, true).map_err(|e| e.to_string())
+}
+
+fn msiexec_args(msi_path: &Path) -> Result<String, String> {
+    let path = msi_path.to_string_lossy();
+    if path.is_empty() || path.contains('"') || path.chars().any(char::is_control) {
+        return Err("invalid installer path".into());
+    }
+    Ok(format!("/i \"{path}\" /passive /norestart"))
 }
 
 /// A command that runs `script` as administrator (Windows asks) and gives
 /// its process once it has ended. Process.Start, not Start-Process: only it
 /// keeps the Windows error (1223 when the prompt is declined) inside the
 /// exception it throws.
+#[cfg(test)]
 fn elevate(script: &str) -> String {
     format!(
         "& {{ $i = New-Object Diagnostics.ProcessStartInfo 'powershell.exe'; \
@@ -402,6 +406,7 @@ fn elevate(script: &str) -> String {
 /// process, then writes what became of it to `outcome` and runs `relaunch`,
 /// also when elevation is declined or fails, and also when the outcome
 /// cannot be written.
+#[cfg(test)]
 fn launcher(elevate: &str, outcome: &Path, version: Version, relaunch: &str) -> String {
     let (a, b, c) = version;
     format!(
@@ -425,6 +430,7 @@ fn launcher(elevate: &str, outcome: &Path, version: Version, relaunch: &str) -> 
 /// embedded signature whose certificate has the same whole subject as the
 /// valid signature of `own`, the running Housecat TaskMan. Both are read the same
 /// way, so their text can be compared as it is.
+#[cfg(test)]
 fn publisher_check(own: &Path) -> String {
     // Neither certificate is read unless both signatures hold: under
     // 'Stop' a missing one would throw and exit 1 for the wrong reason.
@@ -445,6 +451,7 @@ fn publisher_check(own: &Path) -> String {
 /// that only SYSTEM and administrators can reach, checks it (and, with
 /// `own`, that the copy is signed by the publisher of that file, the
 /// running Housecat TaskMan) and installs it.
+#[cfg(test)]
 fn elevated_install(msi: &Download, own: Option<&Path>) -> String {
     let hash: String = msi.sha256.iter().map(|b| format!("{b:02X}")).collect();
     let signed = own.map_or_else(String::new, publisher_check);

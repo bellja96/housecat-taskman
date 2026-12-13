@@ -1420,9 +1420,10 @@ fn busiest_table(
     let top_memory = apps.iter().map(|a| a.memory).max().unwrap_or(0).max(1);
     let avail = ui.available_width().max(260.0);
     let spacing = 6.0;
-    let cpu_w = 92.0_f32;
-    let mem_w = 104.0_f32;
-    let proc_w = 64.0_f32;
+    let bar_w = 40.0_f32;
+    let cpu_w = 106.0_f32;
+    let mem_w = 120.0_f32;
+    let proc_w = 60.0_f32;
     let act_w = 88.0_f32;
     let fixed = cpu_w + mem_w + proc_w + act_w + spacing * 4.0;
     let app_w = (avail - fixed).max(80.0);
@@ -1506,24 +1507,15 @@ fn busiest_table(
                         cpu = cpu.color(crate::theme::text_color(ui, color));
                         cpu_bar = color;
                     }
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(cpu_w, row_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            bar_cell(ui, cpu, a.cpu / top_cpu, cpu_bar);
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(mem_w, row_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            bar_cell(
-                                ui,
-                                RichText::new(format_bytes(a.memory as f64)),
-                                (a.memory as f64 / top_memory as f64) as f32,
-                                crate::theme::MEMORY,
-                            );
-                        },
+                    aligned_bar_cell(ui, cpu_w, bar_w, row_h, cpu, a.cpu / top_cpu, cpu_bar);
+                    aligned_bar_cell(
+                        ui,
+                        mem_w,
+                        bar_w,
+                        row_h,
+                        RichText::new(format_bytes(a.memory as f64)),
+                        (a.memory as f64 / top_memory as f64) as f32,
+                        crate::theme::MEMORY,
                     );
                     ui.allocate_ui_with_layout(
                         egui::vec2(proc_w, row_h),
@@ -1586,6 +1578,51 @@ fn busiest_table(
                 }
             });
     });
+}
+
+/// A fixed-width bar on the left and a right-aligned value in a separate slot
+/// on the right, so every row's bar lines up vertically and text never overlaps
+/// the bar.
+fn aligned_bar_cell(
+    ui: &mut Ui,
+    total_w: f32,
+    bar_w: f32,
+    row_h: f32,
+    text: RichText,
+    fraction: f32,
+    color: Color32,
+) {
+    let gap = 6.0;
+    let text_w = (total_w - bar_w - gap).max(36.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, row_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 3.0, crate::theme::track_color(ui));
+            let fraction = if fraction.is_finite() {
+                fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if fraction > 0.0 {
+                let filled = egui::Rect::from_min_size(
+                    rect.min,
+                    egui::vec2((rect.width() * fraction).max(rect.height()), rect.height()),
+                );
+                painter.rect_filled(filled, 3.0, color);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(text_w, row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.add(egui::Label::new(text).truncate());
+                },
+            );
+        },
+    );
 }
 
 /// A number with a short bar of `fraction` (0..=1) before it, right
