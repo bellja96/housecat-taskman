@@ -1418,95 +1418,174 @@ fn busiest_table(
     // Bars rank the apps shown: each against the largest among them.
     let top_cpu = apps.iter().map(|a| a.cpu).fold(0.0, f32::max).max(1.0);
     let top_memory = apps.iter().map(|a| a.memory).max().unwrap_or(0).max(1);
-    egui::Grid::new("overview_apps")
-        .num_columns(5)
-        .striped(true)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            ui.strong(crate::i18n::tr("App"));
-            for h in ["CPU", crate::i18n::tr("Memory"), crate::i18n::tr("Processes")] {
-                crate::theme::right(ui, RichText::new(h).strong());
-            }
-            crate::theme::end_row(ui);
-            for a in &apps {
-                ui.horizontal(|ui| {
-                    let first = &a.instances[0];
-                    let icon = data
-                        .image_paths
-                        .get(&(first.pid, first.create_time))
-                        .and_then(|path| Some((path.as_str(), data.icons.get(path)?.as_deref()?)));
-                    crate::processes::app_icon(ui, icon);
-                    let response = ui.label(a.name).interact(egui::Sense::CLICK);
-                    crate::context_actions::menu(&response, ("overview-app", a.name, first.pid, first.create_time), |ui| {
-                        crate::context_actions::copy(ui, crate::i18n::tr("Name"), || a.name.to_owned());
-                        if crate::context_actions::action(ui, crate::i18n::tr("Show in Processes")) {
-                            intents.push(Intent::Reveal(first.clone()));
-                        }
-                        if crate::context_actions::action(ui, crate::i18n::tr("Limit…")) {
-                            intents.push(Intent::LimitApp(a.name.to_owned()));
-                        }
-                    });
-                });
-                let cpus = data.snapshot.as_ref().map_or(1, |s| s.system.logical_cpus);
-                let mut cpu = RichText::new(crate::i18n::percent(format!("{:.1}", a.cpu)));
-                let mut cpu_bar = crate::theme::CPU;
-                if let Some(color) = app_color(a.cpu, cpus) {
-                    cpu = cpu.color(crate::theme::text_color(ui, color));
-                    cpu_bar = color;
-                }
-                bar_cell(ui, cpu, a.cpu / top_cpu, cpu_bar);
-                bar_cell(
-                    ui,
-                    RichText::new(format_bytes(a.memory as f64)),
-                    (a.memory as f64 / top_memory as f64) as f32,
-                    crate::theme::MEMORY,
+    let avail = ui.available_width().max(260.0);
+    let spacing = 6.0;
+    let cpu_w = 92.0_f32;
+    let mem_w = 104.0_f32;
+    let proc_w = 64.0_f32;
+    let act_w = 88.0_f32;
+    let fixed = cpu_w + mem_w + proc_w + act_w + spacing * 4.0;
+    let app_w = (avail - fixed).max(80.0);
+    let row_h = ui.spacing().interact_size.y.max(20.0);
+
+    ui.scope(|ui| {
+        ui.set_width(avail);
+        ui.set_max_width(avail);
+        egui::Grid::new("overview_apps")
+            .num_columns(5)
+            .striped(true)
+            .min_col_width(0.0)
+            .spacing([spacing, 4.0])
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(app_w, row_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(egui::Label::new(RichText::new(crate::i18n::tr("App")).strong()).truncate());
+                    },
                 );
-                crate::theme::right(ui, a.instances.len().to_string());
-                ui.horizontal(|ui| {
-                    if ui.small_button(crate::i18n::tr("Details")).clicked() {
-                        intents.push(Intent::Reveal(a.instances[0].clone()));
-                    }
-                    ui.menu_button("⋯", |ui| {
-                        if ui
-                            .button(crate::i18n::tr("Efficiency mode"))
-                            .on_hover_text(crate::i18n::tr(
-                                "Run every process of this app in efficiency mode (EcoQoS).",
-                            ))
-                            .clicked()
-                        {
-                            for t in &a.instances {
-                                intents
-                                    .push(Intent::Command(t.clone(), Command::EcoQos(EcoQos::On)));
-                            }
-                        }
-                        if ui
-                            .button(crate::i18n::tr("Free memory"))
-                            .on_hover_text(crate::i18n::tr(
-                                "Move this app's memory to the standby list; it comes back as needed.",
-                            ))
-                            .clicked()
-                        {
-                            for t in &a.instances {
-                                intents.push(Intent::Command(t.clone(), Command::TrimMemory));
-                            }
-                        }
-                        if ui
-                            .button(crate::i18n::tr("Limit…"))
-                            .on_hover_text(crate::i18n::tr(
-                                "Give this app a permanent CPU / memory budget.",
-                            ))
-                            .clicked()
-                        {
-                            intents.push(Intent::LimitApp(a.name.to_owned()));
-                        }
-                    })
-                    .response
-                    .on_hover_text(crate::i18n::tr("More actions"));
-                    crate::theme::fill_row(ui);
-                });
+                for (w, h) in [
+                    (cpu_w, "CPU"),
+                    (mem_w, crate::i18n::tr("Memory")),
+                    (proc_w, crate::i18n::tr("Processes")),
+                ] {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(h).strong()).truncate());
+                        },
+                    );
+                }
+                ui.allocate_exact_size(egui::vec2(act_w, row_h), egui::Sense::hover());
                 crate::theme::end_row(ui);
-            }
-        });
+                for a in &apps {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(app_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let first = &a.instances[0];
+                            let icon = data
+                                .image_paths
+                                .get(&(first.pid, first.create_time))
+                                .and_then(|path| {
+                                    Some((path.as_str(), data.icons.get(path)?.as_deref()?))
+                                });
+                            crate::processes::app_icon(ui, icon);
+                            let response = ui
+                                .add(egui::Label::new(a.name).truncate())
+                                .on_hover_text(a.name)
+                                .interact(egui::Sense::CLICK);
+                            crate::context_actions::menu(
+                                &response,
+                                ("overview-app", a.name, first.pid, first.create_time),
+                                |ui| {
+                                    crate::context_actions::copy(
+                                        ui,
+                                        crate::i18n::tr("Name"),
+                                        || a.name.to_owned(),
+                                    );
+                                    if crate::context_actions::action(
+                                        ui,
+                                        crate::i18n::tr("Show in Processes"),
+                                    ) {
+                                        intents.push(Intent::Reveal(first.clone()));
+                                    }
+                                    if crate::context_actions::action(ui, crate::i18n::tr("Limit…"))
+                                    {
+                                        intents.push(Intent::LimitApp(a.name.to_owned()));
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    let cpus = data.snapshot.as_ref().map_or(1, |s| s.system.logical_cpus);
+                    let mut cpu = RichText::new(crate::i18n::percent(format!("{:.1}", a.cpu)));
+                    let mut cpu_bar = crate::theme::CPU;
+                    if let Some(color) = app_color(a.cpu, cpus) {
+                        cpu = cpu.color(crate::theme::text_color(ui, color));
+                        cpu_bar = color;
+                    }
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cpu_w, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            bar_cell(ui, cpu, a.cpu / top_cpu, cpu_bar);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(mem_w, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            bar_cell(
+                                ui,
+                                RichText::new(format_bytes(a.memory as f64)),
+                                (a.memory as f64 / top_memory as f64) as f32,
+                                crate::theme::MEMORY,
+                            );
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(proc_w, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(a.instances.len().to_string()).truncate());
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(act_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if ui.small_button(crate::i18n::tr("Details")).clicked() {
+                                intents.push(Intent::Reveal(a.instances[0].clone()));
+                            }
+                            ui.menu_button("⋯", |ui| {
+                                if ui
+                                    .button(crate::i18n::tr("Efficiency mode"))
+                                    .on_hover_text(crate::i18n::tr(
+                                        "Run every process of this app in efficiency mode (EcoQoS).",
+                                    ))
+                                    .clicked()
+                                {
+                                    for t in &a.instances {
+                                        intents.push(Intent::Command(
+                                            t.clone(),
+                                            Command::EcoQos(EcoQos::On),
+                                        ));
+                                    }
+                                }
+                                if ui
+                                    .button(crate::i18n::tr("Free memory"))
+                                    .on_hover_text(crate::i18n::tr(
+                                        "Move this app's memory to the standby list; it comes back as needed.",
+                                    ))
+                                    .clicked()
+                                {
+                                    for t in &a.instances {
+                                        intents.push(Intent::Command(
+                                            t.clone(),
+                                            Command::TrimMemory,
+                                        ));
+                                    }
+                                }
+                                if ui
+                                    .button(crate::i18n::tr("Limit…"))
+                                    .on_hover_text(crate::i18n::tr(
+                                        "Give this app a permanent CPU / memory budget.",
+                                    ))
+                                    .clicked()
+                                {
+                                    intents.push(Intent::LimitApp(a.name.to_owned()));
+                                }
+                            })
+                            .response
+                            .on_hover_text(crate::i18n::tr("More actions"));
+                        },
+                    );
+                    crate::theme::end_row(ui);
+                }
+            });
+    });
 }
 
 /// A number with a short bar of `fraction` (0..=1) before it, right
@@ -1975,7 +2054,7 @@ mod tests {
             .with_size([1300.0, 1600.0])
             .build_ui_state(
                 |ui, d: &mut Data| {
-                    overview(ui, d, &Layout::default());
+                    overview(ui, d, &Default::default());
                 },
                 crate::ui_tests::data(),
             );
@@ -1983,6 +2062,35 @@ mod tests {
         let busiest = h.get_by_label("Busiest apps right now").rect();
         let recent = h.get_by_label("Recent automatic actions").rect();
         assert!(busiest.max.x <= recent.min.x, "{busiest:?} {recent:?}");
+    }
+
+    #[test]
+    fn busiest_apps_stays_within_its_column_with_long_names() {
+        use egui_kittest::kittest::Queryable;
+        let mut d = crate::ui_tests::data();
+        {
+            let s = std::sync::Arc::make_mut(d.snapshot.as_mut().unwrap());
+            let long_name = "extremely-long-application-executable-name-that-must-not-overlap-recent-actions.exe";
+            s.processes.push(crate::ui_tests::proc(9991, 1, long_name, 85.0));
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .allow_missing_glyphs()
+            .with_size([1120.0, 1400.0])
+            .build_ui_state(
+                |ui, d: &mut Data| {
+                    overview(ui, d, &Default::default());
+                },
+                d,
+            );
+        h.run();
+        let recent = h.get_by_label("Recent automatic actions").rect();
+        for btn in h.query_all_by_label("Details") {
+            let rect = btn.rect();
+            assert!(
+                rect.max.x < recent.min.x,
+                "Busiest apps Details button {rect:?} overlapped Recent automatic actions {recent:?}"
+            );
+        }
     }
 
     #[test]
