@@ -8,7 +8,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
-    <Version>0.41.10</Version>
+    <Version>0.41.11</Version>
     <Company>Housecat</Company>
     <Authors>Housecat</Authors>
     <Product>Housecat TaskMan hardware provider</Product>

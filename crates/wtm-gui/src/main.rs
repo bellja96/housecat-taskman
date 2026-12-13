@@ -227,6 +227,9 @@ fn launch_arguments(args: Vec<String>) -> Vec<String> {
 
 /// Held by the running Housecat TaskMan window of this session.
 const INSTANCE_MUTEX: &str = r"Local\Housecat TaskMan-GUI";
+/// Auto-reset Win32 Event signaled by a second launch (including Ctrl+Shift+Esc
+/// IFEO redirection at Medium integrity) to wake an elevated tray window.
+pub(crate) const SHOW_EVENT: &str = r"Local\HousecatTaskMan-Show";
 
 /// How long a new copy waits for the one it replaces to exit.
 const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -239,10 +242,14 @@ fn replaced_pid(args: &[String]) -> Option<u32> {
     args.get(at + 1)?.parse().ok()
 }
 
-/// Brings the running copy's window forward. It may still be starting, so
-/// it is looked for a few times.
+/// Brings the running copy's window forward. Signals the cross-integrity show
+/// event first (so a Medium-integrity Ctrl+Shift+Esc launch can wake an
+/// elevated tray window across UIPI), falling back to Win32 window lookup.
 fn show_other_instance() {
     for _ in 0..10 {
+        if wtm_core::window::signal_show_event(SHOW_EVENT) {
+            return;
+        }
         if let Some((window, _)) = wtm_core::window::find_other("Housecat TaskMan") {
             wtm_core::window::bring_to_front(window);
             wtm_core::window::release_topmost(window);

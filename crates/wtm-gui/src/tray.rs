@@ -122,7 +122,7 @@ fn hide_window_with(ctx: &egui::Context, window: isize, hide: impl FnOnce(isize)
 
 /// Shows the window; the native handle also works while egui is hidden and
 /// paints nothing.
-fn show_window(ctx: &egui::Context, window: &AtomicIsize) {
+pub(crate) fn show_window(ctx: &egui::Context, window: &AtomicIsize) {
     let hwnd = window.load(Ordering::Relaxed);
     if hwnd != 0 {
         wtm_core::window::bring_to_front(hwnd);

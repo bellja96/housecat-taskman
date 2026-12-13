@@ -219,6 +219,95 @@ pub fn single_instance(name: &str) -> Option<InstanceLock> {
     }
 }
 
+/// Watches a named auto-reset Win32 Event (`Local\...`) and calls `on_show`
+/// whenever another process signals it via [`signal_show_event`].
+///
+/// The event carries a Medium mandatory integrity label and grants
+/// `EVENT_MODIFY_STATE` to interactive users so a Medium-integrity launch
+/// (such as `Ctrl+Shift+Esc` IFEO redirection) can wake an elevated window
+/// across Windows UIPI.
+pub fn watch_show_event(name: &str, on_show: impl Fn() + Send + 'static) -> bool {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    // SYSTEM and Admins: full; Interactive Users: SYNCHRONIZE | EVENT_MODIFY_STATE;
+    // Mandatory label: Medium (no-write-up) so Medium-integrity callers can SetEvent.
+    const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)";
+    let sddl_wide: Vec<u16> = SDDL.encode_utf16().chain([0]).collect();
+    let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl_wide` is NUL-terminated; on success `sd` is freed with `LocalFree`.
+    let has_sd = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok()
+    };
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+    // SAFETY: `name_wide` is NUL-terminated; `sa` is valid when `has_sd` is true.
+    let event = unsafe {
+        CreateEventW(
+            has_sd.then_some(&raw const sa),
+            false,
+            false,
+            PCWSTR(name_wide.as_ptr()),
+        )
+    };
+    if has_sd && !sd.0.is_null() {
+        // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+        let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    }
+    let Ok(handle) = event else {
+        return false;
+    };
+    let raw = handle.0 as usize;
+    std::thread::Builder::new()
+        .name("show-event".into())
+        .spawn(move || {
+            let h = HANDLE(raw as *mut core::ffi::c_void);
+            loop {
+                // SAFETY: `h` is a valid event handle owned exclusively by this thread.
+                let wait = unsafe { WaitForSingleObject(h, INFINITE) };
+                if wait == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                    on_show();
+                } else {
+                    break;
+                }
+            }
+            // SAFETY: owned by this thread.
+            let _ = unsafe { CloseHandle(h) };
+        })
+        .is_ok()
+}
+
+/// Signals an event created by [`watch_show_event`], waking the primary
+/// instance even if it runs elevated at High integrity.
+pub fn signal_show_event(name: &str) -> bool {
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: `wide` is NUL-terminated; handle is closed immediately after signaling.
+    let Ok(h) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }) else {
+        return false;
+    };
+    // SAFETY: `h` is a valid event handle opened with `EVENT_MODIFY_STATE`.
+    let signaled = unsafe { SetEvent(h) }.is_ok();
+    // SAFETY: owned by this call.
+    let _ = unsafe { CloseHandle(h) };
+    signaled
+}
+
 /// Calls `on_end` once Windows ends the session, or Restart Manager (an
 /// installer replacing our files) asks the program to close. Both are
 /// announced only to top-level windows with `WM_ENDSESSION`, which the
@@ -1007,6 +1096,21 @@ mod tests {
         assert!(single_instance(&name).is_none(), "already held");
         drop(first);
         assert!(single_instance(&name).is_some(), "released on drop");
+    }
+
+    #[test]
+    fn show_event_signals_and_wakes_listener() {
+        let name = format!(r"Local\wtm-show-event-test-{}", std::process::id());
+        assert!(!signal_show_event(&name));
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(watch_show_event(&name, move || {
+            let _ = tx.send(());
+        }));
+        assert!(signal_show_event(&name));
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "listener did not wake on signal"
+        );
     }
 
     #[test]

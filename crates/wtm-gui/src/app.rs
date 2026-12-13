@@ -631,6 +631,11 @@ impl App {
             backend.notifications.clone(),
             backend.window.clone(),
         );
+        let show_ctx = cc.egui_ctx.clone();
+        let show_window = backend.window.clone();
+        wtm_core::window::watch_show_event(crate::SHOW_EVENT, move || {
+            crate::tray::show_window(&show_ctx, &show_window);
+        });
         let first_run = cc.storage.is_none_or(|s| s.get_string(PREFS_KEY).is_none());
         if !cfg!(test) {
             backend.send(UiCommand::ConfigureGuiStartup(
