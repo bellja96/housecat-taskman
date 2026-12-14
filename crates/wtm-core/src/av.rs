@@ -66,18 +66,6 @@ pub const YARA_COMMUNITY_FEEDS: &[YaraFeedSpec] = &[
         category: "Exploit Frameworks",
         url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_metasploit_payloads.yar",
     },
-    YaraFeedSpec {
-        id: "gen_webshells",
-        label: "Signature-Base: Webshells & Backdoors",
-        category: "Webshells",
-        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_webshells.yar",
-    },
-    YaraFeedSpec {
-        id: "gen_cn_hacktools",
-        label: "Signature-Base: Post-Exploitation Hacktools",
-        category: "Offensive Tooling",
-        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_cn_hacktools.yar",
-    },
 ];
 
 /// Primary community feed URL (kept for backwards compatibility).
@@ -311,16 +299,15 @@ fn inspect_yara_feeds() -> (Vec<YaraFeedStatus>, usize) {
 
 fn load_community_yara_rules() -> Vec<SimpleYaraRule> {
     let mut rules = Vec::new();
-    if let Some(dir) = signatures_dir().map(|d| d.join("yara"))
-        && let Ok(entries) = fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("yar")
-                && let Ok(text) = fs::read_to_string(&path)
-            {
-                rules.extend(parse_yara_string_rules(&text));
-            }
+    let Some(dir) = signatures_dir().map(|d| d.join("yara")) else {
+        return rules;
+    };
+    // Only load rules from the currently subscribed low-FP feeds (ignoring any
+    // previously cached noisy feeds like gen_cn_hacktools.yar / gen_webshells.yar).
+    for feed in YARA_COMMUNITY_FEEDS {
+        let path = dir.join(format!("{}.yar", feed.id));
+        if let Ok(text) = fs::read_to_string(&path) {
+            rules.extend(parse_yara_string_rules(&text));
         }
     }
     rules
@@ -355,12 +342,14 @@ fn push_filtered_rule(rules: &mut Vec<SimpleYaraRule>, name: String, needles: Ve
     if needles.is_empty() {
         return;
     }
-    // Low-FP guard: single-string rules must have a long, high-specificity literal
-    // (>= 14 bytes); multi-string rules require at least 2 distinct literals.
-    if needles.len() == 1 && needles[0].len() < 14 {
+    // Strict low-FP guard:
+    // - Single-string rules must have a long, high-specificity literal (>= 20 bytes).
+    // - Multi-string rules must match ALL extracted literals (never partial 2-of-N
+    //   which can match generic HTTP/WinAPI strings inside browsers & apps).
+    if needles.len() == 1 && needles[0].len() < 20 {
         return;
     }
-    let min_matches = needles.len().min(2);
+    let min_matches = needles.len();
     rules.push(SimpleYaraRule {
         name,
         needles,
@@ -404,7 +393,7 @@ pub fn parse_yara_string_rules(source: &str) -> Vec<SimpleYaraRule> {
                 && let Some(end) = quoted.find('"')
             {
                 let literal = &quoted[..end];
-                if literal.len() >= 10 {
+                if literal.len() >= 12 {
                     current_needles.push(literal.as_bytes().to_vec());
                 }
             }

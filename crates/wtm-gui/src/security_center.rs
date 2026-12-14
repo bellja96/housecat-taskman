@@ -1713,7 +1713,7 @@ pub fn show_security_updates(
                 if let Some(dir) = wtm_core::av::signatures_dir().map(|d| d.join("yara")) {
                     ui.weak(format!("Rules folder: {}", dir.display()));
                 }
-                ui.weak("Subscribes to 8 curated, low-false-positive Nextron Signature-Base feeds updated automatically every hour.");
+                ui.weak("Subscribes to 6 curated, low-false-positive Nextron Signature-Base feeds updated automatically every hour.");
                 if !state.sig_status.yara_feeds.is_empty() {
                     ui.add_space(6.0);
                     egui::Grid::new("yara_feeds_grid")

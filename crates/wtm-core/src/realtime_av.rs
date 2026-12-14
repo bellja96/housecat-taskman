@@ -252,7 +252,15 @@ impl SharedState {
         }
 
         // 2. Fast in-memory YARA-X scan (< 2 ms)
+        // Safety guard: never trigger a YARA-X string-pattern block on a validly
+        // Authenticode-signed executable (e.g. Chrome, Edge, system/vendor apps);
+        // signed binaries are still scanned by the full Housecat Security Engine DB.
+        let is_signed_binary = matches!(
+            signature(&path.to_string_lossy()),
+            Signature::Signed { .. }
+        );
         if cfg.yara_enabled
+            && !is_signed_binary
             && let Ok(rules) = self.yara_rules.lock()
             && let Some(hit) = scan_single_file_yara(path, &rules)
         {
