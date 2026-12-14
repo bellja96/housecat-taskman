@@ -101,6 +101,9 @@ pub struct SecurityCenterState {
     pub protection_paused_until: Option<Instant>,
     paused_saved_flags: Option<(bool, bool)>,
     pub self_defense: wtm_core::self_defense::SelfDefenseState,
+    pub sd_main_running: bool,
+    pub sd_watchdog_running: bool,
+    last_sd_poll: Option<Instant>,
 
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -153,6 +156,9 @@ impl Default for SecurityCenterState {
             protection_paused_until: None,
             paused_saved_flags: None,
             self_defense: wtm_core::self_defense::SelfDefenseState::load(),
+            sd_main_running: false,
+            sd_watchdog_running: false,
+            last_sd_poll: None,
             tx,
             rx,
         }
@@ -304,6 +310,17 @@ impl SecurityCenterState {
         {
             self.resume_all_protection();
             ctx.request_repaint();
+        }
+        // Periodically refresh live Self-Defense service health (~3s) directly from SCM.
+        if self
+            .last_sd_poll
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.last_sd_poll = Some(Instant::now());
+            self.self_defense = wtm_core::self_defense::SelfDefenseState::load();
+            let (main_ok, wd_ok) = wtm_core::self_defense::service_health();
+            self.sd_main_running = main_ok;
+            self.sd_watchdog_running = wd_ok;
         }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -745,23 +762,8 @@ pub fn show_overview(
             // Self-Defense (Anti-Tamper) Module
             crate::theme::card(ui, "Self-Defense (Anti-Tamper)", |ui| {
                 let sd_active = state.self_defense.is_actively_enforcing();
-                let svcs: &[wtm_core::ServiceEntry] = data
-                    .services
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let main_running = svcs
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::MAIN_SERVICE))
-                    .is_some_and(|s| s.state == wtm_core::ServiceState::Running);
-                let wd_running = svcs
-                    .iter()
-                    .find(|s| {
-                        s.name
-                            .eq_ignore_ascii_case(wtm_core::self_defense::WATCHDOG_SERVICE)
-                    })
-                    .is_some_and(|s| s.state == wtm_core::ServiceState::Running);
+                let main_running = state.sd_main_running;
+                let wd_running = state.sd_watchdog_running;
 
                 ui.horizontal_wrapped(|ui| {
                     let (label, color) = if sd_active {
@@ -798,6 +800,12 @@ pub fn show_overview(
                             &format!("Tamper attempts blocked: {}", state.self_defense.tamper_events),
                             BAD,
                         );
+                        if ui.small_button("Clear").clicked()
+                            && let Ok(cleared) =
+                                wtm_core::self_defense::SelfDefenseState::clear_tamper_log()
+                        {
+                            state.self_defense = cleared;
+                        }
                     }
                 });
                 ui.add_space(6.0);

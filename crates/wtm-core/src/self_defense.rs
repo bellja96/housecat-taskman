@@ -145,6 +145,28 @@ impl SelfDefenseState {
         s.last_tamper_message = message.to_owned();
         let _ = s.save();
     }
+
+    pub fn clear_tamper_log() -> Result<Self, String> {
+        let mut s = Self::load();
+        s.tamper_events = 0;
+        s.last_tamper_message.clear();
+        s.save()?;
+        Ok(s)
+    }
+}
+
+/// Directly queries the Windows Service Control Manager for the live running
+/// state of `(HousecatTaskMan, HousecatWatchdog)`.
+pub fn service_health() -> (bool, bool) {
+    let Ok(svcs) = crate::list_services() else {
+        return (false, false);
+    };
+    let is_running = |name: &str| {
+        svcs.iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+            .is_some_and(|s| s.state == crate::ServiceState::Running)
+    };
+    (is_running(MAIN_SERVICE), is_running(WATCHDOG_SERVICE))
 }
 
 /// Applies or relaxes the hardened DACL on the current process.

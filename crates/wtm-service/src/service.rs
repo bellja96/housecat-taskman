@@ -59,6 +59,7 @@ fn watchdog_main(_args: Vec<OsString>) {
     };
     let _ = handle.set_service_status(status(ServiceState::Running));
 
+    let started_at = Instant::now();
     let mut last_enforcing: Option<bool> = None;
     loop {
         if rx.recv_timeout(Duration::from_millis(1500)).is_ok() {
@@ -72,7 +73,8 @@ fn watchdog_main(_args: Vec<OsString>) {
             last_enforcing = Some(enforcing);
         }
         if enforcing {
-            guard_peer_service(SERVICE_NAME);
+            let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
+            guard_peer_service(SERVICE_NAME, record_tamper);
         }
     }
 
@@ -81,8 +83,10 @@ fn watchdog_main(_args: Vec<OsString>) {
 
 /// Verifies that `peer` Windows service is configured for Automatic start and
 /// running; if tampered (disabled or stopped), immediately restores and
-/// restarts it and logs a Self-Defense tamper remediation.
-fn guard_peer_service(peer: &str) {
+/// restarts it. During the initial 10-second boot/MSI grace window
+/// (`record_tamper == false`), peer startup is ensured quietly without logging
+/// a false tamper alert.
+fn guard_peer_service(peer: &str, record_tamper: bool) {
     let Ok(svcs) = wtm_core::list_services() else {
         return;
     };
@@ -91,15 +95,19 @@ fn guard_peer_service(peer: &str) {
     };
     if svc.start_type == Some(wtm_core::StartType::Disabled) {
         let _ = wtm_core::set_start_type(peer, wtm_core::StartType::Automatic);
-        wtm_core::self_defense::SelfDefenseState::record_tamper(&format!(
-            "Restored tampered StartType on {peer} back to Automatic"
-        ));
+        if record_tamper {
+            wtm_core::self_defense::SelfDefenseState::record_tamper(&format!(
+                "Restored tampered StartType on {peer} back to Automatic"
+            ));
+        }
     }
     if svc.state == wtm_core::ServiceState::Stopped {
         let _ = wtm_core::start_service(peer);
-        wtm_core::self_defense::SelfDefenseState::record_tamper(&format!(
-            "Restarted unexpectedly stopped service {peer}"
-        ));
+        if record_tamper {
+            wtm_core::self_defense::SelfDefenseState::record_tamper(&format!(
+                "Restarted unexpectedly stopped service {peer}"
+            ));
+        }
     }
 }
 
@@ -208,6 +216,7 @@ fn run_service(
     let guard_thread = std::thread::Builder::new()
         .name("hck-self-defense".into())
         .spawn(move || {
+            let started_at = Instant::now();
             let mut last_enforcing: Option<bool> = None;
             while !guard_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let sd = wtm_core::self_defense::SelfDefenseState::load();
@@ -218,7 +227,8 @@ fn run_service(
                     last_enforcing = Some(enforcing);
                 }
                 if enforcing {
-                    guard_peer_service(WATCHDOG_SERVICE_NAME);
+                    let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
+                    guard_peer_service(WATCHDOG_SERVICE_NAME, record_tamper);
                 }
                 for _ in 0..20 {
                     if guard_flag.load(std::sync::atomic::Ordering::Relaxed) {
