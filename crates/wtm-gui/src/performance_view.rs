@@ -12,7 +12,7 @@ pub enum Page {
     Gpu,
     Network,
     Disk,
-    /// A Housecat TaskMan addition: Task Manager has no battery page.
+    /// A TaskCat addition: Task Manager has no battery page.
     Battery,
     #[default]
     #[serde(other)]

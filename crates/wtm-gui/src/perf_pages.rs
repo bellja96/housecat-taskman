@@ -344,7 +344,7 @@ fn core_speeds(ui: &mut Ui, cores: &[f64]) {
 }
 
 /// The battery: its charge over time and what Windows reports now. A
-/// Housecat TaskMan addition; capacity and wear are on the Devices page.
+/// TaskCat addition; capacity and wear are on the Devices page.
 pub fn battery(ui: &mut Ui, data: &Data, view: &mut crate::charts::State) {
     let Some(b) = data.perf_facts.battery else {
         return;
@@ -416,7 +416,7 @@ pub fn top_processes(ui: &mut Ui, data: &Data, network: bool) {
     }));
     if network && !snap.net_traced {
         ui.weak(crate::i18n::tr(
-            "Per-process network needs the Housecat TaskMan service or administrator rights",
+            "Per-process network needs the TaskCat service or administrator rights",
         ));
         return;
     }

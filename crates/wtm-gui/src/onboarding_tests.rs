@@ -163,7 +163,7 @@ fn onboarding_language_failure_preserves_choices_and_allows_retry() {
 fn onboarding_next_back_skip_discards_draft_and_saves_marker() {
     let mut h = onboarding_app([1000.0, 740.0], Language::English, false);
     h.run_steps(3);
-    assert!(h.query_by_label("Welcome to Housecat TaskMan").is_some());
+    assert!(h.query_by_label("Welcome to TaskCat").is_some());
     let before = h.state().state.setup_snapshot(&h.ctx);
     h.get_by_label("Next").click();
     h.run_steps(2);

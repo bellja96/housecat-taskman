@@ -1,4 +1,4 @@
-//! The look of Housecat TaskMan: colours, the light and dark styles, and drawing
+//! The look of TaskCat: colours, the light and dark styles, and drawing
 //! helpers shared by the tabs (cards, sparklines, ring gauges).
 
 use std::collections::VecDeque;

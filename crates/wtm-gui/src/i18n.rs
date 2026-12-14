@@ -871,7 +871,7 @@ mod tests {
             ("power plan High performance for 'Render'", Some("Render")),
             ("power plan Balanced again", Some("Balanced")),
             (
-                "Housecat TaskMan: 'Render' keeps the computer awake",
+                "TaskCat: 'Render' keeps the computer awake",
                 Some("'Render'"),
             ),
         ] {
@@ -1093,7 +1093,7 @@ mod tests {
     fn a_refusal_detail_stays_under_its_translated_message() {
         let _scope = scope(Language::Turkish);
         let head =
-            "Task Manager replacement requires an administrator-protected Housecat TaskMan installation";
+            "Task Manager replacement requires an administrator-protected TaskCat installation";
         assert_ne!(tr(head), head, "the first line has a translation");
         let detail = r"C:\: owned by PC\ana (S-1-5-21-1-2-3-1001)";
         assert_eq!(

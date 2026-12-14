@@ -1,4 +1,4 @@
-//! The Housecat TaskMan logo, drawn in code so every size is crisp: a stylized
+//! The TaskCat logo, drawn in code so every size is crisp: a stylized
 //! geometric housecat with pointed ears, emerald eyes, an amber nose, and a
 //! performance gauge arc on a dark tile.
 //!

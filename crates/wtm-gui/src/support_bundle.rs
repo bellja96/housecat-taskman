@@ -446,7 +446,7 @@ fn build_with(input: &Input<'_>, options: Options, account: Account) -> String {
         s.push_str(text);
         s.push('\n');
     };
-    line("Housecat TaskMan support bundle");
+    line("TaskCat support bundle");
     line(&format!("Created: {}", input.created));
     line(if options.names_and_paths {
         "Process names and paths: included"
@@ -665,7 +665,7 @@ impl View {
         let slot = Arc::new(Mutex::new(None));
         let (out, ctx2, text, ask) = (slot.clone(), ctx.clone(), self.text.clone(), self.ask);
         let suggested = format!(
-            "Housecat TaskMan-support-{}.txt",
+            "TaskCat-support-{}.txt",
             chrono::Local::now().format("%Y%m%d-%H%M")
         );
         let job = Box::new(move || {
@@ -902,7 +902,7 @@ mod tests {
             event(EventLevel::Info, None, "started"),
         ];
         let input = Input {
-            diagnostics: "Housecat TaskMan diagnostic information\nVersion: 0.35.0".into(),
+            diagnostics: "TaskCat diagnostic information\nVersion: 0.35.0".into(),
             engine: "service",
             gui_elevated: false,
             service_error: Some(r"pipe \\fileserver\share\x denied"),
@@ -1132,7 +1132,7 @@ mod tests {
     #[test]
     fn what_is_saved_is_what_was_shown() {
         fn ask(_: isize, suggested: &str) -> Result<Option<PathBuf>, String> {
-            assert!(suggested.starts_with("Housecat TaskMan-support-") && suggested.ends_with(".txt"));
+            assert!(suggested.starts_with("TaskCat-support-") && suggested.ends_with(".txt"));
             Ok(Some(save_target()))
         }
         let mut h = harness(View::with_seams(ask, inline));

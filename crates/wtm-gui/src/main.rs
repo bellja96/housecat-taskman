@@ -104,7 +104,7 @@ fn options(visible: bool) -> eframe::NativeOptions {
         // driver libraries than wgpu's Direct3D/Vulkan back ends.
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Housecat TaskMan")
+            .with_title("TaskCat")
             .with_visible(visible)
             .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE)
@@ -170,7 +170,7 @@ fn main() -> eframe::Result {
     if let Some(pid) = replaced_pid(&args) {
         wtm_core::launch::wait_for_exit(pid, REPLACE_WAIT);
     }
-    // One Housecat TaskMan per session: a second start shows the first one's window
+    // One TaskCat per session: a second start shows the first one's window
     // (`--new-instance` starts another one anyway).
     let _instance = if args.iter().any(|a| a == "--new-instance") {
         None
@@ -203,11 +203,11 @@ fn main() -> eframe::Result {
     let _ = wtm_core::gui_startup::ensure_autostart_registered();
     harden();
     eframe::run_native(
-        "Housecat TaskMan",
+        "TaskCat",
         options(!background),
         Box::new(move |cc| {
             // Signing out, shutting down or an installer replacing our files
-            // closes Housecat TaskMan even while it waits in the tray.
+            // closes TaskCat even while it waits in the tray.
             let ctx = cc.egui_ctx.clone();
             wtm_core::window::watch_session_end(move || tray::request_exit(&ctx));
             Ok(Box::new(app::App::new(cc, background, startup_error)))
@@ -216,7 +216,7 @@ fn main() -> eframe::Result {
 }
 
 /// IFEO appends the original Task Manager executable and its arguments.
-/// They belong to Windows, never to Housecat TaskMan's startup/control switches.
+/// They belong to Windows, never to TaskCat's startup/control switches.
 fn launch_arguments(args: Vec<String>) -> Vec<String> {
     if args
         .first()
@@ -228,7 +228,7 @@ fn launch_arguments(args: Vec<String>) -> Vec<String> {
     }
 }
 
-/// Held by the running Housecat TaskMan window of this session.
+/// Held by the running TaskCat window of this session.
 const INSTANCE_MUTEX: &str = r"Local\Housecat TaskMan-GUI";
 /// Auto-reset Win32 Event signaled by a second launch (including Ctrl+Shift+Esc
 /// IFEO redirection at Medium integrity) to wake an elevated tray window.
@@ -253,7 +253,7 @@ fn show_other_instance() {
         if wtm_core::window::signal_show_event(SHOW_EVENT) {
             return;
         }
-        if let Some((window, _)) = wtm_core::window::find_other("Housecat TaskMan") {
+        if let Some((window, _)) = wtm_core::window::find_other("TaskCat") {
             wtm_core::window::bring_to_front(window);
             wtm_core::window::release_topmost(window);
             return;
@@ -324,7 +324,7 @@ mod tests {
         ));
         let viewport = super::options(true).viewport;
         assert_eq!(super::options(false).viewport.visible, Some(false));
-        assert_eq!(viewport.title.as_deref(), Some("Housecat TaskMan"));
+        assert_eq!(viewport.title.as_deref(), Some("TaskCat"));
         assert_eq!(viewport.inner_size, Some(eframe::egui::vec2(1240.0, 780.0)));
         assert_eq!(
             viewport.min_inner_size,

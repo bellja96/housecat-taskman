@@ -71,8 +71,8 @@ pub fn telegram(ui: &mut Ui, data: &Data, view: &mut TelegramView) -> Vec<UiComm
                 let error = data.service_error.as_deref();
                 let warning = match service_problem(error) {
                     ServiceProblem::NotRunning => crate::i18n::tr(
-                        "The bot runs in the Housecat TaskMan service, which is not running. Install \
-                         Housecat TaskMan with the MSI to use it.",
+                        "The bot runs in the TaskCat service, which is not running. Install \
+                         TaskCat with the MSI to use it.",
                     )
                     .to_owned(),
                     problem => problem.describe(NO_TELEGRAM, error),
@@ -299,7 +299,7 @@ fn steps(ui: &mut Ui) {
                 "4. Add that ID to Allowed chat IDs and Save. Send /help to the bot.",
             ));
             ui.weak(crate::i18n::tr(
-                "The token is stored in %ProgramData%\\Housecat TaskMan\\telegram.toml, readable only by \
+                "The token is stored in %ProgramData%\\TaskCat\\telegram.toml, readable only by \
                  administrators. Anyone with the token can read what the bot sends, so keep it \
                  private; chats not on the list cannot give commands.",
             ));
@@ -364,21 +364,21 @@ mod tests {
     fn connection_warnings_send_users_to_the_right_recovery() {
         let mut failures = Vec::new();
         for (error, expected, misleading) in [
-            (None, "Install Housecat TaskMan with the MSI", "Restart Housecat TaskMan"),
+            (None, "Install TaskCat with the MSI", "Restart TaskCat"),
             (
                 Some("service speaks protocol 19, client 20"),
                 "Update it with the installer of version",
-                "Restart Housecat TaskMan",
+                "Restart TaskCat",
             ),
             (
                 Some("service speaks protocol 21, client 20"),
-                "Restart Housecat TaskMan",
+                "Restart TaskCat",
                 "Update it with the installer of version",
             ),
             (
                 Some("the pipe is not served by the Housecat TaskMan service"),
                 "another program answers",
-                "Install Housecat TaskMan with the MSI",
+                "Install TaskCat with the MSI",
             ),
         ] {
             let data = Data {

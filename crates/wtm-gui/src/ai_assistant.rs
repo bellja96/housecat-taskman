@@ -382,7 +382,7 @@ pub fn settings(ui: &mut Ui, view: &mut AiSettingsView) {
     crate::theme::option_group(ui, crate::i18n::tr("Use it from other AI apps (MCP)"));
     ui.scope(|ui| {
             ui.label(crate::i18n::tr(
-            "Claude Desktop, Claude Code and other MCP clients can query Housecat TaskMan directly. Add this command as a stdio MCP server:",
+            "Claude Desktop, Claude Code and other MCP clients can query TaskCat directly. Add this command as a stdio MCP server:",
         ));
             // wtm.exe is installed beside this window's executable.
             let wtm = std::env::current_exe()
@@ -456,7 +456,7 @@ fn system_presets() -> [&'static str; 4] {
     [
         crate::i18n::tr("What slows this PC down?"),
         crate::i18n::tr("Which startup programs can I safely disable?"),
-        crate::i18n::tr("Explain what Housecat TaskMan did recently"),
+        crate::i18n::tr("Explain what TaskCat did recently"),
         crate::i18n::tr("Does anything look suspicious?"),
     ]
 }

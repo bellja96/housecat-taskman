@@ -302,11 +302,11 @@ mod tests {
                 .is_some()
         );
         let mut h = page(loaded(Err(
-            "Usage history is recorded by the Housecat TaskMan service".into(),
+            "Usage history is recorded by the TaskCat service".into(),
         )));
         h.run();
         assert!(
-            h.query_by_label_contains("recorded by the Housecat TaskMan service")
+            h.query_by_label_contains("recorded by the TaskCat service")
                 .is_some()
         );
         let mut h = page(loaded(Ok(Some(DeviceHistory {

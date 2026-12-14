@@ -33,7 +33,7 @@ struct NumberIcon {
 
 const SIZE: u32 = 32;
 
-/// The Housecat TaskMan logo at tray size.
+/// The TaskCat logo at tray size.
 fn icon() -> Option<Icon> {
     Icon::from_rgba(crate::logo::rgba(SIZE), SIZE, SIZE).ok()
 }
@@ -105,7 +105,7 @@ pub fn exit_requested(ctx: &egui::Context) -> bool {
         .unwrap_or(false)
 }
 
-/// Hides the window to the tray. Another Housecat TaskMan start shows this window
+/// Hides the window to the tray. Another TaskCat start shows this window
 /// through Win32 alone, which winit does not notice: it still counts the
 /// window as hidden and skips `Visible(false)` as no change, so the close
 /// button did nothing after a second start. The native call hides it then.
@@ -173,7 +173,7 @@ impl Tray {
         notifications: Arc<AtomicBool>,
         window: Arc<AtomicIsize>,
     ) -> Option<Self> {
-        let show = MenuItem::new(crate::i18n::tr("Show Housecat TaskMan"), true, None);
+        let show = MenuItem::new(crate::i18n::tr("Show TaskCat"), true, None);
         let free_memory = MenuItem::new(crate::i18n::tr("Free memory now"), true, None);
         let notify = CheckMenuItem::new(
             crate::i18n::tr("Notifications"),
@@ -211,7 +211,7 @@ impl Tray {
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("Housecat TaskMan")
+            .with_tooltip("TaskCat")
             .with_icon(icon()?)
             .build()
             .ok()?;
@@ -229,7 +229,7 @@ impl Tray {
             notify,
             exit,
             icon,
-            tooltip: "Housecat TaskMan".into(),
+            tooltip: "TaskCat".into(),
             load_step: None,
         })
     }
@@ -373,7 +373,7 @@ impl Tray {
 
     pub fn localize(&mut self) {
         let labels = [
-            crate::i18n::tr("Show Housecat TaskMan"),
+            crate::i18n::tr("Show TaskCat"),
             crate::i18n::tr("Free memory now"),
             crate::i18n::tr("Notifications"),
             crate::i18n::tr("Exit"),

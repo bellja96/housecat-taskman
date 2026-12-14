@@ -1073,6 +1073,11 @@ fn evaluate_insights(
     };
     let (raised, restores) = insights.update(findings, &config.insights);
     for f in raised {
+        if f.kind == wtm_policy::FindingKind::HandleGrowth
+            && f.app.eq_ignore_ascii_case("system")
+        {
+            continue;
+        }
         shared
             .events
             .notable(None, format!("{}: {:?} - {}", f.app, f.kind, f.detail));

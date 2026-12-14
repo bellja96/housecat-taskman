@@ -92,7 +92,7 @@ pub fn about(
                     88.0
                 };
                 ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(size, size)));
-                ui.label(RichText::new("Housecat TaskMan").size(34.0).strong().color(ACCENT));
+                ui.label(RichText::new("TaskCat").size(34.0).strong().color(ACCENT));
                 let mut hearts = egui::text::LayoutJob::default();
                 let font = egui::FontId::proportional(22.0);
                 hearts.append(
@@ -111,6 +111,7 @@ pub fn about(
                     egui::TextFormat::simple(font, egui::Color32::from_rgb(249, 115, 22)),
                 );
                 ui.label(hearts);
+                ui.label(RichText::new("Built by your favorite Housecat").size(15.0).italics());
                 ui.label(
                     RichText::new(crate::i18n::tr(
                         "The Windows task manager that keeps your PC responsive",
@@ -285,7 +286,7 @@ mod tests {
                 );
             });
         h.run();
-        assert!(h.query_all_by_label("Housecat TaskMan").next().is_some());
+        assert!(h.query_all_by_label("TaskCat").next().is_some());
         assert!(h.query_by_label_contains("github").is_none());
         assert!(h.query_by_label_contains("MIT").is_none());
         assert!(h.query_by_label_contains("Ersin").is_none());

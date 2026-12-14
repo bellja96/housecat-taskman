@@ -66,9 +66,9 @@ pub fn hosted_services(services: &[ServiceEntry]) -> HostedServices {
 /// Per-app summaries plus the service's current long-term findings.
 pub type AppHistory = (Vec<AppStats>, Vec<Finding>);
 
-const NO_SERVICE: &str = "Usage history is recorded by the Housecat TaskMan service";
-const NO_CONFIG: &str = "The configuration belongs to the Housecat TaskMan service";
-pub(crate) const NO_TELEGRAM: &str = "The Telegram bot runs in the Housecat TaskMan service";
+const NO_SERVICE: &str = "Usage history is recorded by the TaskCat service";
+const NO_CONFIG: &str = "The configuration belongs to the TaskCat service";
+pub(crate) const NO_TELEGRAM: &str = "The Telegram bot runs in the TaskCat service";
 
 /// Why `what` (one of the constants above) is unavailable: the service is not
 /// running, or it is another version that this window cannot talk to.
@@ -107,11 +107,11 @@ impl ServiceProblem {
                 )
             }
             Self::Newer => crate::i18n::format(
-                "{0}, but the installed service is newer than this window ({1}). Restart Housecat TaskMan, or update it with the latest installer.",
+                "{0}, but the installed service is newer than this window ({1}). Restart TaskCat, or update it with the latest installer.",
                 &[what.to_string(), error.to_string()],
             ),
             Self::Impostor => crate::i18n::format(
-                "{0}, but another program answers in its place, so Housecat TaskMan does not use it.",
+                "{0}, but another program answers in its place, so TaskCat does not use it.",
                 &[what.to_string()],
             ),
             Self::NotRunning => {
@@ -632,7 +632,7 @@ pub enum UiCommand {
     WatchExit(ProcessRef),
     /// Close and start again the Explorer that shows the desktop.
     RestartExplorer,
-    /// Open the real Windows Task Manager once, past Housecat TaskMan's replacement.
+    /// Open the real Windows Task Manager once, past TaskCat's replacement.
     OpenWindowsTaskManager,
     /// Disconnect or sign out a logon session.
     Session {
@@ -652,7 +652,7 @@ pub enum UiCommand {
         line: String,
         elevated: bool,
     },
-    /// Start Housecat TaskMan again with administrator rights and close this window.
+    /// Start TaskCat again with administrator rights and close this window.
     RestartElevated,
     /// Show a desktop notification with this already translated text.
     Notify(EventLevel, String),
@@ -894,7 +894,7 @@ struct Worker {
     local_hardware: Option<wtm_core::hardware::LocalHardware>,
     /// When startup impact was last read.
     startup_impact_at: Option<Instant>,
-    /// When the firewall rules Housecat TaskMan made were last read.
+    /// When the firewall rules TaskCat made were last read.
     firewall_at: Option<Instant>,
     /// Reads the threads panel's process while it is shown.
     threads: crate::threads_view::ThreadReader,
@@ -921,7 +921,7 @@ struct Worker {
     open: fn(&str) -> io::Result<()>,
     /// Runs a command line, optionally elevated.
     launch: fn(&str, bool) -> Result<(), String>,
-    /// Starts Housecat TaskMan elevated.
+    /// Starts TaskCat elevated.
     restart: fn() -> Result<(), String>,
     /// Restarts the desktop's Explorer.
     restart_explorer: fn() -> Result<wtm_sys::explorer::Restarted, String>,
@@ -955,7 +955,7 @@ fn unexpected(r: Response) -> io::Error {
 
 /// Shown when the service hangs up, which it does every time it restarts
 /// (an update, "Restart" in Services).
-const RECONNECTING: &str = "The Housecat TaskMan service went away (it may be restarting); reconnecting…";
+const RECONNECTING: &str = "The TaskCat service went away (it may be restarting); reconnecting…";
 
 /// The warning for a connection that failed during a tick.
 fn lost_connection(e: &io::Error) -> String {
@@ -999,7 +999,7 @@ fn gui_error(error: &str, elevated: bool) -> String {
             &[pid.to_owned()],
         ),
         Some(pid) => crate::i18n::format(
-            "access denied to process {0} (restart Housecat TaskMan as administrator)",
+            "access denied to process {0} (restart TaskCat as administrator)",
             &[pid.to_owned()],
         ),
         None => error.to_owned(),
@@ -1397,7 +1397,7 @@ impl Worker {
                         }
                     }
                     _ => Err(crate::i18n::tr(
-                        "Cooling needs the matching Housecat TaskMan service and an elevated window",
+                        "Cooling needs the matching TaskCat service and an elevated window",
                     )
                     .into()),
                 };
@@ -1539,7 +1539,7 @@ impl Worker {
                         Err(e) if e.is_access_denied() => (
                             EventLevel::Warn,
                             crate::i18n::format(
-                                "Session {0}: access denied (run Housecat TaskMan as administrator)",
+                                "Session {0}: access denied (run TaskCat as administrator)",
                                 &[id.to_string()],
                             ),
                         ),
@@ -1573,7 +1573,7 @@ impl Worker {
                     }),
                     Err(e) if e.is_access_denied() => (EventLevel::Warn, {
                         crate::i18n::format(
-                            "Session {0}: access denied (run Housecat TaskMan as administrator)",
+                            "Session {0}: access denied (run TaskCat as administrator)",
                             &[format!("{}", id)],
                         )
                     }),
@@ -1826,7 +1826,7 @@ impl Worker {
                 self.data().message = Some(match result {
                     Ok(()) => (
                         EventLevel::Info,
-                        "PawnIO installer launched. Restart the Housecat TaskMan service (or Windows) after installation finishes to enable CPU temperatures.".into(),
+                        "PawnIO installer launched. Restart the TaskCat service (or Windows) after installation finishes to enable CPU temperatures.".into(),
                     ),
                     Err(e) => (
                         EventLevel::Error,
@@ -1838,7 +1838,7 @@ impl Worker {
             UiCommand::TestSecurityNotification { quiet } => {
                 register_app_id();
                 let _ = security_notification(
-                    "Housecat TaskMan Security",
+                    "TaskCat Security",
                     "Quiet Windows 11 Notification Center alerts are active.",
                     quiet,
                 )
@@ -2315,7 +2315,7 @@ impl Worker {
                     )
                 }),
             None => Err(crate::i18n::tr(
-                "Startup impact needs the Housecat TaskMan service or administrator rights.",
+                "Startup impact needs the TaskCat service or administrator rights.",
             )
             .to_owned()),
         }
@@ -2430,7 +2430,7 @@ impl Worker {
                     },
                     None if wtm_core::launch::is_elevated() => self.local_disk_activity(),
                     None => Err(crate::i18n::tr(
-                        "Which files are read and written needs the Housecat TaskMan service or administrator rights.",
+                        "Which files are read and written needs the TaskCat service or administrator rights.",
                     )
                     .to_owned()),
                 };
@@ -2614,7 +2614,7 @@ fn service_message(
         Ok(()) => (EventLevel::Info, format!("{op:?}: {name}")),
         Err(e) if e.is_access_denied() => (EventLevel::Warn, {
             crate::i18n::format(
-                "{0} {1}: access denied (run Housecat TaskMan as administrator)",
+                "{0} {1}: access denied (run TaskCat as administrator)",
                 &[format!("{:?}", op), name.to_string()],
             )
         }),
@@ -2922,7 +2922,7 @@ fn finish_check(data: &Mutex<Data>, state: UpdateState) {
     }
 }
 
-/// Shows the window above everything and keeps Housecat TaskMan responsive while
+/// Shows the window above everything and keeps TaskCat responsive while
 /// the machine is overloaded.
 fn raise_window(window: isize) {
     let _ = control::set_own_priority(wtm_core::control::PriorityClass::High);
@@ -3221,22 +3221,28 @@ fn trim<T>(q: &mut VecDeque<T>, max: usize) {
 
 fn notification(e: &Event) -> notify_rust::Notification {
     let title = match (&e.name, e.pid) {
-        (Some(name), Some(pid)) => format!("Housecat TaskMan: {name} ({pid})"),
-        _ => "Housecat TaskMan".to_owned(),
+        (Some(name), Some(pid)) => format!("TaskCat: {name} ({pid})"),
+        _ => "TaskCat".to_owned(),
     };
     notify_rust::Notification::new()
         .app_id(APP_ID)
-        .appname("Housecat TaskMan")
+        .appname("TaskCat")
         .summary(&title)
         .body(&crate::i18n::message(&e.message))
         .finalize()
 }
 
 fn notify(e: &Event) {
+    if e.message
+        .to_ascii_lowercase()
+        .starts_with("system: handlegrowth")
+    {
+        return;
+    }
     let _ = notification(e).show();
 }
 
-/// Tells what became of the update the last Housecat TaskMan started: in the status
+/// Tells what became of the update the last TaskCat started: in the status
 /// bar and, from this window, in Events. The text is English, translated
 /// when shown, as the service's events are.
 pub fn tell_update(
@@ -3267,7 +3273,7 @@ pub fn tell_update(
         Outcome::WrongPublisher => (
             EventLevel::Error,
             format!(
-                "The update to {v} was stopped: the installer is not signed by this Housecat TaskMan's \
+                "The update to {v} was stopped: the installer is not signed by this TaskCat's \
                  publisher. Nothing was installed; download it from the release page instead."
             ),
         ),
@@ -3326,7 +3332,7 @@ fn container_event(notice: &crate::container_alerts::Notice) -> Event {
 pub fn security_notification(title: &str, body: &str, quiet: bool) -> notify_rust::Notification {
     let mut n = notify_rust::Notification::new();
     n.app_id(APP_ID)
-        .appname("Housecat TaskMan")
+        .appname("TaskCat")
         .summary(title)
         .body(body);
     if quiet {
@@ -3344,7 +3350,7 @@ pub fn security_action_notification(
 ) -> notify_rust::Notification {
     let mut n = notify_rust::Notification::new();
     n.app_id(APP_ID)
-        .appname("Housecat TaskMan")
+        .appname("TaskCat")
         .summary(title)
         .body(body)
         .action("allow", "Allow")
@@ -3360,9 +3366,9 @@ pub fn security_action_notification(
 pub fn blocked_notification(name: &str) -> notify_rust::Notification {
     notify_rust::Notification::new()
         .app_id(APP_ID)
-        .appname("Housecat TaskMan")
+        .appname("TaskCat")
         .summary(crate::i18n::tr("Program blocked"))
-        .body(&{ crate::i18n::format("Housecat TaskMan prevented {0} from starting.", &[name.to_string()]) })
+        .body(&{ crate::i18n::format("TaskCat prevented {0} from starting.", &[name.to_string()]) })
         .finalize()
 }
 
@@ -3388,14 +3394,14 @@ fn open_location(path: &str) -> io::Result<()> {
 /// AppUserModelID used for toast notifications.
 const APP_ID: &str = "Housecat TaskMan.TaskManager";
 
-/// Registers the AppUserModelID under HKCU so notifications show "Housecat TaskMan"
+/// Registers the AppUserModelID under HKCU so notifications show "TaskCat"
 /// as their source. Per-user, no elevation needed; failures are harmless.
 pub fn register_app_id() {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
     let path = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
     if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(path) {
-        let _ = key.set_value("DisplayName", &"Housecat TaskMan");
+        let _ = key.set_value("DisplayName", &"TaskCat");
     }
 }
 
@@ -4171,7 +4177,7 @@ mod tests {
                 Outcome::WrongPublisher,
                 EventLevel::Error,
                 "The update to 0.36.0 was stopped: the installer is not signed by this \
-                 Housecat TaskMan's publisher. Nothing was installed; download it from the release page \
+                 TaskCat's publisher. Nothing was installed; download it from the release page \
                  instead.",
             ),
             (
@@ -4528,7 +4534,7 @@ mod tests {
             ServiceOp::StartType(StartType::Manual),
         ] {
             w.handle(UiCommand::Service {
-                name: "NoSuchServiceForHousecat TaskManTests".into(),
+                name: "NoSuchServiceForTaskCatTests".into(),
                 op,
             });
             assert_eq!(message(&w).0, EventLevel::Warn, "{op:?}");
@@ -5325,7 +5331,7 @@ mod tests {
         });
         let text = without_service(&data, NO_CONFIG);
         assert!(text.contains("newer than this window"), "{text}");
-        assert!(text.contains("Restart Housecat TaskMan"), "{text}");
+        assert!(text.contains("Restart TaskCat"), "{text}");
         data.lock().unwrap().service_error =
             Some("the pipe is not served by the Housecat TaskMan service".into());
         assert!(without_service(&data, NO_CONFIG).contains("another program"));
@@ -5336,7 +5342,7 @@ mod tests {
         let denied = "access denied to process 42 (try an elevated prompt)";
         assert_eq!(
             gui_error(denied, false),
-            "access denied to process 42 (restart Housecat TaskMan as administrator)"
+            "access denied to process 42 (restart TaskCat as administrator)"
         );
         assert_eq!(
             gui_error(denied, true),
@@ -5355,7 +5361,7 @@ mod tests {
         );
         let text = data.message.unwrap().1;
         assert!(
-            text.ends_with("(restart Housecat TaskMan as administrator)"),
+            text.ends_with("(restart TaskCat as administrator)"),
             "{text}"
         );
         assert!(data.events[0].message.ends_with("as administrator)"));
@@ -5615,7 +5621,7 @@ mod tests {
                 }
             }
         }
-        let name = format!("Housecat TaskMan-gui-test-{}", std::process::id());
+        let name = format!("TaskCat-gui-test-{}", std::process::id());
         let _cleanup = Cleanup(name.clone());
         let mut w = worker();
         w.handle(UiCommand::SetStartup {
@@ -5742,10 +5748,10 @@ mod tests {
         let n = notification(&e);
         assert_eq!(
             (n.summary.as_str(), n.body.as_str()),
-            ("Housecat TaskMan: x.exe (5)", "body")
+            ("TaskCat: x.exe (5)", "body")
         );
         e.pid = None;
-        assert_eq!(notification(&e).summary, "Housecat TaskMan");
+        assert_eq!(notification(&e).summary, "TaskCat");
     }
 
     static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -5797,7 +5803,7 @@ mod tests {
     fn blocked_notification_names_the_program() {
         let n = blocked_notification("xmrig.exe");
         assert_eq!(n.summary, "Program blocked");
-        assert_eq!(n.body, "Housecat TaskMan prevented xmrig.exe from starting.");
+        assert_eq!(n.body, "TaskCat prevented xmrig.exe from starting.");
     }
 
     #[test]
@@ -5917,7 +5923,7 @@ mod tests {
                 .descriptions
                 .get(&path)
                 .and_then(Option::as_deref),
-            Some("Housecat TaskMan task manager")
+            Some("TaskCat task manager")
         );
         // Nothing new: no further work.
         let before = data.lock().unwrap().icons.len();

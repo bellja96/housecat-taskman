@@ -256,7 +256,7 @@ pub fn settings(ui: &mut Ui, data: &Data, view: &mut ConfigView) -> Vec<UiComman
             reload(&mut commands);
         }
         if !admin {
-            ui.weak(crate::i18n::tr("Run Housecat TaskMan as administrator to save."));
+            ui.weak(crate::i18n::tr("Run TaskCat as administrator to save."));
         }
     });
     match &valid {
@@ -540,13 +540,13 @@ fn form(ui: &mut Ui, c: &wtm_policy::Config, text: &str) -> Option<String> {
     });
 
     let r = &c.reserve;
-    option_group(ui, crate::i18n::tr("Reserved for Housecat TaskMan"));
+    option_group(ui, crate::i18n::tr("Reserved for TaskCat"));
     if let Some(on) = policy_switch(
         ui,
         icon::ADMIN,
-        crate::i18n::tr("Keep one core free for Housecat TaskMan when the CPU is overloaded"),
+        crate::i18n::tr("Keep one core free for TaskCat when the CPU is overloaded"),
         crate::i18n::tr(
-            "Other apps are moved off that core until the load drops, so Housecat TaskMan always responds",
+            "Other apps are moved off that core until the load drops, so TaskCat always responds",
         ),
         r.rescue_core,
     ) {

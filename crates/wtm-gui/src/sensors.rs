@@ -345,7 +345,7 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
                     ui.label(state);
                 } else {
                     ui.weak(crate::i18n::tr(
-                        "Hardware automatic / no Housecat TaskMan profile applied",
+                        "Hardware automatic / no TaskCat profile applied",
                     ));
                 }
                 if !channel.writable {
@@ -535,7 +535,7 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
                     }
                 }
                 if !admin {
-                    ui.weak(crate::i18n::tr("Connect to the matching service from an elevated Housecat TaskMan window to apply controls."));
+                    ui.weak(crate::i18n::tr("Connect to the matching service from an elevated TaskCat window to apply controls."));
                 } else if !enforcing {
                     ui.weak(crate::i18n::tr(
                         "The service is monitoring only. Fan writes are disabled.",
@@ -635,7 +635,7 @@ fn bd_prochot_card(
             if ui
                 .add_enabled(can_write, egui::Button::new(btn_label))
                 .on_disabled_hover_text(if !data.elevated {
-                    "Run Housecat TaskMan as administrator to toggle BD-PROCHOT immediately."
+                    "Run TaskCat as administrator to toggle BD-PROCHOT immediately."
                 } else {
                     "Awaiting signed upstream PawnIO MSR_POWER_CTL (0x1FC) module update."
                 })
@@ -687,7 +687,7 @@ fn bd_prochot_card(
                                 (
                                     crate::theme::GOOD,
                                     if auto_disable {
-                                        "Saved: the elevated Housecat TaskMan service will automatically disable BD-PROCHOT at boot and after sleep."
+                                        "Saved: the elevated TaskCat service will automatically disable BD-PROCHOT at boot and after sleep."
                                             .to_owned()
                                     } else {
                                         "Saved: automatic BD-PROCHOT disable at startup turned off."

@@ -296,7 +296,7 @@ fn nav_width(ctx: &egui::Context) -> f32 {
     ctx.fonts_mut(|fonts| {
         let brand = fonts
             .layout_no_wrap(
-                "Housecat TaskMan".to_owned(),
+                "TaskCat".to_owned(),
                 egui::FontId::proportional(18.0),
                 Color32::WHITE,
             )
@@ -326,7 +326,7 @@ fn nav_width(ctx: &egui::Context) -> f32 {
 
 impl Tab {
     fn label(self) -> &'static str {
-        crate::i18n::tr(NAV.iter().find(|n| n.0 == self).map_or("Housecat TaskMan", |n| n.2))
+        crate::i18n::tr(NAV.iter().find(|n| n.0 == self).map_or("TaskCat", |n| n.2))
     }
 
     fn subtitle(self) -> &'static str {
@@ -375,7 +375,7 @@ impl Tab {
             Self::SecurityUpdates => {
                 "Housecat Security Engine signatures, YARA-X rules, and abuse.ch threat-intel updates"
             }
-            Self::Settings => crate::i18n::tr("Make Housecat TaskMan work the way you do"),
+            Self::Settings => crate::i18n::tr("Make TaskCat work the way you do"),
             Self::About => crate::i18n::tr("Built for a responsive Windows PC"),
         }
     }
@@ -421,7 +421,7 @@ fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
                 ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
                 if !collapsed {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Housecat TaskMan").size(18.0).strong());
+                        ui.label(RichText::new("TaskCat").size(18.0).strong());
                         ui.label(
                             RichText::new(crate::i18n::tr("SYSTEM MONITOR"))
                                 .size(9.0)
@@ -670,7 +670,7 @@ impl App {
             ));
         }
         state.onboarding.schedule(env!("CARGO_PKG_VERSION"));
-        // What became of an update the last Housecat TaskMan handed to the installer.
+        // What became of an update the last TaskCat handed to the installer.
         // Tests never read (or remove) the user's.
         if !cfg!(test)
             && let Some((version, outcome)) =
@@ -1044,9 +1044,9 @@ impl eframe::App for App {
             self.state.background_start = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
-        // The close button keeps Housecat TaskMan watching from the tray. A minimized
+        // The close button keeps TaskCat watching from the tray. A minimized
         // window gets its close request in a pass that draws nothing, so the
-        // request is handled here: in App::ui Housecat TaskMan quit instead.
+        // request is handled here: in App::ui TaskCat quit instead.
         if ctx.input(|i| i.viewport().close_requested())
             && self.state.tray_on_close
             && tray_available
@@ -1093,12 +1093,12 @@ impl eframe::App for App {
         );
         if let (Some(cpu), Some(memory)) = (readings[0].value, readings[1].value) {
             tray.set_tooltip(crate::i18n::format(
-                "Housecat TaskMan - CPU {0}%, memory {1}%",
+                "TaskCat - CPU {0}%, memory {1}%",
                 &[cpu.to_string(), memory.to_string()],
             ));
             tray.set_load(f32::from(cpu));
         } else {
-            tray.set_tooltip(format!("Housecat TaskMan · {}", crate::i18n::tr("Unavailable")));
+            tray.set_tooltip(format!("TaskCat · {}", crate::i18n::tr("Unavailable")));
             tray.clear_load();
         }
         tray.set_numbers(ctx, &self.state.numeric_tray, readings);
@@ -2195,7 +2195,7 @@ impl eframe::App for App {
                     )
                 } else if command == Command::Priority(wtm_core::control::PriorityClass::Realtime) {
                     crate::i18n::format(
-                        "{0} \"{1}\" (PID {2})? A realtime process runs before Windows itself, so a busy one can make the mouse, keyboard and disk stop responding. Windows gives High instead unless Housecat TaskMan runs as administrator or through its service.",
+                        "{0} \"{1}\" (PID {2})? A realtime process runs before Windows itself, so a busy one can make the mouse, keyboard and disk stop responding. Windows gives High instead unless TaskCat runs as administrator or through its service.",
                         &values,
                     )
                 } else {
@@ -2763,7 +2763,7 @@ impl App {
     }
 }
 
-/// How often Housecat TaskMan asks GitHub for a newer release.
+/// How often TaskCat asks GitHub for a newer release.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// Modal prompt asking the user whether to install a newly detected release.
@@ -2794,7 +2794,7 @@ fn update_prompt(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "A new version of Housecat TaskMan ({}) is ready.",
+                    "A new version of TaskCat ({}) is ready.",
                     release.version_text(),
                 ))
                 .strong(),
@@ -2803,11 +2803,11 @@ fn update_prompt(
             ui.add_space(6.0);
             if data.installable && release.msi.is_some() {
                 ui.label(
-                    "Would you like to download and install this update now? Housecat TaskMan will verify the installer, update automatically, and restart.",
+                    "Would you like to download and install this update now? TaskCat will verify the installer, update automatically, and restart.",
                 );
             } else {
                 ui.label(
-                    "Automatic updates require an MSI installation of Housecat TaskMan.",
+                    "Automatic updates require an MSI installation of TaskCat.",
                 );
             }
             ui.add_space(12.0);
@@ -2867,11 +2867,11 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
         ui.horizontal(|ui| {
             if matches!(data.update, UpdateState::Installing(_)) {
                 ui.spinner();
-                ui.label({ let __wtm_i18n_0 = &(release.version_text()); crate::i18n::format("Downloading and verifying Housecat TaskMan {0}; the installer starts next and Housecat TaskMan restarts by itself.", std::slice::from_ref(__wtm_i18n_0)) });
+                ui.label({ let __wtm_i18n_0 = &(release.version_text()); crate::i18n::format("Downloading and verifying TaskCat {0}; the installer starts next and TaskCat restarts by itself.", std::slice::from_ref(__wtm_i18n_0)) });
                 return;
             }
             ui.label(
-                RichText::new({ let __wtm_i18n_0 = &(release.version_text()); let __wtm_i18n_1 = &(env!("CARGO_PKG_VERSION")); crate::i18n::format("⬆ Housecat TaskMan {0} is available (you have {1}).", &[__wtm_i18n_0.to_string(), __wtm_i18n_1.to_string()]) })
+                RichText::new({ let __wtm_i18n_0 = &(release.version_text()); let __wtm_i18n_1 = &(env!("CARGO_PKG_VERSION")); crate::i18n::format("⬆ TaskCat {0} is available (you have {1}).", &[__wtm_i18n_0.to_string(), __wtm_i18n_1.to_string()]) })
                 .strong()
                 .color(crate::theme::text_color(ui, GOOD)),
             );
@@ -2880,8 +2880,8 @@ fn update_bar(ui: &mut Ui, data: &Data, state: &mut UiState, commands: &mut Vec<
                     .button(RichText::new(crate::i18n::tr("Update now")).strong())
                     .on_hover_text(
                         crate::i18n::tr("Downloads the installer, checks it against its published SHA-256 \
-                         and, when this Housecat TaskMan is signed, that the same publisher signed it, \
-                         installs it (Windows asks for administrator rights) and restarts Housecat TaskMan"),
+                         and, when this TaskCat is signed, that the same publisher signed it, \
+                         installs it (Windows asks for administrator rights) and restarts TaskCat"),
                     )
                     .clicked()
                 {
@@ -3096,7 +3096,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             let admin_switch = crate::theme::option_switch(
                 ui,
                 crate::theme::icon::ADMIN,
-                crate::i18n::tr("Always open Housecat TaskMan as administrator"),
+                crate::i18n::tr("Always open TaskCat as administrator"),
                 "",
                 &mut administrator,
             );
@@ -3107,14 +3107,14 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                 let _ = crate::theme::option_switch(
                     ui,
                     crate::theme::icon::PLAY,
-                    crate::i18n::tr("Start Housecat TaskMan in the tray when I sign in (always on)"),
+                    crate::i18n::tr("Start TaskCat in the tray when I sign in (always on)"),
                     "",
                     &mut on,
                 );
             });
             if needs_elevation {
                 ui.weak(crate::i18n::tr(
-                    "Restart Housecat TaskMan as administrator to change administrator startup",
+                    "Restart TaskCat as administrator to change administrator startup",
                 ));
             }
         });
@@ -3150,12 +3150,12 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
     }
     use wtm_core::task_manager::State as TaskManager;
     crate::theme::option_group(ui, crate::i18n::tr("Windows Task Manager"));
-    let title = crate::i18n::tr("Use Housecat TaskMan for Ctrl+Shift+Esc");
+    let title = crate::i18n::tr("Use TaskCat for Ctrl+Shift+Esc");
     crate::theme::option_named_by_control(
         ui,
         crate::theme::icon::KEYBOARD,
         title,
-        crate::i18n::tr("Open Housecat TaskMan whenever Windows starts Task Manager. Applies to all users."),
+        crate::i18n::tr("Open TaskCat whenever Windows starts Task Manager. Applies to all users."),
         |ui| {
             let status = data.task_manager.as_ref().and_then(|s| s.as_ref().ok());
             let mut enabled = status == Some(&TaskManager::HousecatTaskMan);
@@ -3214,7 +3214,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                     && ui
                         .button(crate::i18n::tr("Open Windows Task Manager once"))
                         .on_hover_text(crate::i18n::tr(
-                            "Starts the real Task Manager this time; Ctrl+Shift+Esc still opens Housecat TaskMan.",
+                            "Starts the real Task Manager this time; Ctrl+Shift+Esc still opens TaskCat.",
                         ))
                         .clicked()
                 {
@@ -3247,7 +3247,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             crate::theme::icon::PLAY,
             tb_title,
             crate::i18n::tr(
-                "Open Housecat TaskMan when choosing Task Manager from the taskbar right-click menu. Requires administrator rights and can be reverted at any time.",
+                "Open TaskCat when choosing Task Manager from the taskbar right-click menu. Requires administrator rights and can be reverted at any time.",
             ),
             |ui| {
                 ui.label(crate::i18n::tr(if tb_enabled { "On" } else { "Off" }));
@@ -3414,19 +3414,19 @@ fn mode_badge(
             crate::i18n::tr("● Console instance"),
             WARN,
             crate::i18n::tr(
-                "Connected to a Housecat TaskMan engine that is not the installed service (e.g. `wtm-service console`).",
+                "Connected to a TaskCat engine that is not the installed service (e.g. `wtm-service console`).",
             ),
         ),
         Mode::Service { admin: true, .. } => (
             crate::i18n::tr("● Service"),
             GOOD,
-            crate::i18n::tr("Connected to the Housecat TaskMan service with full control."),
+            crate::i18n::tr("Connected to the TaskCat service with full control."),
         ),
         Mode::Service { admin: false, .. } => (
             crate::i18n::tr("● Service (read-only)"),
             WARN,
             crate::i18n::tr(
-                "Connected to the service. Run Housecat TaskMan as administrator to send commands through it; until then actions use your own rights.",
+                "Connected to the service. Run TaskCat as administrator to send commands through it; until then actions use your own rights.",
             ),
         ),
         Mode::Local => (
@@ -3434,16 +3434,16 @@ fn mode_badge(
             WARN,
             match problem {
                 ServiceProblem::NotRunning => crate::i18n::tr(
-                    "The Housecat TaskMan service is not running. Monitoring and actions use this window's own rights.",
+                    "The TaskCat service is not running. Monitoring and actions use this window's own rights.",
                 ),
                 ServiceProblem::Older => crate::i18n::tr(
-                    "The Housecat TaskMan service is an older version this window cannot talk to; update it. Monitoring and actions use this window's own rights.",
+                    "The TaskCat service is an older version this window cannot talk to; update it. Monitoring and actions use this window's own rights.",
                 ),
                 ServiceProblem::Newer => crate::i18n::tr(
-                    "The Housecat TaskMan service is newer than this window; restart Housecat TaskMan to use it. Until then monitoring and actions use this window's own rights.",
+                    "The TaskCat service is newer than this window; restart TaskCat to use it. Until then monitoring and actions use this window's own rights.",
                 ),
                 ServiceProblem::Impostor => crate::i18n::tr(
-                    "Another program answers in place of the Housecat TaskMan service, so it is not used. Monitoring and actions use this window's own rights.",
+                    "Another program answers in place of the TaskCat service, so it is not used. Monitoring and actions use this window's own rights.",
                 ),
             },
         ),
@@ -3803,7 +3803,7 @@ pub(crate) fn end_reasons(r: &wtm_core::EndReport, elevated: bool) -> Vec<(bool,
                 crate::i18n::format("It cannot be opened to end it: {0}", std::slice::from_ref(e))
             } else {
                 crate::i18n::format(
-                    "It cannot be opened to end it: {0}. Restart Housecat TaskMan as administrator and try again.",
+                    "It cannot be opened to end it: {0}. Restart TaskCat as administrator and try again.",
                     std::slice::from_ref(e),
                 )
             },
@@ -5180,7 +5180,7 @@ fn governor(ui: &mut Ui, data: &Data, intents: &mut Vec<Intent>) {
                 ui,
                 crate::i18n::tr("Service not running"),
                 crate::i18n::tr(
-                    "The governor runs inside the Housecat TaskMan service. Install and start it from an elevated prompt:",
+                    "The governor runs inside the TaskCat service. Install and start it from an elevated prompt:",
                 ),
             );
             ui.add_space(0.0);
@@ -6492,7 +6492,7 @@ mod tests {
     }
 
     /// Closes the window in a pass that draws nothing, as eframe does for a
-    /// minimized window, and returns the viewport commands Housecat TaskMan sent.
+    /// minimized window, and returns the viewport commands TaskCat sent.
     fn close_without_drawing(tray_available: bool) -> Vec<egui::ViewportCommand> {
         let (backend, _rx) = Backend::offline(data());
         let mut app = App {
@@ -6623,7 +6623,7 @@ mod tests {
                     ),
                 );
             h.run();
-            h.get_by_label("Use Housecat TaskMan for Ctrl+Shift+Esc").click();
+            h.get_by_label("Use TaskCat for Ctrl+Shift+Esc").click();
             h.run();
             match current {
                 State::Windows => assert!(matches!(
@@ -6637,7 +6637,7 @@ mod tests {
                 State::Other => assert!(h.state().2.is_none()),
             }
             h.state_mut().2 = None;
-            // While Housecat TaskMan replaces it, the real one can still be opened once.
+            // While TaskCat replaces it, the real one can still be opened once.
             let once = h.query_by_label("Open Windows Task Manager once");
             assert_eq!(once.is_some(), current == State::HousecatTaskMan, "{current:?}");
             if let Some(once) = once {
@@ -6651,7 +6651,7 @@ mod tests {
             }
             h.state_mut().1.task_manager_busy = true;
             h.run();
-            h.get_by_label("Use Housecat TaskMan for Ctrl+Shift+Esc").click();
+            h.get_by_label("Use TaskCat for Ctrl+Shift+Esc").click();
             h.run();
             assert!(h.state().2.is_none());
             h.state_mut().1.task_manager_busy = false;
@@ -6690,7 +6690,7 @@ mod tests {
                 ),
             );
         h.run();
-        h.get_by_label("Use Housecat TaskMan for Ctrl+Shift+Esc").click();
+        h.get_by_label("Use TaskCat for Ctrl+Shift+Esc").click();
         h.run();
         assert!(h.state().2.is_none());
         h.get_by_label("Restart as administrator").click();
@@ -6731,7 +6731,7 @@ mod tests {
                     ),
                 );
             h.run();
-            h.get_by_label("Always open Housecat TaskMan as administrator")
+            h.get_by_label("Always open TaskCat as administrator")
                 .click();
             h.run();
             if elevated {
@@ -6764,7 +6764,7 @@ mod tests {
             h.state_mut().1.gui_startup.as_mut().unwrap().busy = true;
             h.state_mut().2 = None;
             h.run();
-            h.get_by_label("Always open Housecat TaskMan as administrator")
+            h.get_by_label("Always open TaskCat as administrator")
                 .click();
             h.run();
             assert!(
@@ -6800,14 +6800,14 @@ mod tests {
         h.run();
         {
             use egui_kittest::kittest::NodeT;
-            let switch = h.get_by_label("Start Housecat TaskMan in the tray when I sign in");
+            let switch = h.get_by_label("Start TaskCat in the tray when I sign in");
             assert!(switch.accesskit_node().is_disabled(), "said, not attempted");
             switch.click();
         }
         h.run();
         assert!(h.state().2.is_none(), "nothing sent, no restart");
         assert!(
-            h.query_by_label("Restart Housecat TaskMan as administrator to change administrator startup")
+            h.query_by_label("Restart TaskCat as administrator to change administrator startup")
                 .is_some()
         );
     }
@@ -8116,7 +8116,7 @@ mod tests {
         );
         assert!(
             h.query_by_label(
-                "Per-process network needs the Housecat TaskMan service or administrator rights"
+                "Per-process network needs the TaskCat service or administrator rights"
             )
             .is_some()
         );
@@ -8775,12 +8775,12 @@ mod tests {
                 .into_owned();
             d.image_paths.insert((me, created), path.clone());
             d.descriptions
-                .insert(path, Some("Housecat TaskMan task manager".into()));
+                .insert(path, Some("TaskCat task manager".into()));
             d.revision = d.revision.wrapping_add(1);
         }
         h.state_mut().state.processes.search = me.to_string();
         h.run_steps(2);
-        let descriptive_name = format!("Housecat TaskMan task manager  {name}");
+        let descriptive_name = format!("TaskCat task manager  {name}");
         h.query_by_label(&name)
             .unwrap_or_else(|| h.get_by_label(&descriptive_name))
             .click();
@@ -9887,7 +9887,7 @@ o-such-folder",
         };
         h.run_steps(2);
         assert!(
-            h.query_by_label("Run Housecat TaskMan as administrator to change the kill list.")
+            h.query_by_label("Run TaskCat as administrator to change the kill list.")
                 .is_some()
         );
         h.state().backend.data().config = Some(Err("no service".into()));
@@ -10077,7 +10077,7 @@ o-such-folder",
             "checked at start: {s:?}"
         );
         assert!(
-            h.query_by_label_contains("Housecat TaskMan 99.1.0 is available (you have")
+            h.query_by_label_contains("TaskCat 99.1.0 is available (you have")
                 .is_some()
         );
         h.get_by_label("Update now").click();
@@ -10088,7 +10088,7 @@ o-such-folder",
         h.state().backend.data().update = UpdateState::Installing(release("v99.1.0", true));
         h.run_steps(2);
         assert!(
-            h.query_by_label_contains("Downloading and verifying Housecat TaskMan 99.1.0")
+            h.query_by_label_contains("Downloading and verifying TaskCat 99.1.0")
                 .is_some()
         );
         h.state().backend.data().update = UpdateState::Failed("checksum mismatch".into());
@@ -10222,8 +10222,8 @@ o-such-folder",
             .unwrap()
             .text()
             .to_owned();
-        assert!(text.starts_with("Housecat TaskMan support bundle"), "{text}");
-        assert!(text.contains("Housecat TaskMan diagnostic information"), "{text}");
+        assert!(text.starts_with("TaskCat support bundle"), "{text}");
+        assert!(text.contains("TaskCat diagnostic information"), "{text}");
         assert!(text.contains("Engine: "), "{text}");
         // Shown as it will be saved.
         assert!(
@@ -11241,7 +11241,7 @@ o-such-folder",
     }
 
     /// Presses on the window picker, drags past egui's threshold and
-    /// releases outside Housecat TaskMan's window, as the captured mouse reports it.
+    /// releases outside TaskCat's window, as the captured mouse reports it.
     fn drop_window_picker(h: &mut Harness<'_, App>) {
         let start = h.get_by_label("Find window's process").rect().center();
         h.event(egui::Event::PointerMoved(start));
@@ -11312,7 +11312,7 @@ o-such-folder",
         assert!(h.state().state.processes.selected.is_none());
         assert!(h.query_by_label("No window there.").is_some());
 
-        // Released over Housecat TaskMan itself: a change of mind, nothing happens.
+        // Released over TaskCat itself: a change of mind, nothing happens.
         h.state_mut().state.processes.pointer_process = rustwtm;
         h.run_steps(2);
         drop_window_picker(&mut h);
@@ -11893,7 +11893,7 @@ o-such-folder",
         };
         let t = texts(&denied, false);
         assert!(t[0].contains("critical system process"));
-        assert!(t[1].ends_with("Restart Housecat TaskMan as administrator and try again."));
+        assert!(t[1].ends_with("Restart TaskCat as administrator and try again."));
     }
 
     #[test]
@@ -12240,7 +12240,7 @@ o-such-folder",
             verified: true,
         };
         d.config = Some(Ok((
-            r"C:\ProgramData\Housecat TaskMan\config.toml".into(),
+            r"C:\ProgramData\TaskCat\config.toml".into(),
             wtm_policy::DEFAULT_CONFIG_TOML.into(),
         )));
         let (backend, rx) = Backend::offline(d);
@@ -12271,7 +12271,7 @@ o-such-folder",
         h.get_by_label("Slow down the busiest apps when the CPU is overloaded")
             .click();
         h.run_steps(2);
-        h.get_by_label("Keep one core free for Housecat TaskMan when the CPU is overloaded")
+        h.get_by_label("Keep one core free for TaskCat when the CPU is overloaded")
             .click();
         h.run_steps(2);
         h.get_by_label("Save").click();
@@ -12943,7 +12943,7 @@ o-such-folder",
                 .is_some()
         );
         assert!(
-            h.query_by_label_contains("Logged by the Housecat TaskMan service")
+            h.query_by_label_contains("Logged by the TaskCat service")
                 .is_some()
         );
         h.get_by_label("Show sensors").click();
@@ -13218,7 +13218,7 @@ o-such-folder",
     fn navigation_collapses_to_icons_by_choice_or_on_narrow_windows() {
         let (mut h, _rx) = overview_app(data());
         assert!(
-            h.query_by_label("Housecat TaskMan").is_some(),
+            h.query_by_label("TaskCat").is_some(),
             "labels shown on wide windows"
         );
         h.get_by_label("«").click();
@@ -13801,7 +13801,7 @@ o-such-folder",
         // accessible control to scroll into view instead of scrolling to the end.
         // The switch and its row carry the name; after a scroll to the end
         // both can be in the tree, and either one locates the card.
-        let label = crate::i18n::tr("Use Housecat TaskMan for Ctrl+Shift+Esc");
+        let label = crate::i18n::tr("Use TaskCat for Ctrl+Shift+Esc");
         h.get_all_by_label(label).next().unwrap().scroll_to_me();
         h.run_steps(20);
         h.get_all_by_label(label).next().unwrap().rect()

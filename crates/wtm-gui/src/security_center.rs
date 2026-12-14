@@ -269,6 +269,15 @@ impl SecurityCenterState {
                     self.scan_busy = false;
                     self.scan_progress = None;
                     self.scan_cancel = None;
+                    if report.cancelled {
+                        self.status_notice = Some((WARN, "Scan cancelled.".into()));
+                    } else if self
+                        .status_notice
+                        .as_ref()
+                        .is_some_and(|(_, m)| m.contains("Cancelling active scan"))
+                    {
+                        self.status_notice = None;
+                    }
                     self.scan_report = Some(report);
                 }
                 WorkerEvent::RealtimeAlert(ev) => {
@@ -351,6 +360,7 @@ impl SecurityCenterState {
             return;
         }
         self.scan_busy = true;
+        self.status_notice = None;
         self.scan_progress = Some(ScanProgress {
             stage: "Starting scan…".into(),
             current_file: path.to_string_lossy().into_owned(),

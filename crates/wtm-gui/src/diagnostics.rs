@@ -28,7 +28,7 @@ impl Facts {
     /// The report as plain text, in English: it is read by maintainers.
     pub fn report(&self) -> String {
         let lines = [
-            ("Housecat TaskMan", self.version.clone()),
+            ("TaskCat", self.version.clone()),
             ("Windows", self.windows.clone()),
             (
                 "Install",
@@ -63,7 +63,7 @@ impl Facts {
                 format!("{:.0} x {:.0}", self.window.0, self.window.1),
             ),
         ];
-        let mut text = String::from("Housecat TaskMan diagnostic information\n");
+        let mut text = String::from("TaskCat diagnostic information\n");
         for (label, value) in lines {
             let value = if value.trim().is_empty() {
                 "unknown".into()
@@ -170,7 +170,7 @@ mod tests {
         };
         let text = facts.report();
         for line in [
-            "Housecat TaskMan: 0.30.1",
+            "TaskCat: 0.30.1",
             "Windows: Windows 11 Pro 24H2 (26100.2605)",
             "Install: installed",
             "Rights: administrator",
