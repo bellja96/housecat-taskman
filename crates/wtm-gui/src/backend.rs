@@ -796,7 +796,7 @@ impl Backend {
             ..Data::default()
         }));
         let (tx, rx) = mpsc::channel();
-        let notifications = Arc::new(AtomicBool::new(true));
+        let notifications = Arc::new(AtomicBool::new(false));
         let window = Arc::new(AtomicIsize::new(0));
         let docker = crate::docker_worker::DockerWorker::new(
             &data,
@@ -1089,9 +1089,19 @@ impl Worker {
             match fetch(client, self.last_event) {
                 Ok((snapshot, status, events)) => {
                     self.backlog_pending = false;
-                    // Skip the backlog fetched right after connecting.
+                    // Skip the backlog fetched right after connecting, never queue bursts,
+                    // and only show current events (within 15 seconds).
                     if !fresh && self.notifications.load(Ordering::Relaxed) {
-                        events.iter().filter(|e| e.notify).for_each(self.notify);
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        if let Some(latest) = events
+                            .iter()
+                            .rev()
+                            .find(|e| e.notify && is_current_event(e, now_ms) && !is_suppressed_event(e))
+                        {
+                            (self.notify)(latest);
+                        }
                     }
                     if let Some(last) = events.last() {
                         self.last_event = last.id;
@@ -1837,12 +1847,11 @@ impl Worker {
             }
             UiCommand::TestSecurityNotification { quiet } => {
                 register_app_id();
-                let _ = security_notification(
+                show_ephemeral(security_notification(
                     "TaskCat Security",
-                    "Quiet Windows 11 Notification Center alerts are active.",
+                    "Live security alerts are active (ephemeral, not queued in Notification Center).",
                     quiet,
-                )
-                .show();
+                ));
                 self.data().message = Some((
                     EventLevel::Info,
                     if quiet {
@@ -3219,6 +3228,40 @@ fn trim<T>(q: &mut VecDeque<T>, max: usize) {
     }
 }
 
+/// Maximum age of a service event eligible for a live desktop toast.
+/// Older events stay in the in-app Events log but are never replayed as toasts.
+const EVENT_FRESHNESS_MS: u64 = 15_000;
+
+fn is_current_event(e: &Event, now_ms: u64) -> bool {
+    e.unix_ms == 0 || now_ms.saturating_sub(e.unix_ms) <= EVENT_FRESHNESS_MS
+}
+
+fn is_suppressed_event(e: &Event) -> bool {
+    let msg = e.message.to_ascii_lowercase();
+    msg.starts_with("system: handlegrowth")
+        || msg.starts_with("cpu overloaded:")
+        || msg.contains("high cpu")
+        || msg.contains("high gpu")
+        || msg.contains("gpu overloaded")
+}
+
+/// Shows a live ephemeral toast banner without pushing or queueing it in
+/// Windows Notification Center.
+pub fn show_ephemeral(notification: notify_rust::Notification) {
+    wtm_sys::notifications::clear_action_center(APP_ID);
+    if let Ok(handle) = notification.show() {
+        std::thread::spawn(move || {
+            handle.wait_for_action(|_| {});
+            wtm_sys::notifications::clear_action_center(APP_ID);
+        });
+    }
+}
+
+/// Clears any lingering TaskCat entries from Windows Notification Center.
+pub fn clear_notification_center() {
+    wtm_sys::notifications::clear_action_center(APP_ID);
+}
+
 fn notification(e: &Event) -> notify_rust::Notification {
     let title = match (&e.name, e.pid) {
         (Some(name), Some(pid)) => format!("TaskCat: {name} ({pid})"),
@@ -3229,17 +3272,15 @@ fn notification(e: &Event) -> notify_rust::Notification {
         .appname("TaskCat")
         .summary(&title)
         .body(&crate::i18n::message(&e.message))
+        .timeout(notify_rust::Timeout::Milliseconds(6000))
         .finalize()
 }
 
 fn notify(e: &Event) {
-    if e.message
-        .to_ascii_lowercase()
-        .starts_with("system: handlegrowth")
-    {
+    if is_suppressed_event(e) {
         return;
     }
-    let _ = notification(e).show();
+    show_ephemeral(notification(e));
 }
 
 /// Tells what became of the update the last TaskCat started: in the status
@@ -3373,7 +3414,7 @@ pub fn blocked_notification(name: &str) -> notify_rust::Notification {
 }
 
 pub fn notify_blocked(name: &str) {
-    let _ = blocked_notification(name).show();
+    show_ephemeral(blocked_notification(name));
 }
 
 /// Opens Explorer with `path` (a file or a folder) selected.
@@ -3395,7 +3436,8 @@ fn open_location(path: &str) -> io::Result<()> {
 const APP_ID: &str = "Housecat TaskMan.TaskManager";
 
 /// Registers the AppUserModelID under HKCU so notifications show "TaskCat"
-/// as their source. Per-user, no elevation needed; failures are harmless.
+/// as their source, disables persisting to Windows Notification Center
+/// (`ShowInActionCenter = 0`), and flushes any previously queued entries.
 pub fn register_app_id() {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
@@ -3403,6 +3445,13 @@ pub fn register_app_id() {
     if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(path) {
         let _ = key.set_value("DisplayName", &"TaskCat");
     }
+    let settings_path = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{APP_ID}"
+    );
+    if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(settings_path) {
+        let _ = key.set_value("ShowInActionCenter", &0u32);
+    }
+    wtm_sys::notifications::clear_action_center(APP_ID);
 }
 
 /// Includes the privileged logon-task preference as well as the ordinary Run entry.

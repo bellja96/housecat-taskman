@@ -200,7 +200,9 @@ impl SecurityCenterState {
                     "Threat: {} ({})\nFile: {}\nAction: {}",
                     ev.threat_name, ev.engine, file_name, ev.action
                 );
-                let _ = crate::backend::security_notification(&title, &body, quiet).show();
+                crate::backend::show_ephemeral(crate::backend::security_notification(
+                    &title, &body, quiet,
+                ));
             }
             let _ = tx.send(WorkerEvent::RealtimeAlert(ev.clone()));
             ctx_clone.request_repaint();
@@ -603,9 +605,16 @@ impl SecurityCenterState {
                                 ctx_clone.request_repaint();
                             }
                         });
+                        crate::backend::clear_notification_center();
                     }
                 });
             } else {
+                let should_notify = match self.settings.notification_severity {
+                    AlertSeverity::Off => false,
+                    AlertSeverity::Critical => f.severity >= Severity::Critical,
+                    AlertSeverity::High => f.severity >= Severity::High,
+                    AlertSeverity::All => true,
+                };
                 self.heuristic_log.record(HeuristicLogEntry {
                     id: hold_id,
                     detected_at_unix: now,
@@ -618,20 +627,25 @@ impl SecurityCenterState {
                     execution_chain: chain_text,
                     explanation: f.explanation.clone(),
                     held_pids: Vec::new(),
-                    status: "Notified".into(),
+                    status: if should_notify {
+                        "Notified".into()
+                    } else {
+                        "Logged".into()
+                    },
                 });
-                crate::backend::register_app_id();
-                let title = format!(
-                    "Behavioral Detection ({}): {}",
-                    f.severity.label(),
-                    f.name
-                );
-                let _ = crate::backend::security_notification(
-                    &title,
-                    &f.explanation,
-                    self.settings.quiet_notifications,
-                )
-                .show();
+                if should_notify {
+                    crate::backend::register_app_id();
+                    let title = format!(
+                        "Behavioral Detection ({}): {}",
+                        f.severity.label(),
+                        f.name
+                    );
+                    crate::backend::show_ephemeral(crate::backend::security_notification(
+                        &title,
+                        &f.explanation,
+                        self.settings.quiet_notifications,
+                    ));
+                }
             }
         }
     }

@@ -590,6 +590,8 @@ struct UiState {
     /// The close button hides the window; the tray menu exits.
     /// Desktop notifications for notable service events (tray menu).
     notifications: bool,
+    /// One-time migration flag for v1.2.4 calm notification defaults.
+    notifications_calmed_v124: bool,
     tray_on_close: bool,
     #[cfg(test)]
     tray_available_for_test: bool,
@@ -744,8 +746,11 @@ struct Prefs {
     cooling_profiles: HashMap<String, wtm_policy::CoolingProfile>,
     alerts: crate::alert::AlertSettings,
     container_alerts: crate::container_alerts::Settings,
-    /// The tray menu's Notifications check, which reset to on at every start.
+    /// The tray menu's Notifications check (off by default; security alerts stay on).
     notifications: bool,
+    /// One-time migration flag so upgrades from <= v1.2.3 adopt calm defaults once.
+    #[serde(default)]
+    notifications_calmed_v124: bool,
     tray_on_close: bool,
     check_updates: bool,
     /// A release the user chose to skip.
@@ -852,6 +857,7 @@ impl UiState {
             alerts: self.alerts,
             container_alerts: self.container_alerts,
             notifications: self.notifications,
+            notifications_calmed_v124: self.notifications_calmed_v124,
             tray_on_close: self.tray_on_close,
             check_updates: self.check_updates,
             skip_version: self.skip_version.clone(),
@@ -871,7 +877,17 @@ impl UiState {
     }
 
     fn apply(&mut self, prefs: Prefs) {
-        self.notifications = prefs.notifications;
+        if prefs.notifications_calmed_v124 {
+            self.notifications = prefs.notifications;
+            self.alerts = prefs.alerts;
+        } else {
+            self.notifications = false;
+            self.alerts = crate::alert::AlertSettings {
+                enabled: false,
+                ..prefs.alerts
+            };
+        }
+        self.notifications_calmed_v124 = true;
         self.onboarding.seen_version = prefs.onboarding_version;
         self.numeric_tray = prefs.numeric_tray;
         self.experience.prefs = prefs.experience;
@@ -908,7 +924,6 @@ impl UiState {
         p.user_grouping = prefs.process_user_grouping;
         self.devices.layout = prefs.device_layout;
         self.sensors.profiles = prefs.cooling_profiles;
-        self.alerts = prefs.alerts;
         self.container_alerts = prefs.container_alerts;
         self.tray_on_close = prefs.tray_on_close;
         self.check_updates = prefs.check_updates;
@@ -988,7 +1003,8 @@ impl Default for UiState {
             support_bundle: None,
             alerts: crate::alert::AlertSettings::default(),
             container_alerts: Default::default(),
-            notifications: true,
+            notifications: false,
+            notifications_calmed_v124: true,
             tray_on_close: true,
             #[cfg(test)]
             tray_available_for_test: false,
@@ -2803,12 +2819,11 @@ fn update_prompt(
         crate::backend::register_app_id();
         let title = format!("TaskCat Update Starting (v{})", release.version_text());
         let body = "A new version of TaskCat was found and is downloading and installing automatically.";
-        let _ = crate::backend::security_notification(
+        crate::backend::show_ephemeral(crate::backend::security_notification(
             &title,
             body,
             state.security_center.settings.quiet_notifications,
-        )
-        .show();
+        ));
     }
     commands.push(UiCommand::InstallUpdate(release.clone()));
     state.update_started = true;

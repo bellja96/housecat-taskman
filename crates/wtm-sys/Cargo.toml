@@ -16,6 +16,7 @@ thiserror.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+    "UI_Notifications",
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",
     "Win32_Foundation",

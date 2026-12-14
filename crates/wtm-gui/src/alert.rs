@@ -32,7 +32,7 @@ pub struct AlertSettings {
 impl Default for AlertSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             threshold: 90.0,
             seconds: 5,
         }

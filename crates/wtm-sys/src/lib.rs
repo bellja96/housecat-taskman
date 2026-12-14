@@ -37,6 +37,7 @@ pub mod modules;
 pub mod net;
 pub mod net_info;
 pub mod nettrace;
+pub mod notifications;
 mod ntapi;
 pub mod nvme_health;
 pub mod physical_disk;
