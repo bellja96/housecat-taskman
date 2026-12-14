@@ -161,37 +161,79 @@ internal static class Program
         return false;
     }
 
+    private static LibreHardwareMonitor.PawnIo.PawnIo? GetPawnIoHandle(LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr)
+    {
+        if (intelMsr is null) return null;
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance;
+        var field = typeof(LibreHardwareMonitor.PawnIo.IntelMsr).GetField("_pawnIO", flags)
+            ?? typeof(LibreHardwareMonitor.PawnIo.IntelMsr).GetField("_pawnIo", flags)
+            ?? Array.Find(typeof(LibreHardwareMonitor.PawnIo.IntelMsr).GetFields(flags),
+                f => f.FieldType == typeof(LibreHardwareMonitor.PawnIo.PawnIo));
+        return field?.GetValue(intelMsr) as LibreHardwareMonitor.PawnIo.PawnIo;
+    }
+
+    /// <summary>
+    /// Reads an Intel MSR using PawnIo.ExecuteHr so kernel rejections (e.g. STATUS_ACCESS_DENIED
+    /// for non-whitelisted MSRs like 0x1FC) are never silently masked as a zero value.
+    /// </summary>
+    private static bool TryReadMsrStrict(LibreHardwareMonitor.PawnIo.PawnIo? pio, uint msr, out ulong value, out int hr)
+    {
+        value = 0;
+        hr = unchecked((int)0x80004005); // E_FAIL
+        if (pio is null || !pio.IsLoaded) return false;
+        try
+        {
+            long[] input = [msr];
+            long[] output = new long[1];
+            hr = pio.ExecuteHr("ioctl_read_msr", input, 1, output, 1, out uint returnSize);
+            if (hr >= 0 && returnSize >= 1)
+            {
+                value = unchecked((ulong)output[0]);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            hr = ex.HResult;
+        }
+        return false;
+    }
+
     private static BdProchot ReadBdProchot(Computer computer, bool admin, bool pawnIo, LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr)
     {
         bool intel = IsIntelCpu(computer);
         if (!intel)
             return new(false, null, null, null, false, "");
         if (!admin)
-            return new(true, null, null, null, false, "Administrator rights or the elevated Housecat TaskMan service are required to access Intel MSR registers.");
-        if (!pawnIo || intelMsr is null)
+            return new(true, null, null, null, false, "Administrator rights or the elevated TaskCat service are required to access Intel MSR registers.");
+        var pio = GetPawnIoHandle(intelMsr);
+        if (!pawnIo || pio is null || !pio.IsLoaded)
             return new(true, null, null, null, false, "PawnIO driver is required to read and control Intel BD-PROCHOT.");
 
         bool? prochotActive = null;
         bool? prochotLog = null;
-        if (intelMsr.ReadMsr(MsrPerfLimitReasons, out ulong limitReasons))
+        if (TryReadMsrStrict(pio, MsrPerfLimitReasons, out ulong limitReasons, out _))
         {
             prochotActive = (limitReasons & 1UL) != 0;
             prochotLog = ((limitReasons >> 16) & 1UL) != 0;
         }
 
-        if (intelMsr.ReadMsr(MsrPowerCtl, out ulong powerCtl))
+        if (TryReadMsrStrict(pio, MsrPowerCtl, out ulong powerCtl, out int hr))
         {
             bool disabled = (powerCtl & 1UL) == 0;
             return new(true, prochotActive, prochotLog, disabled, true, "");
         }
 
+        string telemetryNote = prochotActive.HasValue
+            ? "Live PROCHOT throttling telemetry is active via PawnIO."
+            : "PawnIO is loaded.";
         return new(
             true,
             prochotActive,
             prochotLog,
             null,
             false,
-            "Live PROCHOT throttling telemetry is active via PawnIO. Writing MSR_POWER_CTL (0x1FC) awaits the signed upstream PawnIO IntelMSR module update and will activate automatically once available."
+            $"{telemetryNote} MSR_POWER_CTL (0x1FC) access was denied by the signed PawnIO IntelMSR module (0x{hr:X8}); control awaits upstream signed module support."
         );
     }
 
@@ -206,17 +248,14 @@ internal static class Program
         if (!IsIntelCpu(computer))
             throw new InvalidOperationException("BD-PROCHOT control is only supported on Intel CPUs.");
         if (!admin)
-            throw new InvalidOperationException("Administrator rights or the elevated Housecat TaskMan service are required.");
-        if (!pawnIo || intelMsr is null)
+            throw new InvalidOperationException("Administrator rights or the elevated TaskCat service are required.");
+        var pio = GetPawnIoHandle(intelMsr);
+        if (!pawnIo || pio is null || !pio.IsLoaded)
             throw new InvalidOperationException("PawnIO driver is not installed or loaded.");
-        if (!intelMsr.ReadMsr(MsrPowerCtl, out ulong current))
-            throw new InvalidOperationException("Pending signed upstream PawnIO MSR_POWER_CTL (0x1FC) module update.");
+        if (!TryReadMsrStrict(pio, MsrPowerCtl, out ulong current, out int readHr))
+            throw new InvalidOperationException($"PawnIO denied reading MSR_POWER_CTL (0x1FC) (0x{readHr:X8}); awaiting signed upstream module support.");
 
         ulong updated = disable ? (current & ~1UL) : (current | 1UL);
-        var pawnField = typeof(LibreHardwareMonitor.PawnIo.IntelMsr)
-            .GetField("_pawnIo", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        if (pawnField?.GetValue(intelMsr) is not LibreHardwareMonitor.PawnIo.PawnIo pio)
-            throw new InvalidOperationException("PawnIO module handle is unavailable.");
 
         // Write MSR_POWER_CTL (0x1FC) across every logical processor so core-scoped
         // C-state wakes or SMM transitions on multi-core Intel CPUs (e.g. i9-9900K)
