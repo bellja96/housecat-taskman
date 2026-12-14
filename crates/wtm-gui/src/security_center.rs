@@ -6,11 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
-use wtm_core::av::{AvScanReport, DaemonStatus, SignatureStatus};
+use wtm_core::av::{AvScanReport, DaemonStatus, ScanProgress, SignatureStatus};
 use wtm_core::heuristics::{
     HeuristicExceptions, HeuristicFinding, HeuristicLog, HeuristicLogEntry, Severity,
 };
@@ -43,6 +45,7 @@ pub struct PendingHeuristicHold {
 enum WorkerEvent {
     FeedUpdated(Result<ThreatIntelFeed, String>),
     SignaturesUpdated(SignatureStatus),
+    ScanProgress(ScanProgress),
     ScanFinished(AvScanReport),
     RealtimeAlert(ProtectionEvent),
     HeuristicToastAction {
@@ -71,6 +74,8 @@ pub struct SecurityCenterState {
     // Anti-Virus (Real-Time Shield, Execution Blocker, Quarantine, On-Demand Scanner)
     pub scan_path: String,
     pub scan_busy: bool,
+    pub scan_progress: Option<ScanProgress>,
+    scan_cancel: Option<Arc<AtomicBool>>,
     pub scan_report: Option<AvScanReport>,
     pub sig_status: SignatureStatus,
     pub sig_busy: bool,
@@ -120,6 +125,8 @@ impl Default for SecurityCenterState {
                 .map(|u| format!(r"{u}\Downloads"))
                 .unwrap_or_default(),
             scan_busy: false,
+            scan_progress: None,
+            scan_cancel: None,
             scan_report: None,
             sig_status,
             sig_busy: false,
@@ -194,6 +201,38 @@ impl SecurityCenterState {
             .unwrap_or_default()
     }
 
+    /// Computes the dynamic Green ("All good") / Red ("At risk") security bar
+    /// displayed on the Overview page directly underneath the system health bar.
+    pub fn overview_banner(&self) -> crate::overview::SecurityBanner {
+        let pending = self.pending_holds.len();
+        if pending > 0 {
+            return crate::overview::SecurityBanner {
+                at_risk: true,
+                detail: format!(
+                    "{pending} halted behavioral threat(s) awaiting your decision in Threat heuristics"
+                ),
+            };
+        }
+        if !self.settings.realtime_file_shield || !self.settings.execution_blocker {
+            return crate::overview::SecurityBanner {
+                at_risk: true,
+                detail: "Real-Time Anti-Virus protection is partially or fully paused".into(),
+            };
+        }
+        let isolated = self.quarantine_items.len();
+        let detail = if isolated > 0 {
+            format!(
+                "Real-time protection active · {isolated} blocked threat(s) safely isolated in Quarantine"
+            )
+        } else {
+            "Real-time protection active · No pending threats".into()
+        };
+        crate::overview::SecurityBanner {
+            at_risk: false,
+            detail,
+        }
+    }
+
     /// Drains background worker completions and triggers hourly automatic
     /// signature and abuse.ch threat-intel refreshes when enabled.
     pub fn poll_background(&mut self, ctx: &egui::Context) {
@@ -223,8 +262,13 @@ impl SecurityCenterState {
                         rt.reload_rules();
                     }
                 }
+                WorkerEvent::ScanProgress(p) => {
+                    self.scan_progress = Some(p);
+                }
                 WorkerEvent::ScanFinished(report) => {
                     self.scan_busy = false;
+                    self.scan_progress = None;
+                    self.scan_cancel = None;
                     self.scan_report = Some(report);
                 }
                 WorkerEvent::RealtimeAlert(ev) => {
@@ -307,15 +351,37 @@ impl SecurityCenterState {
             return;
         }
         self.scan_busy = true;
+        self.scan_progress = Some(ScanProgress {
+            stage: "Starting scan…".into(),
+            current_file: path.to_string_lossy().into_owned(),
+            files_scanned: 0,
+            total_files: 0,
+            detections_so_far: 0,
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Some(Arc::clone(&cancel));
         let yara = self.settings.yara_enabled;
         let clam = self.settings.clamav_enabled;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let report = wtm_core::av::scan_path(&path, yara, clam);
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let report =
+                wtm_core::av::scan_path_with_progress(&path, yara, clam, &cancel, move |p| {
+                    let _ = tx_prog.send(WorkerEvent::ScanProgress(p));
+                    ctx_prog.request_repaint();
+                });
             let _ = tx.send(WorkerEvent::ScanFinished(report));
             ctx.request_repaint();
         });
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(flag) = &self.scan_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.status_notice = Some((WARN, "Cancelling active scan…".into()));
+        }
     }
 
     pub fn start_vt_file_lookup(&mut self, path: String, ctx: &egui::Context) {
@@ -1168,7 +1234,87 @@ pub fn show_virus_scanner(
                         state.scan_path = tmp.to_string_lossy().into_owned();
                         state.start_scan(tmp, ui.ctx());
                     }
+                    if state.scan_busy
+                        && ui
+                            .button(
+                                RichText::new("Cancel scan")
+                                    .strong()
+                                    .color(crate::theme::text_color(ui, BAD)),
+                            )
+                            .clicked()
+                    {
+                        state.cancel_scan();
+                    }
                 });
+
+                // Live scan progress panel with sweeping animated bar
+                if state.scan_busy {
+                    ui.add_space(8.0);
+                    crate::theme::panel(ui, |ui| {
+                        let prog = state.scan_progress.clone().unwrap_or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&prog.stage);
+                            if prog.total_files > 0 {
+                                status_badge(
+                                    ui,
+                                    &format!("{} / {} files", prog.files_scanned, prog.total_files),
+                                    ACCENT,
+                                );
+                            } else {
+                                status_badge(ui, "Indexing…", ACCENT);
+                            }
+                            if prog.detections_so_far > 0 {
+                                status_badge(
+                                    ui,
+                                    &format!("{} threat(s) found", prog.detections_so_far),
+                                    BAD,
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        // Custom sweeping progress bar (determinate fill + animated sweep highlight)
+                        let desired = egui::vec2(ui.available_width().max(200.0), 10.0);
+                        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+                        let painter = ui.painter();
+                        let bg = ui.visuals().extreme_bg_color;
+                        painter.rect_filled(rect, 5.0, bg);
+
+                        let frac = if prog.total_files > 0 {
+                            (prog.files_scanned as f32 / prog.total_files as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        if frac > 0.0 {
+                            let fill_rect = egui::Rect::from_min_max(
+                                rect.min,
+                                egui::pos2(rect.left() + rect.width() * frac, rect.bottom()),
+                            );
+                            painter.rect_filled(fill_rect, 5.0, ACCENT.gamma_multiply(0.75));
+                        }
+                        // Continuous sweeping bar highlight across the track
+                        let t = (ui.input(|i| i.time) * 0.75) as f32;
+                        let sweep_w = (rect.width() * 0.24).clamp(48.0, 140.0);
+                        let phase = t.fract();
+                        let sx0 = (rect.left() - sweep_w) + (rect.width() + sweep_w) * phase;
+                        let sx1 = sx0 + sweep_w;
+                        let clamped = egui::Rect::from_min_max(
+                            egui::pos2(sx0.max(rect.left()), rect.top()),
+                            egui::pos2(sx1.min(rect.right()), rect.bottom()),
+                        );
+                        if clamped.width() > 0.5 {
+                            painter.rect_filled(clamped, 5.0, ACCENT);
+                        }
+                        ui.ctx().request_repaint();
+
+                        if !prog.current_file.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.weak("Current:");
+                                ui.monospace(&prog.current_file);
+                            });
+                        }
+                    });
+                }
 
                 if let Some(report) = &state.scan_report {
                     ui.add_space(8.0);

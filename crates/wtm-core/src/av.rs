@@ -8,7 +8,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -85,7 +86,18 @@ pub struct AvScanReport {
     pub detections: Vec<AvDetection>,
     pub yara_rules_loaded: usize,
     pub engine_used: bool,
+    pub cancelled: bool,
     pub notes: Vec<String>,
+}
+
+/// Live progress update emitted during an on-demand anti-virus scan.
+#[derive(Debug, Clone, Default)]
+pub struct ScanProgress {
+    pub stage: String,
+    pub current_file: String,
+    pub files_scanned: usize,
+    pub total_files: usize,
+    pub detections_so_far: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -515,6 +527,20 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
 /// Scans a file or directory using YARA-X rules and (when enabled) the bundled
 /// Housecat Security Engine signature database.
 pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvScanReport {
+    let cancel = AtomicBool::new(false);
+    scan_path_with_progress(target, yara_enabled, engine_enabled, &cancel, |_| {})
+}
+
+/// Cancellable scan with live per-file progress callbacks. Uses the resident
+/// fast-scan daemon when running (giving instant per-file progress & cancel),
+/// or falls back to a cancellable `clamscan.exe` child process.
+pub fn scan_path_with_progress(
+    target: &Path,
+    yara_enabled: bool,
+    engine_enabled: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(ScanProgress),
+) -> AvScanReport {
     let mut report = AvScanReport::default();
     if !target.exists() {
         report
@@ -523,37 +549,94 @@ pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvS
         return report;
     }
 
-    let mut files = Vec::new();
-    collect_files(target, &mut files, 500);
+    on_progress(ScanProgress {
+        stage: "Discovering files…".into(),
+        current_file: target.to_string_lossy().into_owned(),
+        files_scanned: 0,
+        total_files: 0,
+        detections_so_far: 0,
+    });
 
-    if yara_enabled {
-        let rules = load_yara_rules();
-        report.yara_rules_loaded = rules.len();
-        for file in &files {
-            let Ok(meta) = fs::metadata(file) else {
-                continue;
-            };
-            if meta.len() == 0 || meta.len() > MAX_YARA_FILE_BYTES {
-                continue;
-            }
-            let Ok(bytes) = fs::read(file) else {
-                continue;
-            };
-            report.files_scanned += 1;
-            for rule in &rules {
-                if rule.matches(&bytes) {
-                    report.detections.push(AvDetection {
-                        engine: "YARA-X".into(),
-                        rule: rule.name.clone(),
-                        path: file.to_string_lossy().into_owned(),
-                        detail: "Matched YARA-X signature rule".into(),
-                    });
+    let mut files = Vec::new();
+    collect_files_cancellable(target, &mut files, 2000, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        report.notes.push("Scan cancelled by user.".into());
+        return report;
+    }
+
+    let total_files = files.len();
+    let use_daemon = engine_enabled && daemon_ping();
+    let rules = if yara_enabled {
+        let r = load_yara_rules();
+        report.yara_rules_loaded = r.len();
+        r
+    } else {
+        Vec::new()
+    };
+
+    if use_daemon {
+        report.engine_used = true;
+    }
+
+    for (idx, file) in files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            report.notes.push("Scan cancelled by user.".into());
+            return report;
+        }
+        on_progress(ScanProgress {
+            stage: if use_daemon && yara_enabled {
+                "Scanning with YARA-X & Housecat Security Engine…".into()
+            } else if yara_enabled {
+                "Scanning with YARA-X…".into()
+            } else {
+                "Scanning with Housecat Security Engine…".into()
+            },
+            current_file: file.to_string_lossy().into_owned(),
+            files_scanned: idx,
+            total_files,
+            detections_so_far: report.detections.len(),
+        });
+
+        let Ok(meta) = fs::metadata(file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        report.files_scanned += 1;
+
+        if yara_enabled && meta.len() <= MAX_YARA_FILE_BYTES {
+            let is_signed = matches!(
+                wtm_sys::modules::signature(&file.to_string_lossy()),
+                wtm_sys::modules::Signature::Signed { .. }
+            );
+            if !is_signed && let Ok(bytes) = fs::read(file) {
+                for rule in &rules {
+                    if rule.matches(&bytes) {
+                        report.detections.push(AvDetection {
+                            engine: "YARA-X".into(),
+                            rule: rule.name.clone(),
+                            path: file.to_string_lossy().into_owned(),
+                            detail: "Matched YARA-X signature rule".into(),
+                        });
+                    }
                 }
             }
         }
+
+        if use_daemon && let Some(det) = scan_file_via_daemon(file) {
+            report.detections.push(det);
+        }
     }
 
-    if engine_enabled {
+    if engine_enabled && !use_daemon {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            report.notes.push("Scan cancelled by user.".into());
+            return report;
+        }
         if let Some(scanner) = find_engine_bin("clamscan.exe") {
             let db_dir = engine_db_dir();
             let has_db = !list_engine_db_files().is_empty();
@@ -564,31 +647,62 @@ pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvS
                 );
             } else if let Some(db) = db_dir {
                 report.engine_used = true;
+                on_progress(ScanProgress {
+                    stage: "Deep scanning with Housecat Security Engine…".into(),
+                    current_file: target.to_string_lossy().into_owned(),
+                    files_scanned: report.files_scanned,
+                    total_files,
+                    detections_so_far: report.detections.len(),
+                });
                 let mut cmd = Command::new(&scanner);
                 cmd.arg(format!("--database={}", db.display()))
                     .args(["--no-summary", "--infected", "--recursive"])
                     .arg(target)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .creation_flags(CREATE_NO_WINDOW);
                 if let Some(bin_dir) = scanner.parent() {
                     cmd.current_dir(bin_dir);
                 }
-                match cmd.output() {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        for line in stdout.lines() {
-                            if let Some((path_part, sig)) = line.rsplit_once(": ")
-                                && let Some(rule) = sig.strip_suffix(" FOUND")
-                            {
-                                report.detections.push(AvDetection {
-                                    engine: "Housecat Security Engine".into(),
-                                    rule: rule.trim().to_owned(),
-                                    path: path_part.trim().to_owned(),
-                                    detail: "Detected by Housecat Security Engine signatures"
-                                        .into(),
-                                });
+                match cmd.spawn() {
+                    Ok(mut child) => loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            report.cancelled = true;
+                            report.notes.push("Scan cancelled by user.".into());
+                            return report;
+                        }
+                        match child.try_wait() {
+                            Ok(Some(_)) => {
+                                if let Ok(out) = child.wait_with_output() {
+                                    let stdout = String::from_utf8_lossy(&out.stdout);
+                                    for line in stdout.lines() {
+                                        if let Some((path_part, sig)) = line.rsplit_once(": ")
+                                            && let Some(rule) = sig.strip_suffix(" FOUND")
+                                        {
+                                            report.detections.push(AvDetection {
+                                                engine: "Housecat Security Engine".into(),
+                                                rule: rule.trim().to_owned(),
+                                                path: path_part.trim().to_owned(),
+                                                detail:
+                                                    "Detected by Housecat Security Engine signatures"
+                                                        .into(),
+                                            });
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                            Err(e) => {
+                                report
+                                    .notes
+                                    .push(format!("Housecat Security Engine scan error: {e}"));
+                                break;
                             }
                         }
-                    }
+                    },
                     Err(e) => report
                         .notes
                         .push(format!("Housecat Security Engine scan error: {e}")),
@@ -602,6 +716,34 @@ pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvS
     }
 
     report
+}
+
+fn collect_files_cancellable(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    max_files: usize,
+    cancel: &AtomicBool,
+) {
+    if out.len() >= max_files || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if out.len() >= max_files || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let p = entry.path();
+            if p.is_file() {
+                out.push(p);
+            } else if p.is_dir() {
+                collect_files_cancellable(&p, out, max_files, cancel);
+            }
+        }
+    }
 }
 
 /// Fast single-file YARA-X scan using preloaded rules (used by Real-Time Shield
@@ -756,29 +898,6 @@ pub fn scan_file_via_daemon(path: &Path) -> Option<AvDetection> {
         });
     }
     None
-}
-
-fn collect_files(path: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
-    if out.len() >= max_files {
-        return;
-    }
-    if path.is_file() {
-        out.push(path.to_path_buf());
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if out.len() >= max_files {
-                break;
-            }
-            let p = entry.path();
-            if p.is_file() {
-                out.push(p);
-            } else if p.is_dir() {
-                collect_files(&p, out, max_files);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -2,10 +2,15 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_SZ};
+use winreg::enums::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_SZ,
+};
 
 const KEY: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+const APP_PATHS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\taskmgr.exe";
+const TASKBAR_OWNER: &str = "HousecatTaskManTaskbar";
+const TASKBAR_MARKER: &str = "Housecat TaskMan taskbar v1";
 const OWNER: &str = "HousecatTaskManTaskManager";
 const MARKER: &str = "Housecat TaskMan task manager v1";
 pub const LAUNCH_ARG: &str = "--task-manager";
@@ -175,6 +180,52 @@ fn protected_installation(exe: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Returns true if Housecat TaskMan owns the per-user App Paths redirect for
+/// `taskmgr.exe` (used by Taskbar right-click → Task Manager and ShellExecute).
+pub fn taskbar_status() -> bool {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(key) = hkcu.open_subkey_with_flags(APP_PATHS_KEY, KEY_READ) else {
+        return false;
+    };
+    let owner: Option<String> = key.get_value(TASKBAR_OWNER).ok();
+    owner.as_deref() == Some(TASKBAR_MARKER)
+}
+
+/// Enables or cleanly reverts the per-user `App Paths\taskmgr.exe` redirect so
+/// right-clicking the Windows taskbar and choosing **Task Manager** opens
+/// Housecat TaskMan instead of Windows Task Manager.
+pub fn configure_taskbar_redirect(enabled: bool) -> Result<bool, String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if enabled {
+        let exe = gui_path()?;
+        let exe_str = exe
+            .to_str()
+            .ok_or("The installation path is not valid Unicode")?;
+        let dir_str = exe
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or("Missing program directory")?;
+        let (key, _) = hkcu
+            .create_subkey(APP_PATHS_KEY)
+            .map_err(|e| e.to_string())?;
+        key.set_value("", &exe_str).map_err(|e| e.to_string())?;
+        key.set_value("Path", &dir_str).map_err(|e| e.to_string())?;
+        key.set_value(TASKBAR_OWNER, &TASKBAR_MARKER)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    } else {
+        // Only remove the key if we own it.
+        if taskbar_status() {
+            match hkcu.delete_subkey_all(APP_PATHS_KEY) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Starts this program to open the real Windows Task Manager once (see

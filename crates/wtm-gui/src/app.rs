@@ -1879,8 +1879,13 @@ impl eframe::App for App {
                         }
                     }
                     Tab::Overview => {
-                        let (cmds, more) =
-                            crate::overview::overview(ui, &data, &state.overview_layout);
+                        let sec_banner = state.security_center.overview_banner();
+                        let (cmds, more) = crate::overview::overview(
+                            ui,
+                            &data,
+                            &state.overview_layout,
+                            &sec_banner,
+                        );
                         service_cmds.extend(cmds);
                         intents.extend(more);
                     }
@@ -3226,6 +3231,44 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                 }
             });
         });
+    {
+        let tb_title = crate::i18n::tr("Replace Taskbar right-click → Task Manager");
+        let tb_id = egui::Id::unique("taskbar_tm_redirect_cached");
+        let tb_err_id = egui::Id::unique("taskbar_tm_redirect_err");
+        let mut tb_enabled = ui
+            .data(|d| d.get_temp::<bool>(tb_id))
+            .unwrap_or_else(wtm_core::task_manager::taskbar_status);
+        crate::theme::option_named_by_control(
+            ui,
+            crate::theme::icon::PLAY,
+            tb_title,
+            crate::i18n::tr(
+                "Open Housecat TaskMan when choosing Task Manager from the taskbar right-click menu. Can be reverted at any time.",
+            ),
+            |ui| {
+                ui.label(crate::i18n::tr(if tb_enabled { "On" } else { "Off" }));
+                if crate::theme::switch(ui, &mut tb_enabled, tb_title).changed() {
+                    match wtm_core::task_manager::configure_taskbar_redirect(tb_enabled) {
+                        Ok(new_state) => {
+                            ui.data_mut(|d| {
+                                d.insert_temp(tb_id, new_state);
+                                d.remove::<String>(tb_err_id);
+                            });
+                        }
+                        Err(e) => {
+                            ui.data_mut(|d| {
+                                d.insert_temp(tb_id, !tb_enabled);
+                                d.insert_temp(tb_err_id, e);
+                            });
+                        }
+                    }
+                }
+            },
+        );
+        if let Some(err) = ui.data(|d| d.get_temp::<String>(tb_err_id)) {
+            crate::theme::colored(ui, BAD, format!("Could not update taskbar redirect: {err}"));
+        }
+    }
     state.experience.settings(ui);
     command
 }

@@ -769,6 +769,30 @@ fn vital(ui: &mut Ui, v: &Vital) {
     }
 }
 
+fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) {
+    let color = if security.at_risk { BAD } else { GOOD };
+    let glyph = if security.at_risk { "!" } else { "✔" };
+    let headline = if security.at_risk {
+        "Security: At risk"
+    } else {
+        "Security: All good"
+    };
+    tinted(ui, color, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            disc(ui, color, glyph, 26.0);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(headline)
+                    .size(16.0)
+                    .strong()
+                    .color(crate::theme::text_color(ui, color)),
+            );
+            ui.add_space(8.0);
+            ui.weak(&security.detail);
+        });
+    });
+}
+
 /// The verdict as the page's headline, with the machine's vital counts
 /// beside it, or below it on a narrow window.
 fn hero(ui: &mut Ui, color: Color32, text: &str, vitals: &[Vital]) {
@@ -1152,12 +1176,29 @@ fn swarms(
     }
 }
 
+/// Summary rendered in the dynamic Security Status Bar on the Overview page.
+#[derive(Debug, Clone)]
+pub struct SecurityBanner {
+    pub at_risk: bool,
+    pub detail: String,
+}
+
+impl Default for SecurityBanner {
+    fn default() -> Self {
+        Self {
+            at_risk: false,
+            detail: "Real-time protection active · No pending threats".into(),
+        }
+    }
+}
+
 /// Returns commands for the backend and intents for the app. `layout` says
 /// which cards show and in what order; warnings always show.
 pub fn overview(
     ui: &mut Ui,
     data: &Data,
     layout: &crate::overview_layout::Layout,
+    security: &SecurityBanner,
 ) -> (Vec<UiCommand>, Vec<Intent>) {
     let mut commands = Vec::new();
     let mut intents = Vec::new();
@@ -1292,6 +1333,8 @@ pub fn overview(
             ui.add_space(0.0);
             hero(ui, color, &text, &vitals(data, s));
         }
+        ui.add_space(6.0);
+        security_status_bar(ui, security);
         if let Some(rescue) = data.status.as_ref().and_then(|s| s.rescue_core.as_ref()) {
             ui.add_space(0.0);
             notice(ui, crate::theme::CPU, "⛨", &rescue_text(rescue));
