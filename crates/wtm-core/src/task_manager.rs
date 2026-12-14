@@ -182,23 +182,38 @@ fn protected_installation(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns true if Housecat TaskMan owns the per-user App Paths redirect for
-/// `taskmgr.exe` (used by Taskbar right-click → Task Manager and ShellExecute).
+/// Returns true if Housecat TaskMan owns the Taskbar right-click → Task Manager
+/// redirect (both our `App Paths\taskmgr.exe` marker and the active `HKLM` IFEO
+/// `Debugger` entry that Windows 11 Explorer uses when launching `Taskmgr.exe`).
 pub fn taskbar_status() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(key) = hkcu.open_subkey_with_flags(APP_PATHS_KEY, KEY_READ) else {
-        return false;
-    };
-    let owner: Option<String> = key.get_value(TASKBAR_OWNER).ok();
-    owner.as_deref() == Some(TASKBAR_MARKER)
+    let has_marker = hkcu
+        .open_subkey_with_flags(APP_PATHS_KEY, KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>(TASKBAR_OWNER).ok())
+        .as_deref()
+        == Some(TASKBAR_MARKER);
+    has_marker && matches!(status(), Ok(State::HousecatTaskMan))
 }
 
-/// Enables or cleanly reverts the per-user `App Paths\taskmgr.exe` redirect so
-/// right-clicking the Windows taskbar and choosing **Task Manager** opens
-/// Housecat TaskMan instead of Windows Task Manager.
+/// Enables or cleanly reverts the Taskbar right-click → Task Manager redirect.
+///
+/// Windows 11 Explorer invokes `C:\Windows\System32\Taskmgr.exe` by full path,
+/// which bypasses `App Paths` and is intercepted by `HKLM\...\IFEO\taskmgr.exe`
+/// (`Debugger`). This function configures both the owned IFEO `Debugger` entry
+/// (requiring administrator rights) and our owned `HKCU\...\App Paths\taskmgr.exe`
+/// entry, and cleanly removes both when reverted.
 pub fn configure_taskbar_redirect(enabled: bool) -> Result<bool, String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if enabled {
+        // 1. Register the owned HKLM IFEO Debugger redirect that Explorer uses.
+        let ifeo = configure(true)?;
+        if ifeo != State::HousecatTaskMan {
+            return Err(
+                "Another program already owns the Windows Task Manager redirect".into(),
+            );
+        }
+        // 2. Also register our owned per-user App Paths entry for shell launches.
         let exe = gui_path()?;
         let exe_str = exe
             .to_str()
@@ -216,8 +231,16 @@ pub fn configure_taskbar_redirect(enabled: bool) -> Result<bool, String> {
             .map_err(|e| e.to_string())?;
         Ok(true)
     } else {
-        // Only remove the key if we own it.
-        if taskbar_status() {
+        // 1. Revert our owned HKLM IFEO Debugger redirect back to Windows Task Manager.
+        let _ = configure(false)?;
+        // 2. Remove our owned HKCU App Paths key.
+        let has_marker = hkcu
+            .open_subkey_with_flags(APP_PATHS_KEY, KEY_READ)
+            .ok()
+            .and_then(|k| k.get_value::<String, _>(TASKBAR_OWNER).ok())
+            .as_deref()
+            == Some(TASKBAR_MARKER);
+        if has_marker {
             match hkcu.delete_subkey_all(APP_PATHS_KEY) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

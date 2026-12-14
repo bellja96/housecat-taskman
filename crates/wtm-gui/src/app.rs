@@ -3238,22 +3238,31 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
         let mut tb_enabled = ui
             .data(|d| d.get_temp::<bool>(tb_id))
             .unwrap_or_else(wtm_core::task_manager::taskbar_status);
+        let status = data.task_manager.as_ref().and_then(|s| s.as_ref().ok());
+        let tb_allowed = data.elevated
+            && !data.task_manager_busy
+            && status.is_some_and(|s| *s != TaskManager::Other);
         crate::theme::option_named_by_control(
             ui,
             crate::theme::icon::PLAY,
             tb_title,
             crate::i18n::tr(
-                "Open Housecat TaskMan when choosing Task Manager from the taskbar right-click menu. Can be reverted at any time.",
+                "Open Housecat TaskMan when choosing Task Manager from the taskbar right-click menu. Requires administrator rights and can be reverted at any time.",
             ),
             |ui| {
                 ui.label(crate::i18n::tr(if tb_enabled { "On" } else { "Off" }));
-                if crate::theme::switch(ui, &mut tb_enabled, tb_title).changed() {
+                if ui
+                    .add_enabled_ui(tb_allowed, |ui| crate::theme::switch(ui, &mut tb_enabled, tb_title))
+                    .inner
+                    .changed()
+                {
                     match wtm_core::task_manager::configure_taskbar_redirect(tb_enabled) {
                         Ok(new_state) => {
                             ui.data_mut(|d| {
                                 d.insert_temp(tb_id, new_state);
                                 d.remove::<String>(tb_err_id);
                             });
+                            command = Some(UiCommand::TaskManager(None));
                         }
                         Err(e) => {
                             ui.data_mut(|d| {
