@@ -1,5 +1,7 @@
-//! Built-in YARA-X-compatible signature scanner + default-on ClamAV engine
-//! integration + hourly/on-demand signature updater + reversible Quarantine Vault.
+//! Housecat Security Engine:
+//! - Built-in YARA-X-compatible signature scanner
+//! - Bundled Housecat Security Engine antivirus scanner & automatic config/DB management
+//! - Hourly & on-demand signature updater
 
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -30,17 +32,25 @@ pub struct AvScanReport {
     pub files_scanned: usize,
     pub detections: Vec<AvDetection>,
     pub yara_rules_loaded: usize,
-    pub clamav_used: bool,
+    pub engine_used: bool,
     pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DbFileInfo {
+    pub name: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SignatureStatus {
     pub yara_rule_count: usize,
+    pub yara_builtin_count: usize,
+    pub yara_community_count: usize,
     pub yara_updated_at_unix: u64,
-    pub clamav_installed: bool,
-    pub clamav_path: Option<String>,
-    pub clamav_updated_at_unix: u64,
+    pub engine_ready: bool,
+    pub engine_db_files: Vec<DbFileInfo>,
+    pub engine_updated_at_unix: u64,
     pub last_message: String,
 }
 
@@ -52,15 +62,50 @@ pub struct SimpleYaraRule {
 
 pub fn signatures_dir() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
-    Some(PathBuf::from(local).join("HousecatTaskMan").join("signatures"))
+    Some(
+        PathBuf::from(local)
+            .join("HousecatTaskMan")
+            .join("signatures"),
+    )
 }
 
-/// Discovers `clamscan.exe` / `freshclam.exe` in standard Windows install folders or PATH.
-pub fn find_clamav_bin(exe: &str) -> Option<PathBuf> {
+pub fn engine_db_dir() -> Option<PathBuf> {
+    Some(signatures_dir()?.join("engine").join("db"))
+}
+
+/// Ensures a valid, self-contained updater config and database directory exist
+/// under `%LOCALAPPDATA%\HousecatTaskMan\signatures\engine\` so signature
+/// updates work without administrator rights or manual `.conf` editing.
+pub fn ensure_engine_config() -> Result<(PathBuf, PathBuf), String> {
+    let base = signatures_dir()
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?
+        .join("engine");
+    let db = base.join("db");
+    fs::create_dir_all(&db).map_err(|e| format!("cannot create signature db dir: {e}"))?;
+    let conf = base.join("updater.conf");
+    let db_str = db.to_string_lossy();
+    let contents = format!(
+        "DatabaseDirectory {db_str}\nDatabaseMirror database.clamav.net\nCompressLocalDatabase yes\n"
+    );
+    fs::write(&conf, contents).map_err(|e| format!("cannot write engine updater config: {e}"))?;
+    Ok((conf, db))
+}
+
+/// Discovers the bundled Housecat Security Engine binaries (`security\` next to
+/// our executable first, then standard install directory, then dev fallbacks).
+pub fn find_engine_bin(exe: &str) -> Option<PathBuf> {
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let bundled = dir.join("security").join(exe);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
     let candidates = [
+        PathBuf::from(r"C:\Program Files\Housecat TaskMan\security").join(exe),
         PathBuf::from(r"C:\Program Files\ClamAV").join(exe),
         PathBuf::from(r"C:\Program Files (x86)\ClamAV").join(exe),
-        PathBuf::from(r"C:\ProgramData\HousecatTaskMan\clamav").join(exe),
     ];
     for c in candidates {
         if c.is_file() {
@@ -78,17 +123,48 @@ pub fn find_clamav_bin(exe: &str) -> Option<PathBuf> {
     None
 }
 
-/// Built-in high-signal YARA-compatible signatures (always loaded even offline),
-/// plus any downloaded community `.yar` rules under `%LOCALAPPDATA%\HousecatTaskMan\signatures\yara`.
-pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
-    let mut rules = vec![
+fn list_engine_db_files() -> Vec<DbFileInfo> {
+    let Some(db) = engine_db_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(db) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "cvd" | "cld" | "cud")
+            && let Ok(meta) = fs::metadata(&p)
+        {
+            out.push(DbFileInfo {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                bytes: meta.len(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn builtin_yara_rules() -> Vec<SimpleYaraRule> {
+    vec![
         SimpleYaraRule {
             name: "EICAR_Test_File".into(),
-            needles: vec![b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".to_vec()],
+            needles: vec![
+                b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".to_vec(),
+            ],
         },
         SimpleYaraRule {
             name: "PS_DownloadExecute_Cradle".into(),
-            needles: vec![b"DownloadString('http".to_vec(), b"Invoke-Expression".to_vec()],
+            needles: vec![
+                b"DownloadString('http".to_vec(),
+                b"Invoke-Expression".to_vec(),
+            ],
         },
         SimpleYaraRule {
             name: "Mimikatz_Sekurlsa_Strings".into(),
@@ -98,8 +174,11 @@ pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
             name: "Ransomware_ShadowCopy_Wipe".into(),
             needles: vec![b"vssadmin delete shadows /all /quiet".to_vec()],
         },
-    ];
+    ]
+}
 
+fn load_community_yara_rules() -> Vec<SimpleYaraRule> {
+    let mut rules = Vec::new();
     if let Some(dir) = signatures_dir().map(|d| d.join("yara"))
         && let Ok(entries) = fs::read_dir(dir)
     {
@@ -113,6 +192,30 @@ pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
         }
     }
     rules
+}
+
+/// Built-in high-signal YARA-X rules (always loaded even offline), plus any
+/// downloaded community `.yar` rules under `%LOCALAPPDATA%\HousecatTaskMan\signatures\yara`.
+pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
+    let mut rules = builtin_yara_rules();
+    rules.extend(load_community_yara_rules());
+    rules
+}
+
+/// Inspects current signature counts and local database files without network I/O.
+pub fn current_signature_status() -> SignatureStatus {
+    let builtin = builtin_yara_rules().len();
+    let community = load_community_yara_rules().len();
+    SignatureStatus {
+        yara_rule_count: builtin + community,
+        yara_builtin_count: builtin,
+        yara_community_count: community,
+        yara_updated_at_unix: 0,
+        engine_ready: find_engine_bin("clamscan.exe").is_some(),
+        engine_db_files: list_engine_db_files(),
+        engine_updated_at_unix: 0,
+        last_message: String::new(),
+    }
 }
 
 /// Parses literal string indicators (`$s = "..."`) from standard `.yar` files
@@ -180,14 +283,14 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Updates both YARA-X community rules and ClamAV signatures (`freshclam`).
-pub fn update_signatures(clamav_enabled: bool) -> SignatureStatus {
+/// Updates both YARA-X community rules and Housecat Security Engine virus definitions.
+pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut messages = Vec::new();
     let mut yara_updated = 0u64;
-    let mut clam_updated = 0u64;
+    let mut engine_updated = 0u64;
 
     if let Some(dir) = signatures_dir().map(|d| d.join("yara")) {
         let _ = fs::create_dir_all(&dir);
@@ -196,48 +299,74 @@ pub fn update_signatures(clamav_enabled: bool) -> SignatureStatus {
                 let target = dir.join("community_scripts.yar");
                 if fs::write(&target, &body).is_ok() {
                     yara_updated = now;
-                    messages.push("YARA rules updated".to_owned());
+                    messages.push("YARA-X rules updated".to_owned());
                 }
             }
-            Ok((code, _)) => messages.push(format!("YARA feed HTTP {code}")),
-            Err(e) => messages.push(format!("YARA feed error: {e}")),
+            Ok((code, _)) => messages.push(format!("YARA-X feed HTTP {code}")),
+            Err(e) => messages.push(format!("YARA-X feed error: {e}")),
         }
     }
 
-    let clamscan = find_clamav_bin("clamscan.exe");
-    let freshclam = find_clamav_bin("freshclam.exe");
-    if clamav_enabled {
-        if let Some(fc) = freshclam {
-            match Command::new(&fc).creation_flags(CREATE_NO_WINDOW).output() {
-                Ok(out) if out.status.success() => {
-                    clam_updated = now;
-                    messages.push("ClamAV signatures updated (freshclam)".to_owned());
+    let scanner = find_engine_bin("clamscan.exe");
+    let updater = find_engine_bin("freshclam.exe");
+    if engine_enabled {
+        if let Some(bin) = updater {
+            match ensure_engine_config() {
+                Ok((conf, _db)) => {
+                    let mut cmd = Command::new(&bin);
+                    cmd.arg(format!("--config-file={}", conf.display()))
+                        .creation_flags(CREATE_NO_WINDOW);
+                    if let Some(bin_dir) = bin.parent() {
+                        cmd.current_dir(bin_dir);
+                    }
+                    match cmd.output() {
+                        Ok(out) if out.status.success() => {
+                            engine_updated = now;
+                            messages.push(
+                                "Housecat Security Engine signatures updated".to_owned(),
+                            );
+                        }
+                        Ok(out) => {
+                            let combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&out.stderr),
+                                String::from_utf8_lossy(&out.stdout)
+                            );
+                            let snippet = combined
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("signature updater returned non-zero");
+                            messages.push(format!("Housecat Security Engine update: {snippet}"));
+                        }
+                        Err(e) => {
+                            messages.push(format!("Housecat Security Engine updater error: {e}"))
+                        }
+                    }
                 }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    let snippet = err.lines().next().unwrap_or("freshclam returned non-zero");
-                    messages.push(format!("ClamAV update: {snippet}"));
-                }
-                Err(e) => messages.push(format!("freshclam error: {e}")),
+                Err(e) => messages.push(format!("Housecat Security Engine config error: {e}")),
             }
         } else {
-            messages.push("ClamAV not installed (click Install ClamAV to enable)".to_owned());
+            messages.push("Housecat Security Engine runtime not found in installation.".to_owned());
         }
     }
 
-    let rules = load_yara_rules();
+    let builtin = builtin_yara_rules().len();
+    let community = load_community_yara_rules().len();
     SignatureStatus {
-        yara_rule_count: rules.len(),
+        yara_rule_count: builtin + community,
+        yara_builtin_count: builtin,
+        yara_community_count: community,
         yara_updated_at_unix: yara_updated,
-        clamav_installed: clamscan.is_some(),
-        clamav_path: clamscan.map(|p| p.to_string_lossy().into_owned()),
-        clamav_updated_at_unix: clam_updated,
+        engine_ready: scanner.is_some(),
+        engine_db_files: list_engine_db_files(),
+        engine_updated_at_unix: engine_updated,
         last_message: messages.join(" · "),
     }
 }
 
-/// Scans a file or directory using YARA-X rules and (when enabled & installed) ClamAV.
-pub fn scan_path(target: &Path, yara_enabled: bool, clamav_enabled: bool) -> AvScanReport {
+/// Scans a file or directory using YARA-X rules and (when enabled) the bundled
+/// Housecat Security Engine signature database.
+pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvScanReport {
     let mut report = AvScanReport::default();
     if !target.exists() {
         report
@@ -269,43 +398,58 @@ pub fn scan_path(target: &Path, yara_enabled: bool, clamav_enabled: bool) -> AvS
                         engine: "YARA-X".into(),
                         rule: rule.name.clone(),
                         path: file.to_string_lossy().into_owned(),
-                        detail: "Matched YARA signature rule".into(),
+                        detail: "Matched YARA-X signature rule".into(),
                     });
                 }
             }
         }
     }
 
-    if clamav_enabled {
-        if let Some(clamscan) = find_clamav_bin("clamscan.exe") {
-            report.clamav_used = true;
-            match Command::new(&clamscan)
-                .args(["--no-summary", "--infected", "--recursive"])
-                .arg(target)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        if let Some((path_part, sig)) = line.rsplit_once(": ")
-                            && let Some(rule) = sig.strip_suffix(" FOUND")
-                        {
-                            report.detections.push(AvDetection {
-                                engine: "ClamAV".into(),
-                                rule: rule.trim().to_owned(),
-                                path: path_part.trim().to_owned(),
-                                detail: "Detected by ClamAV signature database".into(),
-                            });
+    if engine_enabled {
+        if let Some(scanner) = find_engine_bin("clamscan.exe") {
+            let db_dir = engine_db_dir();
+            let has_db = !list_engine_db_files().is_empty();
+            if !has_db {
+                report.notes.push(
+                    "Housecat Security Engine signature database is not downloaded yet; open Security updates to download definitions."
+                        .into(),
+                );
+            } else if let Some(db) = db_dir {
+                report.engine_used = true;
+                let mut cmd = Command::new(&scanner);
+                cmd.arg(format!("--database={}", db.display()))
+                    .args(["--no-summary", "--infected", "--recursive"])
+                    .arg(target)
+                    .creation_flags(CREATE_NO_WINDOW);
+                if let Some(bin_dir) = scanner.parent() {
+                    cmd.current_dir(bin_dir);
+                }
+                match cmd.output() {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        for line in stdout.lines() {
+                            if let Some((path_part, sig)) = line.rsplit_once(": ")
+                                && let Some(rule) = sig.strip_suffix(" FOUND")
+                            {
+                                report.detections.push(AvDetection {
+                                    engine: "Housecat Security Engine".into(),
+                                    rule: rule.trim().to_owned(),
+                                    path: path_part.trim().to_owned(),
+                                    detail: "Detected by Housecat Security Engine signatures"
+                                        .into(),
+                                });
+                            }
                         }
                     }
+                    Err(e) => report
+                        .notes
+                        .push(format!("Housecat Security Engine scan error: {e}")),
                 }
-                Err(e) => report.notes.push(format!("ClamAV scan error: {e}")),
             }
         } else {
-            report
-                .notes
-                .push("ClamAV is enabled but not installed yet; scanned with YARA-X.".into());
+            report.notes.push(
+                "Housecat Security Engine runtime not found; scanned with YARA-X.".into(),
+            );
         }
     }
 
@@ -364,5 +508,16 @@ rule Demo_Suspicious_Script {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(report.files_scanned, 1);
         assert!(report.detections.iter().any(|d| d.rule == "EICAR_Test_File"));
+    }
+
+    #[test]
+    fn ensures_self_contained_engine_config() {
+        let (conf, db) = ensure_engine_config().unwrap();
+        assert!(conf.is_file());
+        assert!(db.is_dir());
+        let text = fs::read_to_string(&conf).unwrap();
+        assert!(text.contains("DatabaseDirectory"));
+        assert!(text.contains("DatabaseMirror database.clamav.net"));
+        assert!(!text.contains("Example"));
     }
 }

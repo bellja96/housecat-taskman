@@ -46,10 +46,11 @@ enum Tab {
     PacketTrace,
     VirusScanner,
     ThreatHeuristics,
+    SecurityUpdates,
 }
 
 /// Navigation follows the task: observe, security, protect, inspect the system, configure.
-const NAV: [(Tab, crate::navigation::Icon, &str); 27] = {
+const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
     use crate::navigation::Icon as I;
     [
         (Tab::Overview, I::Overview, "Overview"),
@@ -64,6 +65,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 27] = {
         (Tab::PacketTrace, I::Network, "Packet trace"),
         (Tab::VirusScanner, I::Search, "Virus scanner"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
+        (Tab::SecurityUpdates, I::History, "Security updates"),
         (Tab::Governor, I::Shield, "Governor"),
         (Tab::Limits, I::Limits, "Limits"),
         (Tab::Cores, I::Cpu, "Cores"),
@@ -365,10 +367,13 @@ impl Tab {
                 "Live kernel ETW TCP/UDP & DNS flow tracing with abuse.ch threat intelligence"
             }
             Self::VirusScanner => {
-                "YARA-X & ClamAV real-time and on-demand scanning with hourly signature updates"
+                "Housecat Security Engine & YARA-X real-time and on-demand malware scanning"
             }
             Self::ThreatHeuristics => {
                 "Execution-chain and process-tree behavioral analysis against LOLBAS & Sigma"
+            }
+            Self::SecurityUpdates => {
+                "Housecat Security Engine signatures, YARA-X rules, and abuse.ch threat-intel updates"
             }
             Self::Settings => crate::i18n::tr("Make Housecat TaskMan work the way you do"),
             Self::About => crate::i18n::tr("Built for a responsive Windows PC"),
@@ -1902,6 +1907,14 @@ impl eframe::App for App {
                     }
                     Tab::ThreatHeuristics => {
                         crate::security_center::show_threat_heuristics(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
+                    Tab::SecurityUpdates => {
+                        crate::security_center::show_security_updates(
                             ui,
                             &data,
                             &mut state.security_center,

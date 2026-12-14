@@ -56,12 +56,17 @@ jobs:
         shell: pwsh
         run: scripts/build-hardware.ps1 -OutputDir target/release/hardware
 
+      - name: Stage Housecat Security Engine
+        shell: pwsh
+        run: scripts/stage-security-engine.ps1 -OutputDir target/release/security
+
       - name: Package portable ZIP
         shell: pwsh
         run: |
           $stage = New-Item -ItemType Directory -Path dist/housecat-taskman -Force
           Copy-Item target/release/housecat-taskman.exe, target/release/hck.exe, target/release/hck-service.exe $stage
           Copy-Item target/release/hardware $stage -Recurse
+          Copy-Item target/release/security $stage -Recurse
           Copy-Item docs $stage -Recurse
           New-Item -ItemType Directory -Path "$stage/assets" -Force | Out-Null
           Copy-Item assets/logo.svg, assets/housecat-taskman.ico "$stage/assets"
@@ -77,7 +82,8 @@ jobs:
           dotnet wix extension add WixToolset.Util.wixext/5.0.2
           $version = '${{ steps.meta.outputs.version }}'
           $msi = "HousecatTaskMan-$version-x64.msi"
-          dotnet wix build installer/HousecatTaskMan.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=$version -d BinDir=target/release -o "dist/$msi"
+          $binDir = Join-Path (Get-Location) 'target/release'
+          dotnet wix build installer/HousecatTaskMan.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=$version -d "BinDir=$binDir" -o "dist/$msi"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$msi").Hash.ToLowerInvariant()
           Set-Content -Path "dist/$msi.sha256" -Value "$hash  $msi" -NoNewline

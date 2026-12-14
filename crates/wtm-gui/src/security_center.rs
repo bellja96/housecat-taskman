@@ -68,14 +68,7 @@ impl Default for SecurityCenterState {
         let (tx, rx) = mpsc::channel();
         let settings = SecuritySettings::load();
         let threat_feed = ThreatIntelFeed::load_cached();
-        let yara_rules = wtm_core::av::load_yara_rules();
-        let clamscan = wtm_core::av::find_clamav_bin("clamscan.exe");
-        let sig_status = SignatureStatus {
-            yara_rule_count: yara_rules.len(),
-            clamav_installed: clamscan.is_some(),
-            clamav_path: clamscan.map(|p| p.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
+        let sig_status = wtm_core::av::current_signature_status();
         Self {
             settings,
             posture: None,
@@ -349,9 +342,9 @@ pub fn show_overview(
                     status_badge(
                         ui,
                         if state.settings.clamav_enabled {
-                            "ClamAV: On"
+                            "Housecat Security Engine: On"
                         } else {
-                            "ClamAV: Off"
+                            "Housecat Security Engine: Off"
                         },
                         if state.settings.clamav_enabled { GOOD } else { WARN },
                     );
@@ -393,13 +386,13 @@ pub fn show_overview(
                 changed |= ui
                     .checkbox(
                         &mut state.settings.clamav_enabled,
-                        "Enable ClamAV antivirus engine (on by default; disable to save RAM)",
+                        "Enable Housecat Security Engine antivirus scanner (on by default; disable to save RAM)",
                     )
                     .changed();
                 changed |= ui
                     .checkbox(
                         &mut state.settings.auto_update_signatures_hourly,
-                        "Automatically update YARA-X & ClamAV signatures every hour",
+                        "Automatically update Housecat Security Engine & YARA-X signatures every hour",
                     )
                     .changed();
                 changed |= ui
@@ -742,9 +735,17 @@ pub fn show_virus_scanner(
     egui::ScrollArea::vertical()
         .id_salt("virus_scanner_scroll")
         .show(ui, |ui| {
-            // Signature Updater Card
-            crate::theme::card(ui, "Signature Updater (YARA-X & ClamAV)", |ui| {
+            crate::theme::card(ui, "Housecat Security Engine & YARA-X Scanner", |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    status_badge(
+                        ui,
+                        if state.settings.clamav_enabled {
+                            "Housecat Security Engine: On"
+                        } else {
+                            "Housecat Security Engine: Off"
+                        },
+                        if state.settings.clamav_enabled { GOOD } else { WARN },
+                    );
                     status_badge(
                         ui,
                         &format!("YARA-X Rules: {}", state.sig_status.yara_rule_count),
@@ -752,69 +753,18 @@ pub fn show_virus_scanner(
                     );
                     status_badge(
                         ui,
-                        if !state.settings.clamav_enabled {
-                            "ClamAV: Disabled by user"
-                        } else if state.sig_status.clamav_installed {
-                            "ClamAV: Ready"
-                        } else {
-                            "ClamAV: Not installed"
-                        },
-                        if state.settings.clamav_enabled && state.sig_status.clamav_installed {
-                            GOOD
-                        } else {
+                        &format!(
+                            "Signature DB files: {}",
+                            state.sig_status.engine_db_files.len()
+                        ),
+                        if state.sig_status.engine_db_files.is_empty() {
                             WARN
-                        },
-                    );
-                    status_badge(
-                        ui,
-                        if state.settings.auto_update_signatures_hourly {
-                            "Auto-update: Every hour"
                         } else {
-                            "Auto-update: Manual"
+                            GOOD
                         },
-                        ACCENT,
                     );
                 });
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !state.sig_busy,
-                            egui::Button::new(if state.sig_busy {
-                                "Updating signatures…"
-                            } else {
-                                "Update signatures now"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        state.start_signature_update(ui.ctx());
-                    }
-                    if state.settings.clamav_enabled
-                        && !state.sig_status.clamav_installed
-                        && ui.button("Install ClamAV (winget)").clicked()
-                    {
-                        let _ = wtm_sys::shell::launch(
-                            "winget.exe",
-                            "install --id Cisco.ClamAV --exact --accept-package-agreements --accept-source-agreements",
-                            false,
-                        );
-                        state.status_notice = Some((
-                            GOOD,
-                            "Launched ClamAV installer via winget. Click 'Update signatures now' once installed.".into(),
-                        ));
-                    }
-                });
-                if !state.sig_status.last_message.is_empty() {
-                    ui.add_space(4.0);
-                    ui.weak(&state.sig_status.last_message);
-                }
-            });
-
-            ui.add_space(6.0);
-
-            // On-Demand Scanner Card
-            crate::theme::card(ui, "On-Demand File & Folder Scanner", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.scan_path)
@@ -851,11 +801,11 @@ pub fn show_virus_scanner(
                     status_badge(
                         ui,
                         &format!(
-                            "Scanned {} files · {} detections · YARA rules: {} · ClamAV: {}",
+                            "Scanned {} files · {} detections · YARA-X rules: {} · Housecat Security Engine: {}",
                             report.files_scanned,
                             report.detections.len(),
                             report.yara_rules_loaded,
-                            if report.clamav_used { "Yes" } else { "No" }
+                            if report.engine_used { "Active" } else { "Skipped" }
                         ),
                         summary_color,
                     );
@@ -902,6 +852,214 @@ pub fn show_virus_scanner(
                         }
                     }
                 }
+            });
+        });
+}
+
+pub fn show_security_updates(
+    ui: &mut Ui,
+    data: &Data,
+    state: &mut SecurityCenterState,
+    cmds: &mut Vec<UiCommand>,
+) {
+    state.poll_background(ui.ctx());
+    service_privilege_banner(ui, data, cmds);
+    ui.add_space(6.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("security_updates_scroll")
+        .show(ui, |ui| {
+            // Master Update Controls
+            crate::theme::card(ui, "Security Definition & Rule Updates", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let busy = state.sig_busy || state.feed_busy;
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(
+                                RichText::new(if busy {
+                                    "Updating signatures & threat feeds…"
+                                } else {
+                                    "Update all signatures now"
+                                })
+                                .strong(),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        state.start_signature_update(ui.ctx());
+                        if state.settings.abuse_ch_feed_enabled {
+                            state.start_feed_update(ui.ctx());
+                        }
+                    }
+                    let mut auto = state.settings.auto_update_signatures_hourly;
+                    if ui
+                        .checkbox(&mut auto, "Automatically check & update every hour")
+                        .changed()
+                    {
+                        state.settings.auto_update_signatures_hourly = auto;
+                        state.persist_settings();
+                    }
+                });
+                if let Some((color, msg)) = &state.status_notice {
+                    ui.add_space(4.0);
+                    ui.colored_label(crate::theme::text_color(ui, *color), msg);
+                }
+                if !state.sig_status.last_message.is_empty() {
+                    ui.add_space(2.0);
+                    ui.weak(&state.sig_status.last_message);
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Housecat Security Engine Signatures
+            crate::theme::card(ui, "Housecat Security Engine Signatures", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_badge(
+                        ui,
+                        if !state.settings.clamav_enabled {
+                            "Engine: Disabled in Settings"
+                        } else if state.sig_status.engine_ready {
+                            "Engine: Bundled & Ready"
+                        } else {
+                            "Engine: Runtime Missing"
+                        },
+                        if state.settings.clamav_enabled && state.sig_status.engine_ready {
+                            GOOD
+                        } else {
+                            WARN
+                        },
+                    );
+                    let total_bytes: u64 = state
+                        .sig_status
+                        .engine_db_files
+                        .iter()
+                        .map(|f| f.bytes)
+                        .sum();
+                    status_badge(
+                        ui,
+                        &format!(
+                            "Database: {} files ({})",
+                            state.sig_status.engine_db_files.len(),
+                            format_bytes(total_bytes as f64)
+                        ),
+                        if state.sig_status.engine_db_files.is_empty() {
+                            WARN
+                        } else {
+                            GOOD
+                        },
+                    );
+                });
+                ui.add_space(4.0);
+                if let Some(db_dir) = wtm_core::av::engine_db_dir() {
+                    ui.weak(format!("Database folder: {}", db_dir.display()));
+                }
+                if state.sig_status.engine_db_files.is_empty() {
+                    ui.add_space(4.0);
+                    ui.weak("No signature database files downloaded yet. Click 'Update all signatures now' to fetch the latest definitions.");
+                } else {
+                    ui.add_space(4.0);
+                    egui::Grid::new("engine_db_files_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Database File");
+                            ui.strong("Size");
+                            ui.end_row();
+                            for f in &state.sig_status.engine_db_files {
+                                ui.monospace(&f.name);
+                                ui.weak(format_bytes(f.bytes as f64));
+                                ui.end_row();
+                            }
+                        });
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // YARA-X Signatures
+            crate::theme::card(ui, "YARA-X Behavioral & Script Signatures", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_badge(
+                        ui,
+                        if state.settings.yara_enabled {
+                            "YARA-X: Active"
+                        } else {
+                            "YARA-X: Disabled"
+                        },
+                        if state.settings.yara_enabled { GOOD } else { WARN },
+                    );
+                    status_badge(
+                        ui,
+                        &format!("Total rules: {}", state.sig_status.yara_rule_count),
+                        GOOD,
+                    );
+                    status_badge(
+                        ui,
+                        &format!("Built-in: {}", state.sig_status.yara_builtin_count),
+                        ACCENT,
+                    );
+                    status_badge(
+                        ui,
+                        &format!("Community feed: {}", state.sig_status.yara_community_count),
+                        if state.sig_status.yara_community_count > 0 {
+                            GOOD
+                        } else {
+                            WARN
+                        },
+                    );
+                });
+                ui.add_space(4.0);
+                if let Some(dir) = wtm_core::av::signatures_dir().map(|d| d.join("yara")) {
+                    ui.weak(format!("Rules folder: {}", dir.display()));
+                }
+                ui.weak("Includes built-in high-signal rules plus community YARA malware script signatures updated automatically every hour.");
+            });
+
+            ui.add_space(6.0);
+
+            // abuse.ch Threat-Intel Feed
+            crate::theme::card(ui, "abuse.ch Threat-Intel Network Feed", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_badge(
+                        ui,
+                        &format!("C2 IPs: {}", state.threat_feed.malicious_ips.len()),
+                        if state.threat_feed.malicious_ips.is_empty() {
+                            WARN
+                        } else {
+                            GOOD
+                        },
+                    );
+                    status_badge(
+                        ui,
+                        &format!(
+                            "Malicious domains: {}",
+                            state.threat_feed.malicious_domains.len()
+                        ),
+                        if state.threat_feed.malicious_domains.is_empty() {
+                            WARN
+                        } else {
+                            GOOD
+                        },
+                    );
+                    if ui
+                        .add_enabled(
+                            !state.feed_busy,
+                            egui::Button::new(if state.feed_busy {
+                                "Refreshing…"
+                            } else {
+                                "Refresh feed"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        state.start_feed_update(ui.ctx());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.weak("Combines Feodo Tracker botnet C2 IPs and URLhaus malicious domains for local Packet Trace matching.");
             });
         });
 }

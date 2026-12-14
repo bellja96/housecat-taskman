@@ -44,6 +44,8 @@
           </Component>
         </Directory>
 
+        <Directory Id="SecurityFolder" Name="security" />
+
         <Directory Id="DocumentationFolder" Name="docs">
           <Component Id="HardwareDocumentation">
             <File Id="HardwareGuide" Source="docs\hardware.md" KeyPath="yes" />
@@ -186,6 +188,7 @@
       <ComponentRef Id="Gui" />
       <ComponentRef Id="HardwareProvider" />
       <ComponentRef Id="PawnIoSetup" />
+      <ComponentGroupRef Id="SecurityEngine" />
       <ComponentRef Id="HardwareDocumentation" />
       <ComponentRef Id="CpuDocumentation" />
       <ComponentRef Id="LanguageDocumentation" />
@@ -205,4 +208,10 @@
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>
+
+  <Fragment>
+    <ComponentGroup Id="SecurityEngine" Directory="SecurityFolder">
+      <Files Include="$(BinDir)\security\**" />
+    </ComponentGroup>
+  </Fragment>
 </Wix>

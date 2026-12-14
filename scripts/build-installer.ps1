@@ -35,6 +35,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "build-hardware.ps1 failed with exit code $LASTEXITCODE" }
     }
 
+    Write-Host "Staging Housecat Security Engine runtime..." -ForegroundColor Cyan
+    & (Join-Path $root 'scripts\stage-security-engine.ps1') -OutputDir (Join-Path $root 'target\release\security')
+    if ($LASTEXITCODE -ne 0) { throw "stage-security-engine.ps1 failed with exit code $LASTEXITCODE" }
+
     $dist = Join-Path $root 'dist'
     $stage = Join-Path $dist 'housecat-taskman'
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -43,6 +47,9 @@ try {
     Copy-Item target\release\housecat-taskman.exe, target\release\hck.exe, target\release\hck-service.exe $stage
     if (Test-Path 'target\release\hardware') {
         Copy-Item target\release\hardware $stage -Recurse
+    }
+    if (Test-Path 'target\release\security') {
+        Copy-Item target\release\security $stage -Recurse
     }
     Copy-Item docs $stage -Recurse
     New-Item -ItemType Directory -Path (Join-Path $stage 'assets') -Force | Out-Null
@@ -64,7 +71,8 @@ try {
 
     $msiName = "HousecatTaskMan-$Version-x64.msi"
     $msiPath = Join-Path $dist $msiName
-    dotnet wix build installer\HousecatTaskMan.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=$Version -d BinDir=target\release -o $msiPath
+    $binDir = Join-Path $root 'target\release'
+    dotnet wix build installer\HousecatTaskMan.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=$Version -d "BinDir=$binDir" -o $msiPath
     if ($LASTEXITCODE -ne 0) { throw "dotnet wix build failed" }
 
     $msiHash = (Get-FileHash -Algorithm SHA256 $msiPath).Hash.ToLowerInvariant()
