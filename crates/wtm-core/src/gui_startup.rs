@@ -36,7 +36,8 @@ pub fn settings() -> Settings {
         .and_then(|k| k.get_value::<String, _>("Housecat TaskMan"))
         .is_ok();
     Settings {
-        administrator: flag("PreferAdministrator"),
+        // TaskCat always runs elevated as a security & system monitoring tool.
+        administrator: true,
         autostart: flag("AdministratorLogon") || regular,
     }
 }
@@ -52,9 +53,10 @@ fn regular_start(exe: &Path, on: bool) -> Result<(), String> {
     regular_start_in(RUN, exe, on)
 }
 
-/// Ensures Housecat TaskMan is registered to start automatically at sign-in.
-/// Called on launch to verify and repair the per-user Run entry without UAC.
+/// Ensures TaskCat is registered to start automatically at sign-in with
+/// elevation. Called on launch to verify and repair the registry entries.
 pub fn ensure_autostart_registered() -> Result<(), String> {
+    let _ = flag("PreferAdministrator", true);
     let s = settings();
     let exe = gui_path()?;
     // If administrator scheduled-task logon is already active, keep it;

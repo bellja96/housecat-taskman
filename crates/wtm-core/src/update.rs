@@ -356,13 +356,11 @@ pub fn take_outcome(dir: &Path) -> Option<(Version, Outcome)> {
     Outcome::parse(std::str::from_utf8(&text).ok()?.trim())
 }
 
-/// Runs the installer directly with Windows Installer (`msiexec.exe`, asking
-/// for administrator rights via UAC). The caller should exit right away so its
-/// files can be replaced.
-///
-/// Re-verifies the downloaded installer's SHA-256 and publisher policy before
-/// handing it to `msiexec.exe` without spawning PowerShell or encoded commands.
-pub fn install(msi: &Download, relaunch: &Path, _version: Version) -> Result<(), String> {
+/// Runs the branded, borderless `hck-updater.exe` with administrator elevation
+/// (copied to `%TEMP%\TaskCat-update\` first so the MSI can replace the installed
+/// updater cleanly). Falls back to direct `msiexec.exe` if `hck-updater.exe` is
+/// unavailable.
+pub fn install(msi: &Download, relaunch: &Path, version: Version) -> Result<(), String> {
     let _pin = publisher_policy(&publisher(relaunch), &publisher(&msi.path))?;
     let bytes = std::fs::read(&msi.path)
         .map_err(|e| format!("cannot read downloaded installer {}: {e}", msi.path.display()))?;
@@ -372,6 +370,37 @@ pub fn install(msi: &Download, relaunch: &Path, _version: Version) -> Result<(),
             "the downloaded installer changed after verification; nothing was installed".into(),
         );
     }
+
+    let mut hex = String::with_capacity(64);
+    for b in actual {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let ver_str = format!("{}.{}.{}", version.0, version.1, version.2);
+
+    // Prefer our bundled branded borderless updater (`hck-updater.exe`).
+    let installed_updater = relaunch
+        .parent()
+        .map(|d| d.join("hck-updater.exe"))
+        .filter(|p| p.is_file());
+    if let Some(src_updater) = installed_updater {
+        let temp_dir = std::env::temp_dir().join("TaskCat-update");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let temp_updater = temp_dir.join("hck-updater.exe");
+        if std::fs::copy(&src_updater, &temp_updater).is_ok() {
+            let args = format!(
+                "--msi \"{}\" --sha256 \"{}\" --relaunch \"{}\" --version \"{}\"",
+                msi.path.display(),
+                hex,
+                relaunch.display(),
+                ver_str
+            );
+            return wtm_sys::shell::launch(&temp_updater.to_string_lossy(), &args, true)
+                .map_err(|e| e.to_string());
+        }
+    }
+
+    // Fallback: invoke Windows Installer directly.
     let args = msiexec_args(&msi.path)?;
     let msiexec = wtm_sys::shell::system_directory()
         .map(|d| d.join("msiexec.exe").to_string_lossy().into_owned())

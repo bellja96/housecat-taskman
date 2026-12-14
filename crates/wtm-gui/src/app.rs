@@ -1880,12 +1880,23 @@ impl eframe::App for App {
                     }
                     Tab::Overview => {
                         let sec_banner = state.security_center.overview_banner();
-                        let (cmds, more) = crate::overview::overview(
+                        let (cmds, more, sec_action) = crate::overview::overview(
                             ui,
                             &data,
                             &state.overview_layout,
                             &sec_banner,
                         );
+                        match sec_action {
+                            crate::overview::SecurityBarAction::PauseAll => {
+                                state
+                                    .security_center
+                                    .pause_all_protection(std::time::Duration::from_secs(3600));
+                            }
+                            crate::overview::SecurityBarAction::ResumeAll => {
+                                state.security_center.resume_all_protection();
+                            }
+                            crate::overview::SecurityBarAction::None => {}
+                        }
                         service_cmds.extend(cmds);
                         intents.extend(more);
                     }
@@ -3037,13 +3048,16 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             },
         );
         crate::container_alerts::settings(ui, &mut state.container_alerts);
-        crate::theme::option_switch(
-            ui,
-            crate::theme::icon::MINIMIZE,
-            crate::i18n::tr("Keep running in the tray when the window is closed"),
-            "",
-            &mut state.tray_on_close,
-        );
+        state.tray_on_close = true;
+        ui.add_enabled_ui(false, |ui| {
+            let _ = crate::theme::option_switch(
+                ui,
+                crate::theme::icon::MINIMIZE,
+                crate::i18n::tr("Keep running in the tray when the window is closed (always on)"),
+                "",
+                &mut state.tray_on_close,
+            );
+        });
         crate::theme::option_labelled(
             ui,
             crate::theme::icon::VIEW,
@@ -3083,27 +3097,19 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
         );
         let mut on = true;
         state.autostart = Some(true);
-        let mut administrator = *state
-            .prefer_administrator
-            .get_or_insert_with(|| wtm_core::gui_startup::settings().administrator);
+        let mut administrator = true;
+        state.prefer_administrator = Some(true);
         let busy = data.gui_startup.as_ref().is_some_and(|s| s.busy);
-        // Administrator startup is kept in a task only an elevated window
-        // may change; from this window the tray start cannot be saved.
-        let needs_elevation = administrator && !data.elevated;
-        let mut turned_admin_on = false;
-        let mut changed = false;
         ui.add_enabled_ui(!busy, |ui| {
-            let admin_switch = crate::theme::option_switch(
-                ui,
-                crate::theme::icon::ADMIN,
-                crate::i18n::tr("Always open TaskCat as administrator"),
-                "",
-                &mut administrator,
-            );
-            turned_admin_on = admin_switch.changed() && administrator;
-            changed |= admin_switch.changed();
-            // Start at boot is locked to On and verified automatically on launch.
+            // Always run elevated and start in tray at sign-in (locked On for security).
             ui.add_enabled_ui(false, |ui| {
+                let _ = crate::theme::option_switch(
+                    ui,
+                    crate::theme::icon::ADMIN,
+                    crate::i18n::tr("Always open TaskCat as administrator (always on)"),
+                    "",
+                    &mut administrator,
+                );
                 let _ = crate::theme::option_switch(
                     ui,
                     crate::theme::icon::PLAY,
@@ -3112,28 +3118,7 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                     &mut on,
                 );
             });
-            if needs_elevation {
-                ui.weak(crate::i18n::tr(
-                    "Restart TaskCat as administrator to change administrator startup",
-                ));
-            }
         });
-        if changed {
-            // Only turning administrator start on restarts the window, as
-            // it asks for; another change is never dropped for a restart.
-            if turned_admin_on && !data.elevated {
-                command = Some(UiCommand::RestartElevated);
-            } else {
-                state.autostart = Some(true);
-                state.prefer_administrator = Some(administrator);
-                command = Some(UiCommand::ConfigureGuiStartup(
-                    wtm_core::gui_startup::Change::Set(wtm_core::gui_startup::Settings {
-                        administrator,
-                        autostart: true,
-                    }),
-                ));
-            }
-        }
         if busy {
             ui.weak(crate::i18n::tr("Saving startup settings…"));
         }

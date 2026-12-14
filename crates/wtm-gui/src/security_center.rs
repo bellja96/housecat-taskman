@@ -96,6 +96,10 @@ pub struct SecurityCenterState {
     pub pending_holds: Vec<PendingHeuristicHold>,
     allowed_once: HashSet<String>,
     last_heuristics_poll: Option<Instant>,
+    /// When set, all real-time protection modules are paused until this instant
+    /// and automatically re-enable once the 1-hour timer expires.
+    pub protection_paused_until: Option<Instant>,
+    paused_saved_flags: Option<(bool, bool)>,
 
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -145,6 +149,8 @@ impl Default for SecurityCenterState {
             pending_holds: Vec::new(),
             allowed_once: HashSet::new(),
             last_heuristics_poll: None,
+            protection_paused_until: None,
+            paused_saved_flags: None,
             tx,
             rx,
         }
@@ -201,13 +207,56 @@ impl SecurityCenterState {
             .unwrap_or_default()
     }
 
+    pub fn pause_all_protection(&mut self, duration: Duration) {
+        if self.protection_paused_until.is_none() {
+            self.paused_saved_flags = Some((
+                self.settings.realtime_file_shield,
+                self.settings.execution_blocker,
+            ));
+        }
+        self.protection_paused_until = Some(Instant::now() + duration);
+        self.settings.realtime_file_shield = false;
+        self.settings.execution_blocker = false;
+        if let Some(rt) = &self.realtime {
+            rt.update_config(RealtimeConfig::from(&self.settings));
+        }
+        self.status_notice = Some((
+            WARN,
+            "All protection modules paused for 1 hour (will automatically re-enable).".into(),
+        ));
+    }
+
+    pub fn resume_all_protection(&mut self) {
+        self.protection_paused_until = None;
+        let (shield, exec) = self.paused_saved_flags.take().unwrap_or((true, true));
+        self.settings.realtime_file_shield = shield;
+        self.settings.execution_blocker = exec;
+        if let Some(rt) = &self.realtime {
+            rt.update_config(RealtimeConfig::from(&self.settings));
+        }
+        let _ = self.settings.save();
+        self.status_notice = Some((GOOD, "All protection modules resumed.".into()));
+    }
+
     /// Computes the dynamic Green ("All good") / Red ("At risk") security bar
     /// displayed on the Overview page directly underneath the system health bar.
     pub fn overview_banner(&self) -> crate::overview::SecurityBanner {
+        if let Some(until) = self.protection_paused_until {
+            let rem_secs = until.saturating_duration_since(Instant::now()).as_secs();
+            let rem_mins = rem_secs.div_ceil(60).max(1);
+            return crate::overview::SecurityBanner {
+                at_risk: true,
+                paused: true,
+                detail: format!(
+                    "All protection modules paused · auto-resumes in {rem_mins} min"
+                ),
+            };
+        }
         let pending = self.pending_holds.len();
         if pending > 0 {
             return crate::overview::SecurityBanner {
                 at_risk: true,
+                paused: false,
                 detail: format!(
                     "{pending} halted behavioral threat(s) awaiting your decision in Threat heuristics"
                 ),
@@ -216,6 +265,7 @@ impl SecurityCenterState {
         if !self.settings.realtime_file_shield || !self.settings.execution_blocker {
             return crate::overview::SecurityBanner {
                 at_risk: true,
+                paused: false,
                 detail: "Real-Time Anti-Virus protection is partially or fully paused".into(),
             };
         }
@@ -229,6 +279,7 @@ impl SecurityCenterState {
         };
         crate::overview::SecurityBanner {
             at_risk: false,
+            paused: false,
             detail,
         }
     }
@@ -236,6 +287,13 @@ impl SecurityCenterState {
     /// Drains background worker completions and triggers hourly automatic
     /// signature and abuse.ch threat-intel refreshes when enabled.
     pub fn poll_background(&mut self, ctx: &egui::Context) {
+        // Automatically re-enable all protection modules after the 1-hour pause expires.
+        if let Some(until) = self.protection_paused_until
+            && Instant::now() >= until
+        {
+            self.resume_all_protection();
+            ctx.request_repaint();
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::FeedUpdated(Ok(feed)) => {
@@ -417,6 +475,9 @@ impl SecurityCenterState {
     /// into the rolling 24-hour log, notifies the user, and halts HIGH/CRITICAL
     /// parent+child process trees in memory until the user chooses Allow/Block.
     pub fn poll_heuristics(&mut self, data: &Data, ctx: &egui::Context) {
+        if self.protection_paused_until.is_some() {
+            return;
+        }
         if self
             .last_heuristics_poll
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1))

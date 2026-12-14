@@ -143,6 +143,13 @@ pub fn analyze_processes(
 
         let chain = || build_execution_chain(p.pid, &by_pid);
 
+        // Hard-whitelist all TaskCat / Housecat processes, their install/update
+        // folders, and every descendant child process (including PowerShell /
+        // msiexec tasks spawned at launch or during updates).
+        if is_own_process_or_descendant(p.pid, &path_lc, &by_pid, paths) {
+            continue;
+        }
+
         // 1. Canonical Windows System Baseline (path & parent verification)
         if let Some((_, expected_parents)) = CANONICAL_SYSTEM.iter().find(|(n, _)| *n == name_lc) {
             if !path_lc.is_empty()
@@ -631,6 +638,67 @@ impl HeuristicExceptions {
     }
 }
 
+const OWN_PROCESS_NAMES: &[&str] = &[
+    "housecat-taskman.exe",
+    "hck.exe",
+    "hck-service.exe",
+    "hck-updater.exe",
+    "wtm-hardware.exe",
+    "clamd.exe",
+    "clamscan.exe",
+    "freshclam.exe",
+    "pawnio_setup.exe",
+];
+
+fn is_own_path(path_lc: &str) -> bool {
+    path_lc.contains(r"\program files\housecat taskman\")
+        || path_lc.contains(r"\taskcat-update\")
+        || path_lc.contains(r"\housecattaskman-update\")
+}
+
+/// Returns true if `pid` itself or any ancestor in its process tree belongs to
+/// TaskCat / Housecat TaskMan (so our own startup PowerShell tasks, updater,
+/// hardware provider, and engine processes never trigger heuristic alerts).
+fn is_own_process_or_descendant(
+    pid: u32,
+    path_lc: &str,
+    by_pid: &HashMap<u32, &ProcessInfo>,
+    image_paths: &HashMap<(u32, i64), String>,
+) -> bool {
+    let own_pid = std::process::id();
+    if pid == own_pid || is_own_path(path_lc) {
+        return true;
+    }
+    let mut cur = pid;
+    let mut visited = Vec::with_capacity(16);
+    for _ in 0..16 {
+        if visited.contains(&cur) {
+            break;
+        }
+        visited.push(cur);
+        let Some(p) = by_pid.get(&cur) else {
+            break;
+        };
+        if cur == own_pid {
+            return true;
+        }
+        let name_lc = p.name.to_ascii_lowercase();
+        if OWN_PROCESS_NAMES.contains(&name_lc.as_str()) {
+            return true;
+        }
+        if let Some(img) = image_paths.get(&(p.pid, p.create_time))
+            && is_own_path(&img.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if p.parent_pid <= 4 || p.parent_pid == cur {
+            break;
+        }
+        cur = p.parent_pid;
+    }
+    false
+}
+
 /// Core Windows shell and OS processes that must never be suspended as a parent.
 fn is_protected_system_parent(name: &str) -> bool {
     matches!(
@@ -650,6 +718,8 @@ fn is_protected_system_parent(name: &str) -> bool {
             | "housecat-taskman.exe"
             | "hck-service.exe"
             | "hck.exe"
+            | "hck-updater.exe"
+            | "wtm-hardware.exe"
     )
 }
 

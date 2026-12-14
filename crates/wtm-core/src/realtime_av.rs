@@ -150,6 +150,8 @@ fn is_internal_housecat_path(path: &Path) -> bool {
     }
     lower.contains("\\housecattaskman\\quarantine\\")
         || lower.contains("\\housecattaskman\\signatures\\")
+        || lower.contains("\\program files\\housecat taskman\\")
+        || lower.contains("\\taskcat-update\\")
 }
 
 fn is_temp_download_in_progress(path: &Path) -> bool {
@@ -171,10 +173,12 @@ fn is_own_engine_exe(path: &Path) -> bool {
         "housecat-taskman.exe"
             | "hck.exe"
             | "hck-service.exe"
+            | "hck-updater.exe"
             | "clamd.exe"
             | "clamscan.exe"
             | "freshclam.exe"
             | "wtm-hardware.exe"
+            | "pawnio_setup.exe"
     )
 }
 
@@ -643,6 +647,19 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
             };
             if is_own_engine_exe(&image_path) || is_internal_housecat_path(&image_path) {
                 continue;
+            }
+            // Hard-whitelist any child process (e.g. PowerShell / msiexec) spawned by our own executables.
+            if proc_info.parent_pid == own_pid {
+                continue;
+            }
+            if proc_info.parent_pid > 4
+                && let Ok(parent_h) = ProcessHandle::open(proc_info.parent_pid, Access::QUERY)
+                && let Ok(parent_img) = parent_h.image_path()
+            {
+                let parent_path = PathBuf::from(&parent_img);
+                if is_own_engine_exe(&parent_path) || is_internal_housecat_path(&parent_path) {
+                    continue;
+                }
             }
             if let Ok(ex) = shared.exclusions.lock()
                 && ex.is_excluded(&image_path, None)

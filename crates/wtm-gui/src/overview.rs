@@ -769,7 +769,8 @@ fn vital(ui: &mut Ui, v: &Vital) {
     }
 }
 
-fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) {
+fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) -> SecurityBarAction {
+    let mut action = SecurityBarAction::None;
     let color = if security.at_risk { BAD } else { GOOD };
     let glyph = if security.at_risk { "!" } else { "✔" };
     let headline = if security.at_risk {
@@ -778,7 +779,7 @@ fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) {
         "Security: All good"
     };
     tinted(ui, color, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             disc(ui, color, glyph, 26.0);
             ui.add_space(4.0);
             ui.label(
@@ -789,8 +790,31 @@ fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) {
             );
             ui.add_space(8.0);
             ui.weak(&security.detail);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if security.paused {
+                    if ui
+                        .button(
+                            RichText::new("Resume protection")
+                                .strong()
+                                .color(crate::theme::text_color(ui, GOOD)),
+                        )
+                        .clicked()
+                    {
+                        action = SecurityBarAction::ResumeAll;
+                    }
+                } else if ui
+                    .button("Pause all protection (1h)")
+                    .on_hover_text(
+                        "Temporarily pauses File Shield, Execution Blocker, and Threat Heuristics. Automatically re-enables after 1 hour.",
+                    )
+                    .clicked()
+                {
+                    action = SecurityBarAction::PauseAll;
+                }
+            });
         });
     });
+    action
 }
 
 /// The verdict as the page's headline, with the machine's vital counts
@@ -1176,10 +1200,20 @@ fn swarms(
     }
 }
 
+/// Action triggered by the right-aligned button in the Overview security bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecurityBarAction {
+    #[default]
+    None,
+    PauseAll,
+    ResumeAll,
+}
+
 /// Summary rendered in the dynamic Security Status Bar on the Overview page.
 #[derive(Debug, Clone)]
 pub struct SecurityBanner {
     pub at_risk: bool,
+    pub paused: bool,
     pub detail: String,
 }
 
@@ -1187,6 +1221,7 @@ impl Default for SecurityBanner {
     fn default() -> Self {
         Self {
             at_risk: false,
+            paused: false,
             detail: "Real-time protection active · No pending threats".into(),
         }
     }
@@ -1199,9 +1234,10 @@ pub fn overview(
     data: &Data,
     layout: &crate::overview_layout::Layout,
     security: &SecurityBanner,
-) -> (Vec<UiCommand>, Vec<Intent>) {
+) -> (Vec<UiCommand>, Vec<Intent>, SecurityBarAction) {
     let mut commands = Vec::new();
     let mut intents = Vec::new();
+    let mut sec_action = SecurityBarAction::None;
     // Found once per frame: the verdict, the swarm cards and the table share them.
     let apps = app_totals(data);
 
@@ -1334,7 +1370,7 @@ pub fn overview(
             hero(ui, color, &text, &vitals(data, s));
         }
         ui.add_space(6.0);
-        security_status_bar(ui, security);
+        sec_action = security_status_bar(ui, security);
         if let Some(rescue) = data.status.as_ref().and_then(|s| s.rescue_core.as_ref()) {
             ui.add_space(0.0);
             notice(ui, crate::theme::CPU, "⛨", &rescue_text(rescue));
@@ -1441,7 +1477,7 @@ pub fn overview(
     {
         intents.push(Intent::CustomizeOverview);
     }
-    (commands, intents)
+    (commands, intents, sec_action)
 }
 
 fn busiest_table(

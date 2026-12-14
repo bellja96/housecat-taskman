@@ -64,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $stage = New-Item -ItemType Directory -Path dist/housecat-taskman -Force
-          Copy-Item target/release/housecat-taskman.exe, target/release/hck.exe, target/release/hck-service.exe $stage
+          Copy-Item target/release/housecat-taskman.exe, target/release/hck.exe, target/release/hck-service.exe, target/release/hck-updater.exe $stage
           Copy-Item target/release/hardware $stage -Recurse
           Copy-Item target/release/security $stage -Recurse
           Copy-Item docs $stage -Recurse

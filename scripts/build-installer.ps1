@@ -44,7 +44,7 @@ try {
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-    Copy-Item target\release\housecat-taskman.exe, target\release\hck.exe, target\release\hck-service.exe $stage
+    Copy-Item target\release\housecat-taskman.exe, target\release\hck.exe, target\release\hck-service.exe, target\release\hck-updater.exe $stage
     if (Test-Path 'target\release\hardware') {
         Copy-Item target\release\hardware $stage -Recurse
     }

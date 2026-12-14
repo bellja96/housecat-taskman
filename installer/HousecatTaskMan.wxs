@@ -32,6 +32,10 @@
           <File Id="GuiExe" Source="$(BinDir)\housecat-taskman.exe" KeyPath="yes" />
         </Component>
 
+        <Component Id="Updater">
+          <File Id="UpdaterExe" Source="$(BinDir)\hck-updater.exe" KeyPath="yes" />
+        </Component>
+
         <Directory Id="HardwareFolder" Name="hardware">
           <Component Id="HardwareProvider">
             <File Id="HardwareProviderExe" Source="$(BinDir)\hardware\wtm-hardware.exe" KeyPath="yes" />
@@ -198,6 +202,7 @@
 
     <Feature Id="Main" Title="Housecat TaskMan">
       <ComponentRef Id="Gui" />
+      <ComponentRef Id="Updater" />
       <ComponentRef Id="HardwareProvider" />
       <ComponentRef Id="PawnIoSetup" />
       <ComponentGroupRef Id="SecurityEngine" />
