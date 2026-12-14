@@ -61,19 +61,11 @@ pub fn modal_id() -> egui::Id {
 }
 
 impl View {
+    /// Only opens the Quick Setup Guide on the very first install (never again
+    /// after subsequent updates once the user has completed or skipped it).
     pub fn schedule(&mut self, version: &str) {
-        if self.seen_version.as_deref() != Some(version)
-            && self.session.is_none()
-            && self.pending.is_none()
-        {
-            self.pending = Some((
-                version.into(),
-                if self.seen_version.is_some() {
-                    Reason::Updated
-                } else {
-                    Reason::FirstRun
-                },
-            ));
+        if self.seen_version.is_none() && self.session.is_none() && self.pending.is_none() {
+            self.pending = Some((version.into(), Reason::FirstRun));
         }
     }
 

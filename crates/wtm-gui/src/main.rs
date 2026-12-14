@@ -97,12 +97,37 @@ fn restore_window_bounds(viewport: egui::ViewportBuilder) -> egui::ViewportBuild
     ))
 }
 
+/// Returns our stable LocalAppData persistence file (`%LOCALAPPDATA%\HousecatTaskMan\ui-state.ron`),
+/// migrating any existing `eframe` `app.ron` from legacy Roaming AppData folders on first run
+/// so UI settings and onboarding completion survive every update and rebrand.
+fn persistence_path() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let dir = std::path::PathBuf::from(local).join("HousecatTaskMan");
+    let _ = std::fs::create_dir_all(&dir);
+    let target = dir.join("ui-state.ron");
+    if !target.exists()
+        && let Some(roaming) = std::env::var_os("APPDATA")
+    {
+        let roaming = std::path::PathBuf::from(roaming);
+        for legacy in [
+            roaming.join("TaskCat").join("data").join("app.ron"),
+            roaming.join("Housecat TaskMan").join("data").join("app.ron"),
+        ] {
+            if legacy.is_file() && std::fs::copy(&legacy, &target).is_ok() {
+                break;
+            }
+        }
+    }
+    Some(target)
+}
+
 /// `visible: false` starts hidden in the tray (`--background`, used at sign-in).
 fn options(visible: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         // OpenGL: the window needs nothing more, and it loads far fewer
         // driver libraries than wgpu's Direct3D/Vulkan back ends.
         renderer: eframe::Renderer::Glow,
+        persistence_path: persistence_path(),
         viewport: egui::ViewportBuilder::default()
             .with_title("TaskCat")
             .with_visible(visible)
