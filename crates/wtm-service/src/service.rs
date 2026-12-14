@@ -24,16 +24,83 @@ use crate::logging;
 use wtm_sys::security::Secured;
 
 pub const SERVICE_NAME: &str = "HousecatTaskMan";
+pub const WATCHDOG_SERVICE_NAME: &str = "HousecatWatchdog";
 const DISPLAY_NAME: &str = "Housecat TaskMan Governor";
 const DESCRIPTION: &str =
     "Keeps the system responsive by throttling processes that overload the CPU.";
 
 define_windows_service!(ffi_service_main, service_main);
+define_windows_service!(ffi_watchdog_main, watchdog_main);
 
 /// Entry point when started by the SCM.
 pub fn dispatch() -> anyhow::Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
         .context("not started by the Service Control Manager; use `console` to run interactively")
+}
+
+/// Entry point for the companion `HousecatWatchdog` mutual-watchdog service.
+pub fn dispatch_watchdog() -> anyhow::Result<()> {
+    service_dispatcher::start(WATCHDOG_SERVICE_NAME, ffi_watchdog_main)
+        .context("not started by the Service Control Manager")
+}
+
+fn watchdog_main(_args: Vec<OsString>) {
+    let (tx, rx) = mpsc::channel::<()>();
+    let handler = move |control| match control {
+        ServiceControl::Stop | ServiceControl::Shutdown => {
+            let _ = tx.send(());
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        _ => ServiceControlHandlerResult::NotImplemented,
+    };
+    let Ok(handle) = service_control_handler::register(WATCHDOG_SERVICE_NAME, handler) else {
+        return;
+    };
+    let _ = handle.set_service_status(status(ServiceState::Running));
+
+    let mut last_enforcing: Option<bool> = None;
+    loop {
+        if rx.recv_timeout(Duration::from_millis(1500)).is_ok() {
+            break;
+        }
+        let sd = wtm_core::self_defense::SelfDefenseState::load();
+        let enforcing = sd.is_actively_enforcing();
+        if last_enforcing != Some(enforcing) {
+            wtm_core::self_defense::apply_process_dacl(enforcing);
+            wtm_core::self_defense::apply_service_locks(enforcing);
+            last_enforcing = Some(enforcing);
+        }
+        if enforcing {
+            guard_peer_service(SERVICE_NAME);
+        }
+    }
+
+    let _ = handle.set_service_status(status(ServiceState::Stopped));
+}
+
+/// Verifies that `peer` Windows service is configured for Automatic start and
+/// running; if tampered (disabled or stopped), immediately restores and
+/// restarts it and logs a Self-Defense tamper remediation.
+fn guard_peer_service(peer: &str) {
+    let Ok(svcs) = wtm_core::list_services() else {
+        return;
+    };
+    let Some(svc) = svcs.iter().find(|s| s.name.eq_ignore_ascii_case(peer)) else {
+        return;
+    };
+    if svc.start_type == Some(wtm_core::StartType::Disabled) {
+        let _ = wtm_core::set_start_type(peer, wtm_core::StartType::Automatic);
+        wtm_core::self_defense::SelfDefenseState::record_tamper(&format!(
+            "Restored tampered StartType on {peer} back to Automatic"
+        ));
+    }
+    if svc.state == wtm_core::ServiceState::Stopped {
+        let _ = wtm_core::start_service(peer);
+        wtm_core::self_defense::SelfDefenseState::record_tamper(&format!(
+            "Restarted unexpectedly stopped service {peer}"
+        ));
+    }
 }
 
 /// SYSTEM and Administrators: full control; Users: read. Keeps the config
@@ -134,7 +201,41 @@ fn run_service(
 ) -> anyhow::Result<()> {
     handle.set_service_status(status(ServiceState::Running))?;
 
+    // Spawn a lightweight mutual-watchdog thread that enforces process/service
+    // DACLs and keeps the companion `HousecatWatchdog` service running.
+    let stop_guard = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard_flag = stop_guard.clone();
+    let guard_thread = std::thread::Builder::new()
+        .name("hck-self-defense".into())
+        .spawn(move || {
+            let mut last_enforcing: Option<bool> = None;
+            while !guard_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let sd = wtm_core::self_defense::SelfDefenseState::load();
+                let enforcing = sd.is_actively_enforcing();
+                if last_enforcing != Some(enforcing) {
+                    wtm_core::self_defense::apply_process_dacl(enforcing);
+                    wtm_core::self_defense::apply_service_locks(enforcing);
+                    last_enforcing = Some(enforcing);
+                }
+                if enforcing {
+                    guard_peer_service(WATCHDOG_SERVICE_NAME);
+                }
+                for _ in 0..20 {
+                    if guard_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+        .ok();
+
     let result = engine::run(paths, tx, rx);
+
+    stop_guard.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = guard_thread {
+        let _ = t.join();
+    }
 
     handle.set_service_status(status(ServiceState::Stopped))?;
     result
@@ -296,6 +397,10 @@ pub fn uninstall() -> anyhow::Result<()> {
 /// and rules in its own group are touched. Also puts back a power plan game
 /// mode left switched.
 pub fn cleanup() -> anyhow::Result<()> {
+    // Release Self-Defense locks during uninstall so Windows Installer can
+    // cleanly remove both services and files.
+    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
+    wtm_core::self_defense::apply_service_locks(false);
     // A power plan game mode replaced before a crash.
     engine::restore_saved_plan(
         &Paths::under(&engine::default_data_dir()).power_plan,

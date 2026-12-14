@@ -48,6 +48,7 @@ pub mod process;
 pub mod recycle_bin;
 pub mod registry;
 pub mod security;
+pub mod self_defense;
 pub mod services;
 pub mod sessions;
 pub mod shell;

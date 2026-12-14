@@ -29,6 +29,7 @@ pub mod repair;
 pub mod risk;
 mod sampler;
 pub mod security;
+pub mod self_defense;
 pub mod startup;
 pub mod startup_impact;
 pub mod task_manager;

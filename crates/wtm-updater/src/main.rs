@@ -271,6 +271,10 @@ fn set_error(state: &Arc<Mutex<ProgressState>>, ctx: &egui::Context, err: String
 }
 
 fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::Context) {
+    // Pause Self-Defense & unlock both service DACLs while the updater is active
+    // so Windows Installer can cleanly upgrade both services without contention.
+    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
+
     // 1. Verify MSI SHA-256
     set_state(
         &state,
@@ -282,6 +286,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     let bytes = match std::fs::read(&args.msi) {
         Ok(b) => b,
         Err(e) => {
+            wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
             set_error(&state, &ctx, format!("Cannot read installer: {e}"));
             return;
         }
@@ -295,6 +300,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
                     let _ = write!(&mut hex, "{b:02x}");
                 }
                 if !hex.eq_ignore_ascii_case(args.sha256.trim()) {
+                    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
                     set_error(
                         &state,
                         &ctx,
@@ -304,6 +310,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
                 }
             }
             Err(e) => {
+                wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
                 set_error(&state, &ctx, format!("Checksum verification failed: {e}"));
                 return;
             }
@@ -374,35 +381,48 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
         }
     }
 
-    // 4. Verify the HousecatTaskMan governor service is started and operational
+    // 4. Verify BOTH HousecatTaskMan and HousecatWatchdog services are operational
     set_state(
         &state,
         &ctx,
         "Verifying services…",
-        "Ensuring TaskCat Governor service is running",
+        "Ensuring TaskCat Governor & Self-Defense Watchdog are running",
         0.82,
     );
     let mut service_ok = false;
     let svc_deadline = Instant::now() + Duration::from_secs(15);
-    let mut start_attempted = false;
+    let mut started_main = false;
+    let mut started_wd = false;
     while Instant::now() < svc_deadline {
         if let Ok(svcs) = list_services() {
-            if let Some(svc) = svcs
+            let main_svc = svcs
                 .iter()
-                .find(|s| s.name.eq_ignore_ascii_case("HousecatTaskMan"))
-            {
-                if svc.state == ServiceState::Running {
-                    service_ok = true;
-                    break;
-                }
-                if !start_attempted && svc.state == ServiceState::Stopped {
-                    start_attempted = true;
-                    let _ = start_service("HousecatTaskMan");
-                }
+                .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::MAIN_SERVICE));
+            let wd_svc = svcs
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::WATCHDOG_SERVICE));
+
+            let main_ok = main_svc.is_some_and(|s| s.state == ServiceState::Running);
+            let wd_ok = wd_svc.is_none_or(|s| s.state == ServiceState::Running);
+
+            if main_ok && wd_ok {
+                service_ok = true;
+                break;
+            }
+            if !started_main && main_svc.is_some_and(|s| s.state == ServiceState::Stopped) {
+                started_main = true;
+                let _ = start_service(wtm_core::self_defense::MAIN_SERVICE);
+            }
+            if !started_wd && wd_svc.is_some_and(|s| s.state == ServiceState::Stopped) {
+                started_wd = true;
+                let _ = start_service(wtm_core::self_defense::WATCHDOG_SERVICE);
             }
         }
         std::thread::sleep(Duration::from_millis(350));
     }
+
+    // Re-engage Self-Defense once services are verified & operational
+    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
 
     // 5. Relaunch TaskCat and clean up the downloaded MSI
     set_state(

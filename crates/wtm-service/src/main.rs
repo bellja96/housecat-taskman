@@ -80,6 +80,9 @@ enum Command {
     /// Entry point used by the Service Control Manager
     #[command(hide = true)]
     Service,
+    /// Entry point for the companion mutual-watchdog Self-Defense service (`HousecatWatchdog`)
+    #[command(hide = true)]
+    Watchdog,
     /// Make DIR a folder only SYSTEM and Administrators can change (used by
     /// install.ps1; elevated)
     #[command(hide = true)]
@@ -108,6 +111,7 @@ fn run(
         Command::Start => service::start(),
         Command::Stop => service::stop(),
         Command::Service => service::dispatch(),
+        Command::Watchdog => service::dispatch_watchdog(),
         Command::PrepareInstallDir { dir } => service::prepare_install_dir(&dir),
         Command::Console { data_dir } => {
             let paths = engine::Paths::under(&data_dir.unwrap_or_else(engine::default_data_dir));
@@ -146,6 +150,7 @@ mod tests {
                 Command::Start => "Start",
                 Command::Stop => "Stop",
                 Command::Service => "Service",
+                Command::Watchdog => "Watchdog",
                 Command::PrepareInstallDir { dir } => {
                     assert_eq!(dir, PathBuf::from(r"C:\Program Files\Housecat TaskMan"));
                     "PrepareInstallDir"

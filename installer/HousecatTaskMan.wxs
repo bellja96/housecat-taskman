@@ -98,15 +98,31 @@
                           ErrorControl="normal"
                           Account="LocalSystem"
                           Arguments="service">
-            <!-- Restart on failure; reset the failure count after a day. -->
+            <!-- Restart on failure in 1s; reset the failure count after a day. -->
             <util:ServiceConfig FirstFailureActionType="restart"
                                 SecondFailureActionType="restart"
                                 ThirdFailureActionType="restart"
-                                RestartServiceDelayInSeconds="5"
+                                RestartServiceDelayInSeconds="1"
                                 ResetPeriodInDays="1" />
           </ServiceInstall>
           <!-- Stopping the service rolls back every limit it applied. -->
           <ServiceControl Id="HousecatTaskManServiceControl" Name="HousecatTaskMan" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          <ServiceInstall Id="HousecatWatchdogService"
+                          Name="HousecatWatchdog"
+                          DisplayName="TaskCat Self-Defense Watchdog"
+                          Description="Mutual-watchdog service that guards TaskCat processes and services against tampering."
+                          Type="ownProcess"
+                          Start="auto"
+                          ErrorControl="normal"
+                          Account="LocalSystem"
+                          Arguments="watchdog">
+            <util:ServiceConfig FirstFailureActionType="restart"
+                                SecondFailureActionType="restart"
+                                ThirdFailureActionType="restart"
+                                RestartServiceDelayInSeconds="1"
+                                ResetPeriodInDays="1" />
+          </ServiceInstall>
+          <ServiceControl Id="HousecatWatchdogServiceControl" Name="HousecatWatchdog" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         </Component>
 
         <Component Id="Readme">

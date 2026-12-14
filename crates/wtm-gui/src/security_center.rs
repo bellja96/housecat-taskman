@@ -100,6 +100,7 @@ pub struct SecurityCenterState {
     /// and automatically re-enable once the 1-hour timer expires.
     pub protection_paused_until: Option<Instant>,
     paused_saved_flags: Option<(bool, bool)>,
+    pub self_defense: wtm_core::self_defense::SelfDefenseState,
 
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -151,6 +152,7 @@ impl Default for SecurityCenterState {
             last_heuristics_poll: None,
             protection_paused_until: None,
             paused_saved_flags: None,
+            self_defense: wtm_core::self_defense::SelfDefenseState::load(),
             tx,
             rx,
         }
@@ -170,6 +172,9 @@ impl SecurityCenterState {
         if self.realtime.is_some() {
             return;
         }
+        // Apply process DACL hardening on GUI startup if Self-Defense is active.
+        self.self_defense = wtm_core::self_defense::SelfDefenseState::load();
+        wtm_core::self_defense::apply_process_dacl(self.self_defense.is_actively_enforcing());
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         let quiet = self.settings.quiet_notifications;
@@ -220,9 +225,12 @@ impl SecurityCenterState {
         if let Some(rt) = &self.realtime {
             rt.update_config(RealtimeConfig::from(&self.settings));
         }
+        if let Ok(sd) = wtm_core::self_defense::SelfDefenseState::pause_for(duration) {
+            self.self_defense = sd;
+        }
         self.status_notice = Some((
             WARN,
-            "All protection modules paused for 1 hour (will automatically re-enable).".into(),
+            "All protection modules & Self-Defense paused for 1 hour (will automatically re-enable).".into(),
         ));
     }
 
@@ -234,8 +242,11 @@ impl SecurityCenterState {
         if let Some(rt) = &self.realtime {
             rt.update_config(RealtimeConfig::from(&self.settings));
         }
+        if let Ok(sd) = wtm_core::self_defense::SelfDefenseState::resume() {
+            self.self_defense = sd;
+        }
         let _ = self.settings.save();
-        self.status_notice = Some((GOOD, "All protection modules resumed.".into()));
+        self.status_notice = Some((GOOD, "All protection modules & Self-Defense resumed.".into()));
     }
 
     /// Computes the dynamic Green ("All good") / Red ("At risk") security bar
@@ -730,6 +741,102 @@ pub fn show_overview(
                 ui.colored_label(crate::theme::text_color(ui, *color), msg);
                 ui.add_space(4.0);
             }
+
+            // Self-Defense (Anti-Tamper) Module
+            crate::theme::card(ui, "Self-Defense (Anti-Tamper)", |ui| {
+                let sd_active = state.self_defense.is_actively_enforcing();
+                let svcs: &[wtm_core::ServiceEntry] = data
+                    .services
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let main_running = svcs
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::MAIN_SERVICE))
+                    .is_some_and(|s| s.state == wtm_core::ServiceState::Running);
+                let wd_running = svcs
+                    .iter()
+                    .find(|s| {
+                        s.name
+                            .eq_ignore_ascii_case(wtm_core::self_defense::WATCHDOG_SERVICE)
+                    })
+                    .is_some_and(|s| s.state == wtm_core::ServiceState::Running);
+
+                ui.horizontal_wrapped(|ui| {
+                    let (label, color) = if sd_active {
+                        ("Self-Defense: Active", GOOD)
+                    } else if state.self_defense.updater_active {
+                        ("Self-Defense: Paused (Updater)", ACCENT)
+                    } else if state.protection_paused_until.is_some() {
+                        ("Self-Defense: Paused (1h)", WARN)
+                    } else {
+                        ("Self-Defense: Disabled", WARN)
+                    };
+                    status_badge(ui, label, color);
+                    status_badge(
+                        ui,
+                        if main_running {
+                            "Governor Service: Running"
+                        } else {
+                            "Governor Service: Stopped"
+                        },
+                        if main_running { GOOD } else { BAD },
+                    );
+                    status_badge(
+                        ui,
+                        if wd_running {
+                            "Mutual Watchdog: Running"
+                        } else {
+                            "Mutual Watchdog: Stopped"
+                        },
+                        if wd_running { GOOD } else { WARN },
+                    );
+                    if state.self_defense.tamper_events > 0 {
+                        status_badge(
+                            ui,
+                            &format!("Tamper attempts blocked: {}", state.self_defense.tamper_events),
+                            BAD,
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                let mut sd_enabled = state.self_defense.enabled;
+                if ui
+                    .checkbox(
+                        &mut sd_enabled,
+                        "Enable Self-Defense (hardens process & service DACLs, runs mutual watchdog services, and blocks external tamper commands)",
+                    )
+                    .changed()
+                {
+                    match wtm_core::self_defense::SelfDefenseState::set_enabled(sd_enabled) {
+                        Ok(updated) => {
+                            state.self_defense = updated;
+                            state.status_notice = Some((
+                                GOOD,
+                                if sd_enabled {
+                                    "Self-Defense enabled.".into()
+                                } else {
+                                    "Self-Defense disabled.".into()
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            state.status_notice =
+                                Some((BAD, format!("Could not update Self-Defense: {e}")));
+                        }
+                    }
+                }
+                ui.weak("Automatically pauses when you click 'Pause all protection (1h)' and while TaskCat Updater is installing an update.");
+                if !state.self_defense.last_tamper_message.is_empty() {
+                    ui.colored_label(
+                        crate::theme::text_color(ui, WARN),
+                        format!("Last remediation: {}", state.self_defense.last_tamper_message),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
 
             // Protection Engines Overview
             crate::theme::card(ui, "Active Security Engines", |ui| {

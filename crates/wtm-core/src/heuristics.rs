@@ -247,6 +247,21 @@ pub fn analyze_processes(
             });
         }
 
+        // 4b. Anti-Tamper Self-Defense (external attempts to kill/disable TaskCat)
+        if let Some(desc) = match_self_defense_tamper(&name_lc, &cmd_lc) {
+            findings.push(HeuristicFinding {
+                rule_id: "TAMPER-KILL-TASKCAT".into(),
+                category: "Anti-Tamper".into(),
+                severity: Severity::Critical,
+                pid: p.pid,
+                name: p.name.clone(),
+                path: path.clone(),
+                cmdline: cmdline.clone(),
+                execution_chain: chain(),
+                explanation: desc.into(),
+            });
+        }
+
         // 5. Execution from high-risk drop folder
         if !path_lc.is_empty() && RISKY_DIRS.iter().any(|d| path_lc.contains(d)) {
             findings.push(HeuristicFinding {
@@ -268,6 +283,48 @@ pub fn analyze_processes(
 
     findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.pid.cmp(&b.pid)));
     findings
+}
+
+/// Detects external command-line attempts to terminate, stop, disable, or delete
+/// TaskCat's processes, services, or startup registration.
+fn match_self_defense_tamper(name: &str, cmd: &str) -> Option<&'static str> {
+    if cmd.is_empty() {
+        return None;
+    }
+    let targets_taskcat = cmd.contains("housecattaskman")
+        || cmd.contains("housecatwatchdog")
+        || cmd.contains("housecat-taskman")
+        || cmd.contains("hck-service")
+        || cmd.contains("clamd.exe")
+        || cmd.contains("housecat taskman");
+    if !targets_taskcat {
+        return None;
+    }
+    match name {
+        "taskkill.exe" | "tskill.exe" => {
+            Some("External process attempted to terminate a TaskCat security process.")
+        }
+        "sc.exe" if cmd.contains("stop") || cmd.contains("delete") || cmd.contains("config") => {
+            Some("External process attempted to stop, disable, or delete a TaskCat service.")
+        }
+        "net.exe" | "net1.exe" if cmd.contains("stop") => {
+            Some("External process attempted to stop a TaskCat service via net.exe.")
+        }
+        "reg.exe" if cmd.contains("delete") => {
+            Some("External process attempted to delete TaskCat registry keys.")
+        }
+        "powershell.exe" | "pwsh.exe" | "cmd.exe"
+            if cmd.contains("stop-service")
+                || cmd.contains("set-service")
+                || cmd.contains("stop-process")
+                || cmd.contains("taskkill")
+                || cmd.contains("sc stop")
+                || cmd.contains("sc delete") =>
+        {
+            Some("External shell attempted to tamper with TaskCat services or processes.")
+        }
+        _ => None,
+    }
 }
 
 fn match_lolbas(name: &str, cmd: &str) -> Option<(&'static str, Severity, &'static str)> {
