@@ -769,18 +769,21 @@ pub fn show_overview(
                 let wd_running = state.sd_watchdog_running;
 
                 ui.horizontal_wrapped(|ui| {
+                    let paused_mins = state.self_defense.remaining_pause_mins();
                     let (label, color) = if !state.self_defense.init_error.is_empty() {
-                        ("Self-Defense: Init Error", BAD)
+                        ("Self-Defense: Init Error".to_owned(), BAD)
                     } else if sd_active {
-                        ("Self-Defense: Active", GOOD)
+                        ("Self-Defense: Active".to_owned(), GOOD)
                     } else if state.self_defense.updater_active {
-                        ("Self-Defense: Paused (Updater)", ACCENT)
+                        ("Self-Defense: Paused (Updater)".to_owned(), ACCENT)
+                    } else if let Some(mins) = paused_mins {
+                        (format!("Self-Defense: Paused ({mins}m)"), WARN)
                     } else if state.protection_paused_until.is_some() {
-                        ("Self-Defense: Paused (1h)", WARN)
+                        ("Self-Defense: Paused (1h)".to_owned(), WARN)
                     } else {
-                        ("Self-Defense: Disabled", WARN)
+                        ("Self-Defense: Disabled".to_owned(), WARN)
                     };
-                    status_badge(ui, label, color);
+                    status_badge(ui, &label, color);
                     status_badge(
                         ui,
                         if main_running {

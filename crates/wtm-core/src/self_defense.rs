@@ -104,6 +104,16 @@ impl SelfDefenseState {
         self.enabled && !self.updater_active && now_unix() >= self.paused_until_unix
     }
 
+    /// Returns remaining pause minutes if Self-Defense is currently paused.
+    pub fn remaining_pause_mins(&self) -> Option<u64> {
+        let now = now_unix();
+        if self.paused_until_unix > now {
+            Some((self.paused_until_unix - now).div_ceil(60).max(1))
+        } else {
+            None
+        }
+    }
+
     pub fn set_enabled(enabled: bool) -> Result<Self, String> {
         let mut s = Self::load();
         s.enabled = enabled;
@@ -158,15 +168,12 @@ impl SelfDefenseState {
     }
 
     /// Called on normal app startup (after install or update) to clear any stale
-    /// updater maintenance flag or expired pause, apply hardened DACLs, and
+    /// updater maintenance flag or pre-restart pause, apply hardened DACLs, and
     /// record an error only if initialization actually fails.
     pub fn ensure_active_on_startup() -> Self {
         let mut s = Self::load();
-        let now = now_unix();
         s.updater_active = false;
-        if s.paused_until_unix != 0 && now >= s.paused_until_unix {
-            s.paused_until_unix = 0;
-        }
+        s.paused_until_unix = 0;
         s.init_error.clear();
         if s.is_actively_enforcing() {
             if let Err(e) = wtm_sys::self_defense::set_current_process_dacl(true) {
