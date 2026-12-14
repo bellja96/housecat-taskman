@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
 const FILETIME_UNIX_OFFSET: i64 = 116_444_736_000_000_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub parent_pid: u32,

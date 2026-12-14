@@ -669,6 +669,8 @@ pub enum UiCommand {
     InstallUpdate(wtm_core::update::Release),
     /// Launch winget to install the signed PawnIO sensor driver.
     InstallPawnIo,
+    /// Send a test security alert to Windows 11 Notification Center.
+    TestSecurityNotification { quiet: bool },
 }
 
 impl UiCommand {
@@ -1831,6 +1833,24 @@ impl Worker {
                         format!("Could not launch PawnIO installer: {e}"),
                     ),
                 });
+                self.ctx.request_repaint();
+            }
+            UiCommand::TestSecurityNotification { quiet } => {
+                register_app_id();
+                let _ = security_notification(
+                    "Housecat TaskMan Security",
+                    "Quiet Windows 11 Notification Center alerts are active.",
+                    quiet,
+                )
+                .show();
+                self.data().message = Some((
+                    EventLevel::Info,
+                    if quiet {
+                        "Sent a quiet test alert to Windows Notification Center.".into()
+                    } else {
+                        "Sent a test alert to Windows Notification Center.".into()
+                    },
+                ));
                 self.ctx.request_repaint();
             }
             UiCommand::CloseAlert(started, quiet) => {
@@ -3298,6 +3318,21 @@ fn container_event(notice: &crate::container_alerts::Notice) -> Event {
         message: notice.text(),
         notify: true,
     }
+}
+
+/// Builds a Windows 11 Notification Center toast for security alerts.
+/// When `quiet` is true, audio is muted so alerts slide silently into
+/// Notification Center and respect Windows Focus Assist.
+pub fn security_notification(title: &str, body: &str, quiet: bool) -> notify_rust::Notification {
+    let mut n = notify_rust::Notification::new();
+    n.app_id(APP_ID)
+        .appname("Housecat TaskMan")
+        .summary(title)
+        .body(body);
+    if quiet {
+        n.sound_name("none");
+    }
+    n.finalize()
 }
 
 /// The toast shown when Windows starts us instead of a blocked program.

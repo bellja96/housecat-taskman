@@ -1,0 +1,424 @@
+//! Deep process execution-chain and behavioral heuristics:
+//! - Canonical Windows known-safe baseline (parent, path, single-instance checks)
+//! - System binary masquerading / typosquatting detection
+//! - LOLBAS (Living Off The Land Binaries & Scripts) command-line patterns
+//! - Sigma-derived suspicious parent -> child execution chains
+//! - Risky drop-folder execution detection
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ProcessInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeuristicFinding {
+    pub rule_id: String,
+    pub category: String,
+    pub severity: Severity,
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub cmdline: String,
+    pub execution_chain: Vec<String>,
+    pub explanation: String,
+}
+
+/// Canonical Windows system processes: expected parent(s) and required `\windows\system32\` path.
+const CANONICAL_SYSTEM: &[(&str, &[&str])] = &[
+    ("svchost.exe", &["services.exe"]),
+    ("lsass.exe", &["wininit.exe"]),
+    ("services.exe", &["wininit.exe"]),
+    ("wininit.exe", &["smss.exe"]),
+    ("csrss.exe", &["smss.exe"]),
+    ("winlogon.exe", &["smss.exe"]),
+    ("lsm.exe", &["wininit.exe"]),
+    ("runtimebroker.exe", &["svchost.exe"]),
+    ("taskhostw.exe", &["svchost.exe"]),
+];
+
+/// Document / browser / mail apps that should not normally spawn shells or script engines.
+const OFFICE_AND_BROWSERS: &[&str] = &[
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "onenote.exe",
+    "msaccess.exe",
+    "acrord32.exe",
+    "acrobat.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+];
+
+const SHELL_AND_SCRIPT_ENGINES: &[&str] = &[
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "regsvr32.exe",
+    "rundll32.exe",
+];
+
+const RISKY_DIRS: &[&str] = &[
+    r"\appdata\local\temp\",
+    r"\windows\temp\",
+    r"\users\public\",
+    r"\$recycle.bin\",
+    r"\downloads\",
+];
+
+/// Builds a human-readable ancestor execution chain (root -> ... -> process).
+pub fn build_execution_chain(pid: u32, by_pid: &HashMap<u32, &ProcessInfo>) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut cur = pid;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(p) = by_pid.get(&cur) {
+        if !seen.insert(cur) || chain.len() >= 10 {
+            break;
+        }
+        chain.push(format!("{} ({})", p.name, p.pid));
+        if p.parent_pid == 0 || p.parent_pid == cur {
+            break;
+        }
+        cur = p.parent_pid;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Evaluates all running processes against canonical baselines, LOLBAS, and Sigma chains.
+pub fn analyze_processes(
+    processes: &[ProcessInfo],
+    paths: &HashMap<(u32, i64), String>,
+    cmdlines: &HashMap<(u32, i64), String>,
+) -> Vec<HeuristicFinding> {
+    let by_pid: HashMap<u32, &ProcessInfo> = processes.iter().map(|p| (p.pid, p)).collect();
+    let mut findings = Vec::new();
+
+    for p in processes {
+        if p.pid <= 4 {
+            continue;
+        }
+        let name_lc = p.name.to_ascii_lowercase();
+        let path = paths
+            .get(&(p.pid, p.create_time))
+            .cloned()
+            .unwrap_or_default();
+        let path_lc = path.to_ascii_lowercase();
+        let cmdline = cmdlines
+            .get(&(p.pid, p.create_time))
+            .cloned()
+            .unwrap_or_default();
+        let cmd_lc = cmdline.to_ascii_lowercase();
+        let parent_name = by_pid
+            .get(&p.parent_pid)
+            .map(|parent| parent.name.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let chain = || build_execution_chain(p.pid, &by_pid);
+
+        // 1. Canonical Windows System Baseline (path & parent verification)
+        if let Some((_, expected_parents)) = CANONICAL_SYSTEM.iter().find(|(n, _)| *n == name_lc) {
+            if !path_lc.is_empty()
+                && !path_lc.contains(r"\windows\system32\")
+                && !path_lc.contains(r"\windows\syswow64\")
+            {
+                findings.push(HeuristicFinding {
+                    rule_id: "BASELINE-SYS-PATH".into(),
+                    category: "Masquerading".into(),
+                    severity: Severity::Critical,
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    path: path.clone(),
+                    cmdline: cmdline.clone(),
+                    execution_chain: chain(),
+                    explanation: format!(
+                        "{} is running outside Windows\\System32 ({})",
+                        p.name, path
+                    ),
+                });
+            } else if !parent_name.is_empty()
+                && !expected_parents.iter().any(|ep| *ep == parent_name)
+                && name_lc != "csrss.exe"
+                && name_lc != "winlogon.exe"
+            {
+                findings.push(HeuristicFinding {
+                    rule_id: "BASELINE-SYS-PARENT".into(),
+                    category: "Known-Safe Violation".into(),
+                    severity: Severity::High,
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    path: path.clone(),
+                    cmdline: cmdline.clone(),
+                    execution_chain: chain(),
+                    explanation: format!(
+                        "{} has unexpected parent '{}' (expected: {})",
+                        p.name,
+                        parent_name,
+                        expected_parents.join(" / ")
+                    ),
+                });
+            }
+        }
+
+        // 2. Masquerading / Typosquatting of core Windows binaries
+        if looks_like_masquerade(&name_lc) {
+            findings.push(HeuristicFinding {
+                rule_id: "HEUR-TYPOSQUAT".into(),
+                category: "Masquerading".into(),
+                severity: Severity::Critical,
+                pid: p.pid,
+                name: p.name.clone(),
+                path: path.clone(),
+                cmdline: cmdline.clone(),
+                execution_chain: chain(),
+                explanation: format!(
+                    "Process name '{}' closely mimics a core Windows system binary.",
+                    p.name
+                ),
+            });
+        }
+
+        // 3. Sigma Execution Chain: Office / PDF / Browser spawning shell or LOLBin
+        if OFFICE_AND_BROWSERS.contains(&parent_name.as_str())
+            && SHELL_AND_SCRIPT_ENGINES.contains(&name_lc.as_str())
+        {
+            findings.push(HeuristicFinding {
+                rule_id: "SIGMA-OFFICE-BROWSER-SHELL".into(),
+                category: "Sigma Chain".into(),
+                severity: Severity::High,
+                pid: p.pid,
+                name: p.name.clone(),
+                path: path.clone(),
+                cmdline: cmdline.clone(),
+                execution_chain: chain(),
+                explanation: format!(
+                    "Suspicious execution chain: {} spawned {}.",
+                    parent_name, p.name
+                ),
+            });
+        }
+
+        // 4. LOLBAS Command-Line Patterns
+        if let Some((rule_id, severity, desc)) = match_lolbas(&name_lc, &cmd_lc) {
+            findings.push(HeuristicFinding {
+                rule_id: rule_id.into(),
+                category: "LOLBAS".into(),
+                severity,
+                pid: p.pid,
+                name: p.name.clone(),
+                path: path.clone(),
+                cmdline: cmdline.clone(),
+                execution_chain: chain(),
+                explanation: desc.into(),
+            });
+        }
+
+        // 5. Execution from high-risk drop folder
+        if !path_lc.is_empty() && RISKY_DIRS.iter().any(|d| path_lc.contains(d)) {
+            findings.push(HeuristicFinding {
+                rule_id: "HEUR-RISKY-DROP-DIR".into(),
+                category: "Drop Location".into(),
+                severity: Severity::Medium,
+                pid: p.pid,
+                name: p.name.clone(),
+                path: path.clone(),
+                cmdline: cmdline.clone(),
+                execution_chain: chain(),
+                explanation: format!(
+                    "{} is executing directly from a high-risk temporary or public folder.",
+                    p.name
+                ),
+            });
+        }
+    }
+
+    findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.pid.cmp(&b.pid)));
+    findings
+}
+
+fn match_lolbas(name: &str, cmd: &str) -> Option<(&'static str, Severity, &'static str)> {
+    if cmd.is_empty() {
+        return None;
+    }
+    match name {
+        "powershell.exe" | "pwsh.exe" => {
+            if cmd.contains("-enc") || cmd.contains("-encodedcommand") {
+                return Some((
+                    "LOLBAS-PS-ENCODED",
+                    Severity::High,
+                    "PowerShell invoked with Base64 -EncodedCommand.",
+                ));
+            }
+            if (cmd.contains("downloadstring")
+                || cmd.contains("downloadfile")
+                || cmd.contains("frombase64string"))
+                && (cmd.contains("iex") || cmd.contains("invoke-expression"))
+            {
+                return Some((
+                    "LOLBAS-PS-IEX-CRADLE",
+                    Severity::Critical,
+                    "PowerShell download-and-execute cradle (IEX / DownloadString) detected.",
+                ));
+            }
+            if cmd.contains("-w hidden") || cmd.contains("-windowstyle hidden") {
+                return Some((
+                    "LOLBAS-PS-HIDDEN",
+                    Severity::Medium,
+                    "PowerShell started with a hidden window style.",
+                ));
+            }
+        }
+        "certutil.exe" => {
+            if cmd.contains("-urlcache") || cmd.contains("-decode") {
+                return Some((
+                    "LOLBAS-CERTUTIL",
+                    Severity::High,
+                    "certutil.exe used for file download (-urlcache) or payload decoding (-decode).",
+                ));
+            }
+        }
+        "mshta.exe" => {
+            if cmd.contains("http://")
+                || cmd.contains("https://")
+                || cmd.contains("javascript:")
+                || cmd.contains("vbscript:")
+            {
+                return Some((
+                    "LOLBAS-MSHTA",
+                    Severity::Critical,
+                    "mshta.exe executing remote URL or inline script.",
+                ));
+            }
+        }
+        "regsvr32.exe" => {
+            if cmd.contains("scrobj.dll") || cmd.contains("/i:http") {
+                return Some((
+                    "LOLBAS-REGSVR32-SQUIBBLYDOO",
+                    Severity::Critical,
+                    "regsvr32.exe remote scriptlet execution (Squiblydoo technique).",
+                ));
+            }
+        }
+        "rundll32.exe" => {
+            if cmd.contains("javascript:") || cmd.contains("http://") || cmd.contains("https://") {
+                return Some((
+                    "LOLBAS-RUNDLL32-SCRIPT",
+                    Severity::Critical,
+                    "rundll32.exe executing inline script or remote payload.",
+                ));
+            }
+        }
+        "vssadmin.exe" | "wbadmin.exe" => {
+            if cmd.contains("delete") && (cmd.contains("shadows") || cmd.contains("catalog")) {
+                return Some((
+                    "SIGMA-SHADOW-DELETE",
+                    Severity::Critical,
+                    "Volume shadow copy / backup deletion detected (common ransomware behavior).",
+                ));
+            }
+        }
+        "bcdedit.exe" => {
+            if cmd.contains("recoveryenabled") && cmd.contains("no") {
+                return Some((
+                    "SIGMA-BCDEDIT-RECOVERY",
+                    Severity::Critical,
+                    "bcdedit disabling Windows recovery mode (common ransomware behavior).",
+                ));
+            }
+        }
+        "bitsadmin.exe" => {
+            if cmd.contains("/transfer") {
+                return Some((
+                    "LOLBAS-BITSADMIN",
+                    Severity::High,
+                    "bitsadmin.exe background file transfer detected.",
+                ));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn looks_like_masquerade(name_lc: &str) -> bool {
+    const TYPOS: &[&str] = &[
+        "svch0st.exe",
+        "scvhost.exe",
+        "svhost.exe",
+        "svchosl.exe",
+        "lssas.exe",
+        "lsasss.exe",
+        "isass.exe",
+        "csrs.exe",
+        "cssrs.exe",
+        "expl0rer.exe",
+        "expiorer.exe",
+        "winlog0n.exe",
+    ];
+    TYPOS.contains(&name_lc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, parent_pid: u32, name: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            parent_pid,
+            name: name.into(),
+            create_time: 100,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn detects_office_to_powershell_chain_and_lolbas_and_masquerade() {
+        let procs = vec![
+            proc(100, 4, "winword.exe"),
+            proc(200, 100, "powershell.exe"),
+            proc(300, 4, "svchost.exe"),
+            proc(400, 4, "svch0st.exe"),
+        ];
+        let mut paths = HashMap::new();
+        paths.insert((300, 100), r"C:\Users\Public\svchost.exe".into());
+        let mut cmds = HashMap::new();
+        cmds.insert(
+            (200, 100),
+            "powershell.exe -WindowStyle Hidden -EncodedCommand AAAA".into(),
+        );
+
+        let findings = analyze_processes(&procs, &paths, &cmds);
+        assert!(findings.iter().any(|f| f.rule_id == "SIGMA-OFFICE-BROWSER-SHELL"));
+        assert!(findings.iter().any(|f| f.rule_id == "LOLBAS-PS-ENCODED"));
+        assert!(findings.iter().any(|f| f.rule_id == "BASELINE-SYS-PATH"));
+        assert!(findings.iter().any(|f| f.rule_id == "HEUR-TYPOSQUAT"));
+    }
+}

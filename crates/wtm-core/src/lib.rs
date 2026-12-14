@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod av;
 pub mod cleanup;
 pub mod control;
 pub mod devices;
@@ -11,6 +12,7 @@ pub mod find;
 pub use wtm_sys::cpu;
 pub mod gui_startup;
 pub mod hardware;
+pub mod heuristics;
 pub mod incidents;
 pub mod installed;
 pub mod launch;
@@ -24,13 +26,16 @@ mod protection;
 pub mod repair;
 pub mod risk;
 mod sampler;
+pub mod security;
 pub mod startup;
 pub mod startup_impact;
 pub mod task_manager;
 pub mod tasks;
+pub mod threat_intel;
 mod tree;
 pub mod tweaks;
 pub mod update;
+pub mod virustotal;
 
 pub use model::{
     GpuDetail, GpuEngineUse, IoTotals, MemoryCounters, NetAdapterUsage, ProcessInfo, Snapshot,

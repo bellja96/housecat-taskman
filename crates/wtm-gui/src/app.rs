@@ -42,10 +42,14 @@ enum Tab {
     Cores,
     AppPower,
     Toolkit,
+    SecurityOverview,
+    PacketTrace,
+    VirusScanner,
+    ThreatHeuristics,
 }
 
-/// Navigation follows the task: observe, protect, inspect the system, configure.
-const NAV: [(Tab, crate::navigation::Icon, &str); 23] = {
+/// Navigation follows the task: observe, security, protect, inspect the system, configure.
+const NAV: [(Tab, crate::navigation::Icon, &str); 27] = {
     use crate::navigation::Icon as I;
     [
         (Tab::Overview, I::Overview, "Overview"),
@@ -56,6 +60,10 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 23] = {
         (Tab::Hardware, I::Cpu, "Hardware specifications"),
         (Tab::History, I::History, "App history"),
         (Tab::Containers, I::Containers, "Containers"),
+        (Tab::SecurityOverview, I::Shield, "Security overview"),
+        (Tab::PacketTrace, I::Network, "Packet trace"),
+        (Tab::VirusScanner, I::Search, "Virus scanner"),
+        (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::Governor, I::Shield, "Governor"),
         (Tab::Limits, I::Limits, "Limits"),
         (Tab::Cores, I::Cpu, "Cores"),
@@ -350,6 +358,18 @@ impl Tab {
             Self::Toolkit => crate::i18n::tr(
                 "Scan risks, clean caches, apply reversible tweaks and repair Windows",
             ),
+            Self::SecurityOverview => {
+                "OS security posture, active AV & threat feeds, VirusTotal, and quiet alerts"
+            }
+            Self::PacketTrace => {
+                "Live kernel ETW TCP/UDP & DNS flow tracing with abuse.ch threat intelligence"
+            }
+            Self::VirusScanner => {
+                "YARA-X & ClamAV real-time and on-demand scanning with hourly signature updates"
+            }
+            Self::ThreatHeuristics => {
+                "Execution-chain and process-tree behavioral analysis against LOLBAS & Sigma"
+            }
             Self::Settings => crate::i18n::tr("Make Housecat TaskMan work the way you do"),
             Self::About => crate::i18n::tr("Built for a responsive Windows PC"),
         }
@@ -425,6 +445,7 @@ fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
     for (tab, icon, label) in &NAV {
         let group = match tab {
             Tab::Overview => Some(crate::i18n::tr("MONITOR")),
+            Tab::SecurityOverview => Some("SECURITY"),
             Tab::Governor => Some(crate::i18n::tr("PROTECT")),
             Tab::InstalledApps => Some(crate::i18n::tr("SYSTEM")),
             Tab::Settings => Some("HOUSECAT"),
@@ -489,6 +510,7 @@ struct UiState {
     history_incidents: bool,
     packages: crate::packages::View,
     toolkit: crate::toolkit_view::View,
+    security_center: crate::security_center::SecurityCenterState,
     applications_page: u8,
     file_locks: crate::file_locks::View,
     disks_locks: bool,
@@ -905,6 +927,7 @@ impl Default for UiState {
             history_incidents: false,
             packages: crate::packages::View::default(),
             toolkit: crate::toolkit_view::View::default(),
+            security_center: crate::security_center::SecurityCenterState::default(),
             applications_page: 0,
             disks_locks: false,
             devices: crate::devices::View::default(),
@@ -1853,6 +1876,38 @@ impl eframe::App for App {
                         service_cmds.extend(cmds);
                         intents.extend(more);
                     }
+                    Tab::SecurityOverview => {
+                        crate::security_center::show_overview(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
+                    Tab::PacketTrace => {
+                        crate::security_center::show_packet_trace(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
+                    Tab::VirusScanner => {
+                        crate::security_center::show_virus_scanner(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
+                    Tab::ThreatHeuristics => {
+                        crate::security_center::show_threat_heuristics(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
                     Tab::Toolkit => {
                         let procs = data
                             .snapshot
@@ -2488,7 +2543,9 @@ impl eframe::App for App {
         let due = match state.tab {
             Tab::Sensors => Some((Panel::Sensors, Duration::from_secs(2))),
             Tab::Users => Some((Panel::Users, Duration::from_secs(5))),
-            Tab::Network | Tab::Ports => Some((Panel::Network, Duration::from_secs(2))),
+            Tab::Network | Tab::Ports | Tab::PacketTrace => {
+                Some((Panel::Network, Duration::from_secs(2)))
+            }
             // Only the drives overview shows it; asking for it during an
             // analysis or on File owners kept the window's disk trace running.
             Tab::Disks => (!state.disks_locks && !state.disks.analysis_open())
@@ -9469,6 +9526,9 @@ mod tests {
             UiCommand::CheckUpdate => "check update".into(),
             UiCommand::InstallUpdate(r) => format!("install update {}", r.tag),
             UiCommand::InstallPawnIo => "install pawnio".into(),
+            UiCommand::TestSecurityNotification { quiet } => {
+                format!("test security notification quiet={quiet}")
+            }
         }
     }
 
