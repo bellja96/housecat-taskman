@@ -4,16 +4,19 @@
 //! - Hourly & on-demand signature updater
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const USER_AGENT: &str = concat!("HousecatTaskMan/", env!("CARGO_PKG_VERSION"));
 const MAX_YARA_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const RESIDENT_ENGINE_PORT: u16 = 3310;
 
 /// Curated open-source YARA rule feed (Neo23x0 signature-base general malware rules).
 pub const YARA_COMMUNITY_FEED_URL: &str =
@@ -322,6 +325,7 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
                     match cmd.output() {
                         Ok(out) if out.status.success() => {
                             engine_updated = now;
+                            reload_resident_daemon();
                             messages.push(
                                 "Housecat Security Engine signatures updated".to_owned(),
                             );
@@ -454,6 +458,164 @@ pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvS
     }
 
     report
+}
+
+/// Fast single-file YARA-X scan using preloaded rules (used by Real-Time Shield
+/// and Execution Blocker so rules are never re-parsed per file event).
+pub fn scan_single_file_yara(path: &Path, rules: &[SimpleYaraRule]) -> Option<AvDetection> {
+    if rules.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_YARA_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    for rule in rules {
+        if rule
+            .needles
+            .iter()
+            .any(|needle| bytes.windows(needle.len()).any(|w| w == needle.as_slice()))
+        {
+            return Some(AvDetection {
+                engine: "YARA-X".into(),
+                rule: rule.name.clone(),
+                path: path.to_string_lossy().into_owned(),
+                detail: "Matched real-time YARA-X signature".into(),
+            });
+        }
+    }
+    None
+}
+
+/// Live status of the resident Housecat Security Engine fast-scan daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DaemonStatus {
+    Running,
+    Starting,
+    #[default]
+    Stopped,
+    LowMemoryMode,
+    NoSignatures,
+    MissingRuntime,
+}
+
+impl DaemonStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Resident engine active",
+            Self::Starting => "Loading signatures into memory...",
+            Self::Stopped => "Stopped",
+            Self::LowMemoryMode => "Low-Memory Mode (YARA-X real-time)",
+            Self::NoSignatures => "Waiting for signature download",
+            Self::MissingRuntime => "Engine runtime not found",
+        }
+    }
+}
+
+/// Generates a self-contained loopback-only resident daemon config under
+/// `%LOCALAPPDATA%\HousecatTaskMan\signatures\engine\daemon.conf`.
+pub fn ensure_daemon_config() -> Result<(PathBuf, PathBuf), String> {
+    let base = signatures_dir()
+        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?
+        .join("engine");
+    let db = base.join("db");
+    fs::create_dir_all(&db).map_err(|e| format!("cannot create signature db dir: {e}"))?;
+    let conf = base.join("daemon.conf");
+    let db_str = db.to_string_lossy();
+    let contents = format!(
+        "DatabaseDirectory {db_str}\n\
+         TCPSocket {RESIDENT_ENGINE_PORT}\n\
+         TCPAddr 127.0.0.1\n\
+         MaxThreads 4\n\
+         SelfCheck 3600\n\
+         ScanPE yes\n\
+         ScanELF yes\n\
+         ScanOLE2 yes\n\
+         ScanPDF yes\n\
+         ScanArchive yes\n\
+         MaxFileSize 64M\n\
+         MaxScanSize 128M\n"
+    );
+    fs::write(&conf, contents).map_err(|e| format!("cannot write engine daemon config: {e}"))?;
+    Ok((conf, db))
+}
+
+fn daemon_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], RESIDENT_ENGINE_PORT))
+}
+
+fn send_daemon_command(cmd: &[u8], timeout: Duration) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&daemon_addr(), Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    stream.write_all(cmd).ok()?;
+    let mut buf = Vec::with_capacity(256);
+    let _ = stream.read_to_end(&mut buf);
+    let s = String::from_utf8_lossy(&buf)
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    Some(s)
+}
+
+/// Returns true if the resident fast-scan daemon responds to `PING`.
+pub fn daemon_ping() -> bool {
+    send_daemon_command(b"zPING\0", Duration::from_millis(300))
+        .is_some_and(|r| r.eq_ignore_ascii_case("PONG"))
+}
+
+/// Starts the resident fast-scan daemon in the background if signatures exist
+/// and it is not already running.
+pub fn start_resident_daemon() -> Result<DaemonStatus, String> {
+    if daemon_ping() {
+        return Ok(DaemonStatus::Running);
+    }
+    let Some(daemon_exe) = find_engine_bin("clamd.exe") else {
+        return Ok(DaemonStatus::MissingRuntime);
+    };
+    if list_engine_db_files().is_empty() {
+        return Ok(DaemonStatus::NoSignatures);
+    }
+    let (conf, _) = ensure_daemon_config()?;
+    Command::new(daemon_exe)
+        .arg(format!("--config-file={}", conf.display()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("failed to launch resident engine: {e}"))?;
+    Ok(DaemonStatus::Starting)
+}
+
+/// Gracefully shuts down the resident fast-scan daemon (e.g. when entering
+/// Low-Memory Mode or shutting down).
+pub fn stop_resident_daemon() {
+    let _ = send_daemon_command(b"zSHUTDOWN\0", Duration::from_millis(500));
+}
+
+/// Hot-reloads signatures in the resident fast-scan daemon without downtime.
+pub fn reload_resident_daemon() {
+    let _ = send_daemon_command(b"zRELOAD\0", Duration::from_millis(1000));
+}
+
+/// Scans a single file through the resident fast-scan daemon in milliseconds
+/// using the `zSCAN <path>\0` loopback protocol.
+pub fn scan_file_via_daemon(path: &Path) -> Option<AvDetection> {
+    let cmd = format!("zSCAN {}\0", path.display());
+    let reply = send_daemon_command(cmd.as_bytes(), Duration::from_secs(10))?;
+    // Format: `<path>: <ThreatName> FOUND` or `<path>: OK`
+    if let Some(rest) = reply.strip_suffix(" FOUND") {
+        let threat = rest
+            .rsplit_once(": ")
+            .map(|(_, t)| t.trim())
+            .unwrap_or("Malware.Generic");
+        return Some(AvDetection {
+            engine: "Housecat Security Engine".into(),
+            rule: threat.to_owned(),
+            path: path.to_string_lossy().into_owned(),
+            detail: "Detected by Housecat Security Engine real-time shield".into(),
+        });
+    }
+    None
 }
 
 fn collect_files(path: &Path, out: &mut Vec<PathBuf>, max_files: usize) {

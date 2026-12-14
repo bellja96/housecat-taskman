@@ -20,6 +20,7 @@ mod fasthash;
 pub mod file_dialog;
 pub mod file_locks;
 pub mod firewall;
+pub mod fs_watch;
 pub mod gpu;
 pub mod gpu_perf;
 mod handle;

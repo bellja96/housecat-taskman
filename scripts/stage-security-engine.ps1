@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$requiredExes = @('clamscan.exe', 'freshclam.exe')
+$requiredExes = @('clamscan.exe', 'freshclam.exe', 'clamd.exe')
 
 function Test-EngineReady([string]$Dir) {
     if (-not (Test-Path $Dir)) { return $false }

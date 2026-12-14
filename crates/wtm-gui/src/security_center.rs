@@ -10,8 +10,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
-use wtm_core::av::{AvScanReport, SignatureStatus};
+use wtm_core::av::{AvScanReport, DaemonStatus, SignatureStatus};
 use wtm_core::heuristics::{HeuristicFinding, Severity};
+use wtm_core::quarantine::{Exclusions, QuarantineItem, QuarantineVault};
+use wtm_core::realtime_av::{ProtectionEvent, RealtimeAvEngine, RealtimeConfig, RealtimeStats};
 use wtm_core::security::{AlertSeverity, PostureReport, PostureStatus, SecuritySettings};
 use wtm_core::threat_intel::ThreatIntelFeed;
 use wtm_core::virustotal::VtVerdict;
@@ -26,6 +28,7 @@ enum WorkerEvent {
     FeedUpdated(Result<ThreatIntelFeed, String>),
     SignaturesUpdated(SignatureStatus),
     ScanFinished(AvScanReport),
+    RealtimeAlert(ProtectionEvent),
     VtResult {
         key: String,
         result: Result<VtVerdict, String>,
@@ -45,13 +48,18 @@ pub struct SecurityCenterState {
     pub feed_busy: bool,
     last_feed_sync: Option<Instant>,
 
-    // Virus Scanner (YARA-X + ClamAV + hourly signatures)
+    // Anti-Virus (Real-Time Shield, Execution Blocker, Quarantine, On-Demand Scanner)
     pub scan_path: String,
     pub scan_busy: bool,
     pub scan_report: Option<AvScanReport>,
     pub sig_status: SignatureStatus,
     pub sig_busy: bool,
     last_sig_sync: Option<Instant>,
+    realtime: Option<RealtimeAvEngine>,
+    pub quarantine_items: Vec<QuarantineItem>,
+    pub exclusions: Exclusions,
+    pub new_watch_input: String,
+    pub new_excl_input: String,
 
     // Threat Heuristics & VirusTotal verdicts
     pub heuristics_filter: String,
@@ -69,6 +77,10 @@ impl Default for SecurityCenterState {
         let settings = SecuritySettings::load();
         let threat_feed = ThreatIntelFeed::load_cached();
         let sig_status = wtm_core::av::current_signature_status();
+        let quarantine_items = QuarantineVault::open_default()
+            .map(|v| v.list())
+            .unwrap_or_default();
+        let exclusions = Exclusions::load();
         Self {
             settings,
             posture: None,
@@ -87,6 +99,11 @@ impl Default for SecurityCenterState {
             sig_status,
             sig_busy: false,
             last_sig_sync: None,
+            realtime: None,
+            quarantine_items,
+            exclusions,
+            new_watch_input: String::new(),
+            new_excl_input: String::new(),
             heuristics_filter: String::new(),
             vt_results: HashMap::new(),
             vt_pending: HashSet::new(),
@@ -102,6 +119,49 @@ impl SecurityCenterState {
         if self.posture.is_none() {
             self.posture = Some(wtm_core::security::audit_posture());
         }
+    }
+
+    /// Starts the background Real-Time File Shield, Execution Blocker, and
+    /// resident Housecat Security Engine daemon once on app startup.
+    pub fn ensure_realtime_started(&mut self, ctx: &egui::Context) {
+        if self.realtime.is_some() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        let quiet = self.settings.quiet_notifications;
+        let notify_enabled = self.settings.notification_severity != AlertSeverity::Off;
+        let engine = RealtimeAvEngine::start(RealtimeConfig::from(&self.settings), move |ev| {
+            if notify_enabled {
+                crate::backend::register_app_id();
+                let title = format!("Housecat Anti-Virus — {}", ev.kind);
+                let file_name = std::path::Path::new(&ev.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&ev.path);
+                let body = format!(
+                    "Threat: {} ({})\nFile: {}\nAction: {}",
+                    ev.threat_name, ev.engine, file_name, ev.action
+                );
+                let _ = crate::backend::security_notification(&title, &body, quiet).show();
+            }
+            let _ = tx.send(WorkerEvent::RealtimeAlert(ev.clone()));
+            ctx_clone.request_repaint();
+        });
+        self.realtime = Some(engine);
+    }
+
+    pub fn refresh_quarantine(&mut self) {
+        if let Ok(v) = QuarantineVault::open_default() {
+            self.quarantine_items = v.list();
+        }
+    }
+
+    pub fn realtime_stats(&self) -> RealtimeStats {
+        self.realtime
+            .as_ref()
+            .map(RealtimeAvEngine::stats)
+            .unwrap_or_default()
     }
 
     /// Drains background worker completions and triggers hourly automatic
@@ -129,10 +189,23 @@ impl SecurityCenterState {
                         self.status_notice = Some((GOOD, status.last_message.clone()));
                     }
                     self.sig_status = status;
+                    if let Some(rt) = &self.realtime {
+                        rt.reload_rules();
+                    }
                 }
                 WorkerEvent::ScanFinished(report) => {
                     self.scan_busy = false;
                     self.scan_report = Some(report);
+                }
+                WorkerEvent::RealtimeAlert(ev) => {
+                    self.refresh_quarantine();
+                    self.status_notice = Some((
+                        BAD,
+                        format!(
+                            "{}: {} ({})",
+                            ev.kind, ev.threat_name, ev.action
+                        ),
+                    ));
                 }
                 WorkerEvent::VtResult { key, result } => {
                     self.vt_pending.remove(&key);
@@ -258,6 +331,9 @@ impl SecurityCenterState {
     }
 
     fn persist_settings(&mut self) {
+        if let Some(rt) = &self.realtime {
+            rt.update_config(RealtimeConfig::from(&self.settings));
+        }
         match self.settings.save() {
             Ok(()) => self.status_notice = Some((GOOD, "Security settings saved.".into())),
             Err(e) => self.status_notice = Some((BAD, format!("Could not save settings: {e}"))),
@@ -728,14 +804,112 @@ pub fn show_virus_scanner(
     state: &mut SecurityCenterState,
     cmds: &mut Vec<UiCommand>,
 ) {
+    state.ensure_realtime_started(ui.ctx());
     state.poll_background(ui.ctx());
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
 
+    let rt_stats = state.realtime_stats();
+
     egui::ScrollArea::vertical()
-        .id_salt("virus_scanner_scroll")
+        .id_salt("anti_virus_scroll")
         .show(ui, |ui| {
-            crate::theme::card(ui, "Housecat Security Engine & YARA-X Scanner", |ui| {
+            // 1. Real-Time Protection & Resident Engine
+            crate::theme::card(ui, "Real-Time Protection — Housecat Security Engine", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_badge(
+                        ui,
+                        if rt_stats.file_shield_active {
+                            "File Shield: Active"
+                        } else {
+                            "File Shield: Paused"
+                        },
+                        if rt_stats.file_shield_active { GOOD } else { WARN },
+                    );
+                    status_badge(
+                        ui,
+                        if rt_stats.execution_blocker_active {
+                            "Execution Blocker: Active"
+                        } else {
+                            "Execution Blocker: Paused"
+                        },
+                        if rt_stats.execution_blocker_active {
+                            GOOD
+                        } else {
+                            WARN
+                        },
+                    );
+                    let daemon_color = match rt_stats.daemon_status {
+                        DaemonStatus::Running => GOOD,
+                        DaemonStatus::LowMemoryMode | DaemonStatus::Starting => ACCENT,
+                        _ => WARN,
+                    };
+                    status_badge(ui, rt_stats.daemon_status.label(), daemon_color);
+                    status_badge(
+                        ui,
+                        &format!("Files scanned: {}", rt_stats.files_scanned),
+                        ACCENT,
+                    );
+                    status_badge(
+                        ui,
+                        &format!("Processes inspected: {}", rt_stats.processes_inspected),
+                        ACCENT,
+                    );
+                    status_badge(
+                        ui,
+                        &format!("Threats blocked: {}", rt_stats.threats_blocked),
+                        if rt_stats.threats_blocked > 0 {
+                            BAD
+                        } else {
+                            GOOD
+                        },
+                    );
+                });
+
+                ui.add_space(8.0);
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut state.settings.realtime_file_shield,
+                            "Real-Time File Shield (on-write & downloads)",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut state.settings.execution_blocker,
+                            "Proactive Execution Blocker (suspend-scan-block)",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut state.settings.auto_quarantine,
+                            "Auto-Quarantine detected threats",
+                        )
+                        .changed();
+                });
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut state.settings.low_memory_mode,
+                            "Low-Memory Mode (YARA-X only in real-time; full engine on-demand)",
+                        )
+                        .changed();
+                });
+                if changed {
+                    state.persist_settings();
+                }
+
+                if let Some((color, msg)) = &state.status_notice {
+                    ui.add_space(4.0);
+                    ui.colored_label(crate::theme::text_color(ui, *color), msg);
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 2. On-Demand Scanner
+            crate::theme::card(ui, "On-Demand Anti-Virus Scanner", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
@@ -769,7 +943,7 @@ pub fn show_virus_scanner(
                     ui.add(
                         egui::TextEdit::singleline(&mut state.scan_path)
                             .hint_text("File or folder path to scan…")
-                            .desired_width(360.0),
+                            .desired_width(340.0),
                     );
                     let can_scan = !state.scan_busy && !state.scan_path.trim().is_empty();
                     if ui
@@ -784,6 +958,16 @@ pub fn show_virus_scanner(
                         .clicked()
                     {
                         state.start_scan(PathBuf::from(state.scan_path.trim()), ui.ctx());
+                    }
+                    if ui
+                        .add_enabled(!state.scan_busy, egui::Button::new("Quick scan Downloads"))
+                        .clicked()
+                    {
+                        if let Ok(profile) = std::env::var("USERPROFILE") {
+                            let dl = PathBuf::from(profile).join("Downloads");
+                            state.scan_path = dl.to_string_lossy().into_owned();
+                            state.start_scan(dl, ui.ctx());
+                        }
                     }
                     if ui
                         .add_enabled(!state.scan_busy, egui::Button::new("Quick scan Temp"))
@@ -816,6 +1000,7 @@ pub fn show_virus_scanner(
                         ui.add_space(6.0);
                         let vt_on = state.settings.virustotal_enabled();
                         let mut vt_request: Option<String> = None;
+                        let mut quarantine_request: Option<(String, String, String)> = None;
                         egui::Grid::new("av_detections_grid")
                             .num_columns(4)
                             .striped(true)
@@ -831,6 +1016,13 @@ pub fn show_virus_scanner(
                                     ui.label(&det.rule);
                                     ui.monospace(&det.path);
                                     ui.horizontal(|ui| {
+                                        if ui.small_button("Quarantine").clicked() {
+                                            quarantine_request = Some((
+                                                det.path.clone(),
+                                                det.rule.clone(),
+                                                det.engine.clone(),
+                                            ));
+                                        }
                                         if vt_on {
                                             if let Some(res) = state.vt_results.get(&det.path) {
                                                 match res {
@@ -847,10 +1039,325 @@ pub fn show_virus_scanner(
                                     ui.end_row();
                                 }
                             });
+                        if let Some((path, rule, engine)) = quarantine_request {
+                            match QuarantineVault::open_default().and_then(|v| {
+                                v.quarantine_file(
+                                    std::path::Path::new(&path),
+                                    &rule,
+                                    &engine,
+                                    "Quarantined (On-Demand)",
+                                )
+                            }) {
+                                Ok(_) => {
+                                    state.refresh_quarantine();
+                                    state.status_notice =
+                                        Some((GOOD, format!("Quarantined {path}")));
+                                }
+                                Err(e) => {
+                                    state.status_notice =
+                                        Some((BAD, format!("Quarantine failed: {e}")));
+                                }
+                            }
+                        }
                         if let Some(path) = vt_request {
                             state.start_vt_file_lookup(path, ui.ctx());
                         }
                     }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Quarantine Vault
+            crate::theme::card(ui, "Quarantine Vault", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_badge(
+                        ui,
+                        &format!("Isolated threats: {}", state.quarantine_items.len()),
+                        if state.quarantine_items.is_empty() {
+                            GOOD
+                        } else {
+                            WARN
+                        },
+                    );
+                    if ui.small_button("Refresh").clicked() {
+                        state.refresh_quarantine();
+                    }
+                    if !state.quarantine_items.is_empty()
+                        && ui.small_button("Empty Quarantine").clicked()
+                    {
+                        match QuarantineVault::open_default().and_then(|v| v.empty()) {
+                            Ok(n) => {
+                                state.refresh_quarantine();
+                                state.status_notice = Some((
+                                    GOOD,
+                                    format!("Permanently deleted {n} quarantined item(s)."),
+                                ));
+                            }
+                            Err(e) => {
+                                state.status_notice =
+                                    Some((BAD, format!("Could not empty quarantine: {e}")));
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if state.quarantine_items.is_empty() {
+                    ui.weak("Quarantine Vault is empty. Threats blocked by real-time protection or on-demand scans are safely isolated here.");
+                } else {
+                    let mut restore_id: Option<(String, bool, String)> = None;
+                    let mut delete_id: Option<String> = None;
+                    egui::Grid::new("quarantine_vault_grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Threat");
+                            ui.strong("Engine");
+                            ui.strong("Original Path");
+                            ui.strong("Size");
+                            ui.strong("Actions");
+                            ui.end_row();
+                            for item in &state.quarantine_items {
+                                ui.colored_label(
+                                    crate::theme::text_color(ui, BAD),
+                                    &item.threat_name,
+                                );
+                                ui.label(&item.engine);
+                                ui.monospace(&item.original_path);
+                                ui.label(format_bytes(item.size_bytes as f64));
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Restore").clicked() {
+                                        restore_id = Some((
+                                            item.id.clone(),
+                                            false,
+                                            item.original_path.clone(),
+                                        ));
+                                    }
+                                    if ui.small_button("Restore & Exclude").clicked() {
+                                        restore_id = Some((
+                                            item.id.clone(),
+                                            true,
+                                            item.original_path.clone(),
+                                        ));
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        delete_id = Some(item.id.clone());
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    if let Some((id, add_excl, orig_path)) = restore_id {
+                        if add_excl {
+                            state.exclusions.add_path(&orig_path);
+                            let _ = state.exclusions.save();
+                            if let Some(rt) = &state.realtime {
+                                rt.reload_exclusions();
+                            }
+                        }
+                        match QuarantineVault::open_default().and_then(|v| v.restore(&id)) {
+                            Ok(dest) => {
+                                state.refresh_quarantine();
+                                state.status_notice = Some((
+                                    GOOD,
+                                    format!(
+                                        "Restored {}{}",
+                                        dest.display(),
+                                        if add_excl {
+                                            " and added to exclusions"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                ));
+                            }
+                            Err(e) => {
+                                state.status_notice =
+                                    Some((BAD, format!("Restore failed: {e}")));
+                            }
+                        }
+                    }
+                    if let Some(id) = delete_id {
+                        match QuarantineVault::open_default().and_then(|v| v.delete(&id)) {
+                            Ok(()) => {
+                                state.refresh_quarantine();
+                                state.status_notice =
+                                    Some((GOOD, "Quarantined item permanently deleted.".into()));
+                            }
+                            Err(e) => {
+                                state.status_notice =
+                                    Some((BAD, format!("Delete failed: {e}")));
+                            }
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 4. Watched Folders & Exclusions
+            crate::theme::card(ui, "Watched Folders & Exclusions", |ui| {
+                ui.strong("Smart Protection Watched Folders");
+                ui.weak(format!(
+                    "Monitoring {} folder(s): {}",
+                    rt_stats.watched_folders.len(),
+                    if rt_stats.watched_folders.is_empty() {
+                        "None (File Shield paused)".to_owned()
+                    } else {
+                        rt_stats.watched_folders.join(" · ")
+                    }
+                ));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let has_c = state
+                        .settings
+                        .extra_watched_paths
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(r"C:\"));
+                    if ui
+                        .button(if has_c {
+                            "Remove C:\\ (Full Drive)"
+                        } else {
+                            "+ Watch C:\\ (Full Drive)"
+                        })
+                        .clicked()
+                    {
+                        if has_c {
+                            state
+                                .settings
+                                .extra_watched_paths
+                                .retain(|p| !p.eq_ignore_ascii_case(r"C:\"));
+                        } else {
+                            state.settings.extra_watched_paths.push(r"C:\".into());
+                        }
+                        state.persist_settings();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_watch_input)
+                            .hint_text("Add custom folder to watch…")
+                            .desired_width(240.0),
+                    );
+                    if ui.button("Add folder").clicked() {
+                        let p = state.new_watch_input.trim().to_owned();
+                        if !p.is_empty()
+                            && !state
+                                .settings
+                                .extra_watched_paths
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&p))
+                        {
+                            state.settings.extra_watched_paths.push(p);
+                            state.new_watch_input.clear();
+                            state.persist_settings();
+                        }
+                    }
+                });
+                if !state.settings.extra_watched_paths.is_empty() {
+                    let mut remove_watch: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("Custom watched:");
+                        for w in &state.settings.extra_watched_paths {
+                            if ui.small_button(format!("✕ {w}")).clicked() {
+                                remove_watch = Some(w.clone());
+                            }
+                        }
+                    });
+                    if let Some(w) = remove_watch {
+                        state
+                            .settings
+                            .extra_watched_paths
+                            .retain(|x| !x.eq_ignore_ascii_case(&w));
+                        state.persist_settings();
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.strong("Trusted Exclusions (Paths, Folders, or SHA-256)");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.new_excl_input)
+                            .hint_text("File path, folder path, or 64-char SHA-256…")
+                            .desired_width(320.0),
+                    );
+                    if ui.button("Add exclusion").clicked() {
+                        let raw = state.new_excl_input.trim().to_owned();
+                        if !raw.is_empty() {
+                            if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                                state.exclusions.add_sha256(&raw);
+                            } else {
+                                state.exclusions.add_path(&raw);
+                            }
+                            let _ = state.exclusions.save();
+                            if let Some(rt) = &state.realtime {
+                                rt.reload_exclusions();
+                            }
+                            state.new_excl_input.clear();
+                        }
+                    }
+                });
+                if state.exclusions.paths.is_empty() && state.exclusions.sha256s.is_empty() {
+                    ui.weak("No exclusions configured.");
+                } else {
+                    let mut rm_path: Option<String> = None;
+                    let mut rm_hash: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for p in &state.exclusions.paths {
+                            if ui.small_button(format!("✕ {p}")).clicked() {
+                                rm_path = Some(p.clone());
+                            }
+                        }
+                        for h in &state.exclusions.sha256s {
+                            let short = &h[..12.min(h.len())];
+                            if ui.small_button(format!("✕ sha256:{short}…")).clicked() {
+                                rm_hash = Some(h.clone());
+                            }
+                        }
+                    });
+                    if let Some(p) = rm_path {
+                        state.exclusions.remove_path(&p);
+                        let _ = state.exclusions.save();
+                        if let Some(rt) = &state.realtime {
+                            rt.reload_exclusions();
+                        }
+                    }
+                    if let Some(h) = rm_hash {
+                        state.exclusions.remove_sha256(&h);
+                        let _ = state.exclusions.save();
+                        if let Some(rt) = &state.realtime {
+                            rt.reload_exclusions();
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 5. Recent Protection Activity
+            crate::theme::card(ui, "Recent Real-Time Protection Activity", |ui| {
+                if rt_stats.recent_events.is_empty() {
+                    ui.weak("No threats blocked during this session. Real-Time File Shield and Execution Blocker are actively monitoring in the background.");
+                } else {
+                    egui::Grid::new("realtime_activity_grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Event");
+                            ui.strong("Threat");
+                            ui.strong("Engine");
+                            ui.strong("Action");
+                            ui.strong("Path");
+                            ui.end_row();
+                            for ev in &rt_stats.recent_events {
+                                status_badge(ui, &ev.kind, BAD);
+                                ui.label(&ev.threat_name);
+                                ui.label(&ev.engine);
+                                status_badge(ui, &ev.action, WARN);
+                                ui.monospace(&ev.path);
+                                ui.end_row();
+                            }
+                        });
                 }
             });
         });

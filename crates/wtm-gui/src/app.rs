@@ -63,7 +63,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
         (Tab::Containers, I::Containers, "Containers"),
         (Tab::SecurityOverview, I::Shield, "Security overview"),
         (Tab::PacketTrace, I::Network, "Packet trace"),
-        (Tab::VirusScanner, I::Search, "Virus scanner"),
+        (Tab::VirusScanner, I::Shield, "Anti-Virus"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security updates"),
         (Tab::Governor, I::Shield, "Governor"),
@@ -367,7 +367,7 @@ impl Tab {
                 "Live kernel ETW TCP/UDP & DNS flow tracing with abuse.ch threat intelligence"
             }
             Self::VirusScanner => {
-                "Housecat Security Engine & YARA-X real-time and on-demand malware scanning"
+                "Real-time file shield, proactive execution blocker, on-demand scanner, and Quarantine Vault"
             }
             Self::ThreatHeuristics => {
                 "Execution-chain and process-tree behavioral analysis against LOLBAS & Sigma"
@@ -1622,6 +1622,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 let now = Instant::now();
+                state.security_center.ensure_realtime_started(ui.ctx());
                 if !matches!(state.tab, Tab::Hardware | Tab::InstalledApps) {
                     stale_banner(ui, &data, now);
                 }

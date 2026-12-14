@@ -23,6 +23,8 @@ pub mod power;
 mod probe;
 pub mod project;
 mod protection;
+pub mod quarantine;
+pub mod realtime_av;
 pub mod repair;
 pub mod risk;
 mod sampler;

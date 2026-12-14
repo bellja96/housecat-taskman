@@ -317,6 +317,19 @@ pub struct SecuritySettings {
     pub quiet_notifications: bool,
     pub notification_severity: AlertSeverity,
     pub virustotal_key_sealed: Option<String>,
+    /// Real-time on-write / on-download file monitoring.
+    pub realtime_file_shield: bool,
+    /// Proactive process-start suspend-scan-terminate execution blocker.
+    pub execution_blocker: bool,
+    /// Automatically isolate detected threats in the Quarantine Vault.
+    pub auto_quarantine: bool,
+    /// When true, real-time protection uses YARA-X only (low RAM) and runs
+    /// the full Housecat Security Engine on-demand instead of keeping the
+    /// resident daemon in memory.
+    pub low_memory_mode: bool,
+    /// Optional additional folders or drive roots (e.g. `C:\`) watched by the
+    /// Real-Time File Shield alongside the default Smart Protection folders.
+    pub extra_watched_paths: Vec<String>,
 }
 
 impl Default for SecuritySettings {
@@ -329,6 +342,11 @@ impl Default for SecuritySettings {
             quiet_notifications: true,
             notification_severity: AlertSeverity::High,
             virustotal_key_sealed: None,
+            realtime_file_shield: true,
+            execution_blocker: true,
+            auto_quarantine: true,
+            low_memory_mode: false,
+            extra_watched_paths: Vec::new(),
         }
     }
 }
