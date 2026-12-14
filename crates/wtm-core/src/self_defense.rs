@@ -34,6 +34,8 @@ pub struct SelfDefenseState {
     pub tamper_events: u64,
     /// Human-readable description of the most recent tamper remediation.
     pub last_tamper_message: String,
+    /// Non-empty only if Self-Defense initialization failed on this machine.
+    pub init_error: String,
 }
 
 impl Default for SelfDefenseState {
@@ -44,6 +46,7 @@ impl Default for SelfDefenseState {
             updater_active: false,
             tamper_events: 0,
             last_tamper_message: String::new(),
+            init_error: String::new(),
         }
     }
 }
@@ -152,6 +155,27 @@ impl SelfDefenseState {
         s.last_tamper_message.clear();
         s.save()?;
         Ok(s)
+    }
+
+    /// Called on normal app startup (after install or update) to clear any stale
+    /// updater maintenance flag or expired pause, apply hardened DACLs, and
+    /// record an error only if initialization actually fails.
+    pub fn ensure_active_on_startup() -> Self {
+        let mut s = Self::load();
+        let now = now_unix();
+        s.updater_active = false;
+        if s.paused_until_unix != 0 && now >= s.paused_until_unix {
+            s.paused_until_unix = 0;
+        }
+        s.init_error.clear();
+        if s.is_actively_enforcing() {
+            if let Err(e) = wtm_sys::self_defense::set_current_process_dacl(true) {
+                s.init_error = format!("Process DACL hardening failed: {e}");
+            }
+            apply_service_locks(true);
+        }
+        let _ = s.save();
+        s
     }
 }
 

@@ -155,9 +155,9 @@ impl Default for SecurityCenterState {
             last_heuristics_poll: None,
             protection_paused_until: None,
             paused_saved_flags: None,
-            self_defense: wtm_core::self_defense::SelfDefenseState::load(),
-            sd_main_running: false,
-            sd_watchdog_running: false,
+            self_defense: wtm_core::self_defense::SelfDefenseState::ensure_active_on_startup(),
+            sd_main_running: true,
+            sd_watchdog_running: true,
             last_sd_poll: None,
             tx,
             rx,
@@ -178,9 +178,12 @@ impl SecurityCenterState {
         if self.realtime.is_some() {
             return;
         }
-        // Apply process DACL hardening on GUI startup if Self-Defense is active.
-        self.self_defense = wtm_core::self_defense::SelfDefenseState::load();
-        wtm_core::self_defense::apply_process_dacl(self.self_defense.is_actively_enforcing());
+        // Ensure Anti-Tamper is active right after install/update and refresh service health.
+        self.self_defense = wtm_core::self_defense::SelfDefenseState::ensure_active_on_startup();
+        let (main_ok, wd_ok) = wtm_core::self_defense::service_health();
+        self.sd_main_running = main_ok;
+        self.sd_watchdog_running = wd_ok;
+        self.last_sd_poll = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         let quiet = self.settings.quiet_notifications;
@@ -766,7 +769,9 @@ pub fn show_overview(
                 let wd_running = state.sd_watchdog_running;
 
                 ui.horizontal_wrapped(|ui| {
-                    let (label, color) = if sd_active {
+                    let (label, color) = if !state.self_defense.init_error.is_empty() {
+                        ("Self-Defense: Init Error", BAD)
+                    } else if sd_active {
                         ("Self-Defense: Active", GOOD)
                     } else if state.self_defense.updater_active {
                         ("Self-Defense: Paused (Updater)", ACCENT)
@@ -836,6 +841,12 @@ pub fn show_overview(
                     }
                 }
                 ui.weak("Automatically pauses when you click 'Pause all protection (1h)' and while TaskCat Updater is installing an update.");
+                if !state.self_defense.init_error.is_empty() {
+                    ui.colored_label(
+                        crate::theme::text_color(ui, BAD),
+                        format!("Initialization issue: {}", state.self_defense.init_error),
+                    );
+                }
                 if !state.self_defense.last_tamper_message.is_empty() {
                     ui.colored_label(
                         crate::theme::text_color(ui, WARN),

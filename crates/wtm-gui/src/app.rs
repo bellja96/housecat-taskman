@@ -2774,12 +2774,13 @@ impl App {
     }
 }
 
-/// How often TaskCat asks GitHub for a newer release.
-const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often TaskCat asks GitHub for a newer release (every 2 minutes).
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(2 * 60);
 
-/// Modal prompt asking the user whether to install a newly detected release.
+/// Automatically starts installing a newly detected release with a Windows
+/// Notification Center toast so TaskCat stays up to date without user clicks.
 fn update_prompt(
-    ctx: &egui::Context,
+    _ctx: &egui::Context,
     data: &Data,
     state: &mut UiState,
     commands: &mut Vec<UiCommand>,
@@ -2787,60 +2788,30 @@ fn update_prompt(
     use crate::backend::UpdateState;
     let release = match &data.update {
         UpdateState::Available(r)
-            if !state.update_later
-                && state.skip_version.as_deref() != Some(&r.tag)
-                && state.update_prompt_dismissed_tag.as_deref() != Some(&r.tag) =>
+            if state.update_prompt_dismissed_tag.as_deref() != Some(&r.tag) =>
         {
             r
         }
         _ => return,
     };
-    egui::Window::new("Update Available")
-        .id(egui::Id::unique("update_prompt_dialog"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(420.0, 0.0))
-        .show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "A new version of TaskCat ({}) is ready.",
-                    release.version_text(),
-                ))
-                .strong(),
-            );
-            ui.weak(format!("Current version: {}", env!("CARGO_PKG_VERSION")));
-            ui.add_space(6.0);
-            if data.installable && release.msi.is_some() {
-                ui.label(
-                    "Would you like to download and install this update now? TaskCat will verify the installer, update automatically, and restart.",
-                );
-            } else {
-                ui.label(
-                    "Automatic updates require an MSI installation of TaskCat.",
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if data.installable && release.msi.is_some()
-                    && ui
-                        .button(
-                            RichText::new("Install now")
-                                .strong()
-                                .color(crate::theme::text_color(ui, GOOD)),
-                        )
-                        .clicked()
-                {
-                    commands.push(UiCommand::InstallUpdate(release.clone()));
-                    state.update_started = true;
-                    state.update_prompt_dismissed_tag = Some(release.tag.clone());
-                }
-                if ui.button("Not now").clicked() {
-                    state.update_prompt_dismissed_tag = Some(release.tag.clone());
-                }
-            });
-        });
+    if !data.installable || release.msi.is_none() {
+        return;
+    }
+    state.update_prompt_dismissed_tag = Some(release.tag.clone());
+    #[cfg(not(test))]
+    {
+        crate::backend::register_app_id();
+        let title = format!("TaskCat Update Starting (v{})", release.version_text());
+        let body = "A new version of TaskCat was found and is downloading and installing automatically.";
+        let _ = crate::backend::security_notification(
+            &title,
+            body,
+            state.security_center.settings.quiet_notifications,
+        )
+        .show();
+    }
+    commands.push(UiCommand::InstallUpdate(release.clone()));
+    state.update_started = true;
 }
 
 /// A bar above everything when a newer release is out (or being installed).
