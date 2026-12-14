@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 using LibreHardwareMonitor.Hardware;
@@ -194,6 +195,12 @@ internal static class Program
         );
     }
 
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+
+    [DllImport("kernel32.dll")]
+    private static extern UIntPtr SetThreadAffinityMask(IntPtr hThread, UIntPtr dwThreadAffinityMask);
+
     private static void SetBdProchot(Computer computer, bool admin, bool pawnIo, LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr, bool disable)
     {
         if (!IsIntelCpu(computer))
@@ -211,11 +218,33 @@ internal static class Program
         if (pawnField?.GetValue(intelMsr) is not LibreHardwareMonitor.PawnIo.PawnIo pio)
             throw new InvalidOperationException("PawnIO module handle is unavailable.");
 
+        // Write MSR_POWER_CTL (0x1FC) across every logical processor so core-scoped
+        // C-state wakes or SMM transitions on multi-core Intel CPUs (e.g. i9-9900K)
+        // never leave any logical thread with Bit 0 still set.
+        int logicalCpus = Math.Clamp(Environment.ProcessorCount, 1, 64);
+        IntPtr thread = GetCurrentThread();
         long[] input = [MsrPowerCtl, unchecked((long)updated)];
         long[] output = new long[1];
-        int hr = pio.ExecuteHr("ioctl_write_msr", input, (uint)input.Length, output, 0, out _);
-        if (hr < 0)
-            throw new InvalidOperationException($"PawnIO rejected MSR_POWER_CTL (0x1FC) write (0x{hr:X8}); awaiting signed upstream module support.");
+        int firstError = 0;
+        bool anySucceeded = false;
+
+        for (int cpu = 0; cpu < logicalCpus; cpu++)
+        {
+            UIntPtr prev = SetThreadAffinityMask(thread, new UIntPtr(1UL << cpu));
+            try
+            {
+                int hr = pio.ExecuteHr("ioctl_write_msr", input, (uint)input.Length, output, 0, out _);
+                if (hr >= 0) anySucceeded = true;
+                else if (firstError == 0) firstError = hr;
+            }
+            finally
+            {
+                if (prev != UIntPtr.Zero) SetThreadAffinityMask(thread, prev);
+            }
+        }
+
+        if (!anySucceeded)
+            throw new InvalidOperationException($"PawnIO rejected MSR_POWER_CTL (0x1FC) write (0x{firstError:X8}); awaiting signed upstream module support.");
     }
 
     private static Report Sample(Computer computer, bool writable, bool admin, bool pawnIo, LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr)

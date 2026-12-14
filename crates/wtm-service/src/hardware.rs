@@ -416,6 +416,14 @@ impl HardwareHub {
     /// client asked for `after` and no fan profile is active. The next
     /// request starts it again. Does not wait for the helper to exit.
     pub fn stop_if_idle(&self, after: Duration) {
+        // Keep the hardware worker running continuously (including at boot and
+        // when the GUI is closed to tray) whenever the user enabled automatic
+        // Intel BD-PROCHOT suppression, so SMM/EC/C-state resets are re-cleared
+        // within 2 seconds instead of staying throttled mid-session.
+        if !cfg!(test) && wtm_core::hardware::BdProchotConfig::load().auto_disable_at_startup {
+            let _ = self.worker();
+            return;
+        }
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(active) = worker.as_ref() else {
             return;
