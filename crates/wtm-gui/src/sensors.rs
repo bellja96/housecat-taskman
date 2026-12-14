@@ -194,6 +194,12 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
         }
     });
     ui.add_space(0.0);
+    if (view.filter.is_none() || view.filter == Some(SensorKind::Temperature))
+        && let Some(bd) = report.bd_prochot.as_ref().filter(|b| b.intel_cpu)
+    {
+        bd_prochot_card(ui, data, bd);
+        ui.add_space(6.0);
+    }
     let query = view.search.trim().to_lowercase();
     let mut devices: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for sensor in &report.sensors {
@@ -580,6 +586,138 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
         }
     }
     commands
+}
+
+fn bd_prochot_card(
+    ui: &mut Ui,
+    data: &Data,
+    bd: &wtm_core::hardware::BdProchotStatus,
+) {
+    let cfg_id = egui::Id::unique("bd_prochot_cfg_cached");
+    let msg_id = egui::Id::unique("bd_prochot_msg");
+    let mut auto_disable = ui
+        .data(|d| d.get_temp::<bool>(cfg_id))
+        .unwrap_or_else(|| wtm_core::hardware::BdProchotConfig::load().auto_disable_at_startup);
+
+    crate::theme::card(ui, "Intel BD-PROCHOT Control (PawnIO)", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (prochot_label, prochot_color) = match (bd.prochot_active, bd.prochot_log) {
+                (Some(true), _) => ("PROCHOT Throttling: Active", crate::theme::BAD),
+                (Some(false), Some(true)) => ("PROCHOT Throttling: Latched (triggered earlier)", crate::theme::WARN),
+                (Some(false), _) => ("PROCHOT Throttling: Clear", crate::theme::GOOD),
+                (None, _) => ("PROCHOT Telemetry: Unavailable", crate::theme::WARN),
+            };
+            ui.colored_label(
+                crate::theme::text_color(ui, prochot_color),
+                RichText::new(prochot_label).strong(),
+            );
+            ui.separator();
+            let (state_label, state_color) = match bd.disabled {
+                Some(true) => ("BD-PROCHOT: Disabled", crate::theme::GOOD),
+                Some(false) => ("BD-PROCHOT: Enabled (hardware default)", crate::theme::ACCENT),
+                None => ("BD-PROCHOT: Pending PawnIO 0x1FC module", crate::theme::WARN),
+            };
+            ui.colored_label(
+                crate::theme::text_color(ui, state_color),
+                RichText::new(state_label).strong(),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let currently_disabled = bd.disabled == Some(true);
+            let btn_label = if currently_disabled {
+                "Re-enable BD-PROCHOT"
+            } else {
+                "Disable BD-PROCHOT"
+            };
+            let can_write = bd.supported && data.elevated;
+            if ui
+                .add_enabled(can_write, egui::Button::new(btn_label))
+                .on_disabled_hover_text(if !data.elevated {
+                    "Run Housecat TaskMan as administrator to toggle BD-PROCHOT immediately."
+                } else {
+                    "Awaiting signed upstream PawnIO MSR_POWER_CTL (0x1FC) module update."
+                })
+                .clicked()
+            {
+                let target_disable = !currently_disabled;
+                match wtm_core::hardware::BdProchotConfig::apply_now(target_disable) {
+                    Ok(_) => {
+                        ui.data_mut(|d| {
+                            d.insert_temp(
+                                msg_id,
+                                (
+                                    crate::theme::GOOD,
+                                    if target_disable {
+                                        "BD-PROCHOT disabled via PawnIO (MSR 0x1FC bit 0 cleared)."
+                                            .to_owned()
+                                    } else {
+                                        "BD-PROCHOT re-enabled via PawnIO (MSR 0x1FC bit 0 set)."
+                                            .to_owned()
+                                    },
+                                ),
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        ui.data_mut(|d| {
+                            d.insert_temp(msg_id, (crate::theme::BAD, e));
+                        });
+                    }
+                }
+            }
+
+            if ui
+                .checkbox(
+                    &mut auto_disable,
+                    "Automatically disable BD-PROCHOT at startup & wake (via elevated service)",
+                )
+                .changed()
+            {
+                let cfg = wtm_core::hardware::BdProchotConfig {
+                    auto_disable_at_startup: auto_disable,
+                };
+                match cfg.save() {
+                    Ok(()) => {
+                        ui.data_mut(|d| {
+                            d.insert_temp(cfg_id, auto_disable);
+                            d.insert_temp(
+                                msg_id,
+                                (
+                                    crate::theme::GOOD,
+                                    if auto_disable {
+                                        "Saved: the elevated Housecat TaskMan service will automatically disable BD-PROCHOT at boot and after sleep."
+                                            .to_owned()
+                                    } else {
+                                        "Saved: automatic BD-PROCHOT disable at startup turned off."
+                                            .to_owned()
+                                    },
+                                ),
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        ui.data_mut(|d| {
+                            d.insert_temp(
+                                msg_id,
+                                (crate::theme::BAD, format!("Could not save startup preference: {e}")),
+                            );
+                        });
+                    }
+                }
+            }
+        });
+
+        if !bd.note.is_empty() {
+            ui.add_space(4.0);
+            ui.weak(&bd.note);
+        }
+        if let Some((color, msg)) = ui.data(|d| d.get_temp::<(egui::Color32, String)>(msg_id)) {
+            ui.add_space(4.0);
+            ui.colored_label(crate::theme::text_color(ui, color), msg);
+        }
+    });
 }
 
 #[cfg(test)]

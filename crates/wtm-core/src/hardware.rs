@@ -66,6 +66,83 @@ pub struct FanChannel {
     pub reason: String,
 }
 
+/// Live Intel BD-PROCHOT & PROCHOT throttling telemetry read via PawnIO.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BdProchotStatus {
+    pub intel_cpu: bool,
+    /// Bit 0 of `MSR_PERF_LIMIT_REASONS` (`0x64F`): live PROCHOT throttling active now.
+    pub prochot_active: Option<bool>,
+    /// Bit 16 of `MSR_PERF_LIMIT_REASONS` (`0x64F`): PROCHOT throttling latched since reset.
+    pub prochot_log: Option<bool>,
+    /// Bit 0 of `MSR_POWER_CTL` (`0x1FC`): `Some(true)` means BD-PROCHOT is disabled.
+    pub disabled: Option<bool>,
+    /// True when the installed signed PawnIO `IntelMSR` module allows `0x1FC` read/write.
+    pub supported: bool,
+    pub note: String,
+}
+
+/// Persisted startup policy for disabling Intel BD-PROCHOT via the elevated service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BdProchotConfig {
+    pub auto_disable_at_startup: bool,
+}
+
+impl BdProchotConfig {
+    fn program_data_path() -> Option<PathBuf> {
+        let pd = std::env::var("ProgramData").ok()?;
+        Some(PathBuf::from(pd).join("HousecatTaskMan").join("bd-prochot.json"))
+    }
+
+    fn local_data_path() -> Option<PathBuf> {
+        let local = std::env::var("LOCALAPPDATA").ok()?;
+        Some(PathBuf::from(local).join("HousecatTaskMan").join("bd-prochot.json"))
+    }
+
+    pub fn load() -> Self {
+        for path in [Self::program_data_path(), Self::local_data_path()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(cfg) = serde_json::from_slice::<Self>(&bytes)
+            {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        // Try ProgramData first so the LocalSystem service reads it across restarts;
+        // also fall back to LOCALAPPDATA if the caller is not elevated.
+        let mut saved = false;
+        let mut last_err = String::new();
+        for path in [Self::program_data_path(), Self::local_data_path()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&path, &json) {
+                Ok(()) => saved = true,
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if saved { Ok(()) } else { Err(last_err) }
+    }
+
+    /// One-shot helper for the GUI to toggle BD-PROCHOT immediately via PawnIO.
+    pub fn apply_now(disable: bool) -> Result<HardwareReport, String> {
+        let mut reader = HardwareReader::new(true);
+        let _ = reader.sample()?;
+        reader.set_bd_prochot(disable)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HardwareReport {
     pub provider: String,
@@ -75,6 +152,8 @@ pub struct HardwareReport {
     pub notice: String,
     #[serde(default)]
     pub cooling: Vec<(String, String)>,
+    #[serde(default)]
+    pub bd_prochot: Option<BdProchotStatus>,
 }
 
 impl HardwareReport {
@@ -388,6 +467,23 @@ impl HardwareReader {
             Duration::from_secs(4),
         )?;
         Ok(())
+    }
+
+    /// Toggles Intel BD-PROCHOT (Bit 0 of `MSR_POWER_CTL` `0x1FC`) via PawnIO.
+    pub fn set_bd_prochot(&mut self, disable: bool) -> Result<HardwareReport, String> {
+        let bridge = self
+            .bridge
+            .as_mut()
+            .ok_or("BD-PROCHOT control needs the hardware provider")?;
+        let reply = bridge.call(
+            serde_json::json!({"op":"set_bd_prochot","disable":disable}),
+            Duration::from_secs(6),
+        )?;
+        let mut report = reply
+            .report
+            .ok_or_else(|| "Provider omitted its report".to_owned())?;
+        report.validate();
+        Ok(report)
     }
 }
 

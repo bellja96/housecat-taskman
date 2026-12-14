@@ -6,7 +6,8 @@ namespace Wtm.Hardware;
 
 internal sealed record Reading(string Id, string Device, string Name, string Kind, float? Value);
 internal sealed record Channel(string Id, string Device, string Name, float MinPercent, float MaxPercent, bool Writable, string Reason);
-internal sealed record Report(string Provider, long SampledAtMs, List<Reading> Sensors, List<Channel> Channels, string Notice);
+internal sealed record BdProchot(bool IntelCpu, bool? ProchotActive, bool? ProchotLog, bool? Disabled, bool Supported, string Note);
+internal sealed record Report(string Provider, long SampledAtMs, List<Reading> Sensors, List<Channel> Channels, string Notice, BdProchot? BdProchot = null);
 
 internal static class Program
 {
@@ -27,10 +28,16 @@ internal static class Program
         bool pawnIo = admin && PawnIoInstalled();
         var computer = new Computer { IsCpuEnabled = true, IsGpuEnabled = true,
             IsMotherboardEnabled = admin, IsStorageEnabled = true, IsControllerEnabled = admin };
+        LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr = null;
         int exitCode = 0;
         try
         {
             computer.Open();
+            if (pawnIo && IsIntelCpu(computer))
+            {
+                try { intelMsr = new LibreHardwareMonitor.PawnIo.IntelMsr(); }
+                catch (Exception) { intelMsr = null; }
+            }
             using var watchdog = new Timer(_ => { lock (Gate) Leases.Expire(); }, null, 500, 500);
             while (await ReadLineBounded() is { } line)
             {
@@ -45,7 +52,12 @@ internal static class Program
                     {
                         switch (root.GetProperty("op").GetString())
                         {
-                            case "sample": report = Sample(computer, writable, admin, pawnIo); break;
+                            case "sample": report = Sample(computer, writable, admin, pawnIo, intelMsr); break;
+                            case "set_bd_prochot":
+                                bool disable = root.GetProperty("disable").GetBoolean();
+                                SetBdProchot(computer, admin, pawnIo, intelMsr, disable);
+                                report = Sample(computer, writable, admin, pawnIo, intelMsr);
+                                break;
                             case "restore_all":
                                 if (!Leases.RestoreAll()) throw new InvalidOperationException("Some fan defaults could not be restored");
                                 break;
@@ -86,6 +98,7 @@ internal static class Program
             lock (Gate)
             {
                 if (!Leases.RestoreOnExit()) exitCode = 1;
+                try { intelMsr?.Close(); } catch (Exception) { }
                 computer.Close();
             }
         }
@@ -133,7 +146,79 @@ internal static class Program
         return null;
     }
 
-    private static Report Sample(Computer computer, bool writable, bool admin, bool pawnIo)
+    private const uint MsrPowerCtl = 0x1FC;
+    private const uint MsrPerfLimitReasons = 0x64F;
+
+    private static bool IsIntelCpu(Computer computer)
+    {
+        foreach (var hw in computer.Hardware)
+        {
+            if (hw.HardwareType == HardwareType.Cpu &&
+                hw.Name.Contains("Intel", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static BdProchot ReadBdProchot(Computer computer, bool admin, bool pawnIo, LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr)
+    {
+        bool intel = IsIntelCpu(computer);
+        if (!intel)
+            return new(false, null, null, null, false, "");
+        if (!admin)
+            return new(true, null, null, null, false, "Administrator rights or the elevated Housecat TaskMan service are required to access Intel MSR registers.");
+        if (!pawnIo || intelMsr is null)
+            return new(true, null, null, null, false, "PawnIO driver is required to read and control Intel BD-PROCHOT.");
+
+        bool? prochotActive = null;
+        bool? prochotLog = null;
+        if (intelMsr.ReadMsr(MsrPerfLimitReasons, out ulong limitReasons))
+        {
+            prochotActive = (limitReasons & 1UL) != 0;
+            prochotLog = ((limitReasons >> 16) & 1UL) != 0;
+        }
+
+        if (intelMsr.ReadMsr(MsrPowerCtl, out ulong powerCtl))
+        {
+            bool disabled = (powerCtl & 1UL) == 0;
+            return new(true, prochotActive, prochotLog, disabled, true, "");
+        }
+
+        return new(
+            true,
+            prochotActive,
+            prochotLog,
+            null,
+            false,
+            "Live PROCHOT throttling telemetry is active via PawnIO. Writing MSR_POWER_CTL (0x1FC) awaits the signed upstream PawnIO IntelMSR module update and will activate automatically once available."
+        );
+    }
+
+    private static void SetBdProchot(Computer computer, bool admin, bool pawnIo, LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr, bool disable)
+    {
+        if (!IsIntelCpu(computer))
+            throw new InvalidOperationException("BD-PROCHOT control is only supported on Intel CPUs.");
+        if (!admin)
+            throw new InvalidOperationException("Administrator rights or the elevated Housecat TaskMan service are required.");
+        if (!pawnIo || intelMsr is null)
+            throw new InvalidOperationException("PawnIO driver is not installed or loaded.");
+        if (!intelMsr.ReadMsr(MsrPowerCtl, out ulong current))
+            throw new InvalidOperationException("Pending signed upstream PawnIO MSR_POWER_CTL (0x1FC) module update.");
+
+        ulong updated = disable ? (current & ~1UL) : (current | 1UL);
+        var pawnField = typeof(LibreHardwareMonitor.PawnIo.IntelMsr)
+            .GetField("_pawnIo", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        if (pawnField?.GetValue(intelMsr) is not LibreHardwareMonitor.PawnIo.PawnIo pio)
+            throw new InvalidOperationException("PawnIO module handle is unavailable.");
+
+        long[] input = [MsrPowerCtl, unchecked((long)updated)];
+        long[] output = new long[1];
+        int hr = pio.ExecuteHr("ioctl_write_msr", input, (uint)input.Length, output, 0, out _);
+        if (hr < 0)
+            throw new InvalidOperationException($"PawnIO rejected MSR_POWER_CTL (0x1FC) write (0x{hr:X8}); awaiting signed upstream module support.");
+    }
+
+    private static Report Sample(Computer computer, bool writable, bool admin, bool pawnIo, LibreHardwareMonitor.PawnIo.IntelMsr? intelMsr)
     {
         var readings = new List<Reading>(); var channels = new List<Channel>();
         var errors = new List<string>();
@@ -167,6 +252,7 @@ internal static class Program
         foreach (var hardware in computer.Hardware) Visit(hardware);
         string notice = Notice(admin, pawnIo);
         if (errors.Count != 0) notice = (notice + " " + string.Join("; ", errors.Take(5))).TrimStart();
-        return new("LibreHardwareMonitor 0.9.6", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), readings, channels, notice);
+        var bdProchot = ReadBdProchot(computer, admin, pawnIo, intelMsr);
+        return new("LibreHardwareMonitor 0.9.6", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), readings, channels, notice, bdProchot);
     }
 }

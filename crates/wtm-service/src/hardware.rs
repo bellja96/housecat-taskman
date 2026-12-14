@@ -320,6 +320,17 @@ impl HardwareHub {
                     controlling.store(!profiles.is_empty(), Ordering::Relaxed);
                     match reader.sample() {
                         Ok(mut snapshot) => {
+                            // If configured, keep Intel BD-PROCHOT disabled across service boot
+                            // and system sleep/resume cycles automatically via PawnIO.
+                            if wtm_core::hardware::BdProchotConfig::load().auto_disable_at_startup
+                                && snapshot
+                                    .bd_prochot
+                                    .as_ref()
+                                    .is_some_and(|b| b.supported && b.disabled != Some(true))
+                                && let Ok(updated) = reader.set_bd_prochot(true)
+                            {
+                                snapshot = updated;
+                            }
                             let authorized_revision = revoke_if_needed(&mut reader, &mut profiles, &mut applied);
                             let now = unix_ms();
                             let mut states = Vec::new();
