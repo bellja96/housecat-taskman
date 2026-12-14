@@ -384,7 +384,7 @@ fn msiexec_args(msi_path: &Path) -> Result<String, String> {
     if path.is_empty() || path.contains('"') || path.chars().any(char::is_control) {
         return Err("invalid installer path".into());
     }
-    Ok(format!("/i \"{path}\" /passive /norestart"))
+    Ok(format!("/i \"{path}\" /passive /norestart RELAUNCH_APP=1"))
 }
 
 /// A command that runs `script` as administrator (Windows asks) and gives

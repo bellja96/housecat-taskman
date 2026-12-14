@@ -421,4 +421,326 @@ mod tests {
         assert!(findings.iter().any(|f| f.rule_id == "BASELINE-SYS-PATH"));
         assert!(findings.iter().any(|f| f.rule_id == "HEUR-TYPOSQUAT"));
     }
+
+    #[test]
+    fn collects_safe_parent_and_children_excluding_shell() {
+        let procs = vec![
+            proc(50, 4, "explorer.exe"),
+            proc(100, 50, "winword.exe"),
+            proc(200, 100, "powershell.exe"),
+            proc(300, 200, "whoami.exe"),
+        ];
+        // Target is powershell (200): should include winword (100) + powershell (200) + whoami (300),
+        // NOT explorer.exe (50).
+        let pids = collect_tree_pids_to_hold(&procs, 200);
+        assert!(pids.contains(&100));
+        assert!(pids.contains(&200));
+        assert!(pids.contains(&300));
+        assert!(!pids.contains(&50));
+    }
+
+    #[test]
+    fn heuristic_log_prunes_entries_older_than_24_hours() {
+        let mut log = HeuristicLog::default();
+        let now = now_unix();
+        log.entries.push(HeuristicLogEntry {
+            id: "old".into(),
+            detected_at_unix: now.saturating_sub(90_000),
+            rule_id: "R1".into(),
+            category: "LOLBAS".into(),
+            severity: Severity::High,
+            pid: 10,
+            name: "old.exe".into(),
+            path: String::new(),
+            execution_chain: String::new(),
+            explanation: String::new(),
+            held_pids: Vec::new(),
+            status: "Blocked".into(),
+        });
+        log.entries.push(HeuristicLogEntry {
+            id: "recent".into(),
+            detected_at_unix: now.saturating_sub(60),
+            rule_id: "R2".into(),
+            category: "LOLBAS".into(),
+            severity: Severity::High,
+            pid: 20,
+            name: "recent.exe".into(),
+            path: String::new(),
+            execution_chain: String::new(),
+            explanation: String::new(),
+            held_pids: vec![20],
+            status: "Halted (Awaiting Decision)".into(),
+        });
+        log.prune_older_than_24h(now);
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].id, "recent");
+    }
+}
+
+const LOG_RETENTION_SECS: u64 = 24 * 3600;
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// One behavioral detection recorded in the rolling 24-hour Threat Heuristics log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeuristicLogEntry {
+    pub id: String,
+    pub detected_at_unix: u64,
+    pub rule_id: String,
+    pub category: String,
+    pub severity: Severity,
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub execution_chain: String,
+    pub explanation: String,
+    pub held_pids: Vec<u32>,
+    pub status: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct HeuristicLog {
+    pub entries: Vec<HeuristicLogEntry>,
+}
+
+impl HeuristicLog {
+    fn path() -> Option<std::path::PathBuf> {
+        let local = std::env::var("LOCALAPPDATA").ok()?;
+        Some(
+            std::path::PathBuf::from(local)
+                .join("HousecatTaskMan")
+                .join("heuristic-log.json"),
+        )
+    }
+
+    pub fn load() -> Self {
+        let mut log: Self = Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        log.prune_older_than_24h(now_unix());
+        log
+    }
+
+    pub fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(p, json);
+        }
+    }
+
+    pub fn prune_older_than_24h(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(LOG_RETENTION_SECS);
+        self.entries.retain(|e| e.detected_at_unix >= cutoff);
+    }
+
+    pub fn record(&mut self, entry: HeuristicLogEntry) {
+        let now = now_unix();
+        self.prune_older_than_24h(now);
+        self.entries.insert(0, entry);
+        if self.entries.len() > 500 {
+            self.entries.truncate(500);
+        }
+        self.save();
+    }
+
+    pub fn update_status(&mut self, id: &str, status: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.status = status.to_owned();
+            self.save();
+        }
+    }
+}
+
+/// Persisted user exceptions for Threat Heuristics (`Allow & Add Exception`).
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct HeuristicExceptions {
+    /// Pairs of `(rule_id, lowercase process path or name)`.
+    pub entries: Vec<(String, String)>,
+}
+
+impl HeuristicExceptions {
+    fn path() -> Option<std::path::PathBuf> {
+        let local = std::env::var("LOCALAPPDATA").ok()?;
+        Some(
+            std::path::PathBuf::from(local)
+                .join("HousecatTaskMan")
+                .join("heuristic-exceptions.json"),
+        )
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(p, json);
+        }
+    }
+
+    fn key_for(finding: &HeuristicFinding) -> String {
+        if !finding.path.is_empty() {
+            finding.path.to_ascii_lowercase()
+        } else {
+            finding.name.to_ascii_lowercase()
+        }
+    }
+
+    pub fn is_excepted(&self, finding: &HeuristicFinding) -> bool {
+        let k = Self::key_for(finding);
+        self.entries
+            .iter()
+            .any(|(r, p)| r.eq_ignore_ascii_case(&finding.rule_id) && *p == k)
+    }
+
+    pub fn add(&mut self, rule_id: &str, path_or_name: &str) {
+        let k = path_or_name.trim().to_ascii_lowercase();
+        if k.is_empty() {
+            return;
+        }
+        if !self
+            .entries
+            .iter()
+            .any(|(r, p)| r.eq_ignore_ascii_case(rule_id) && *p == k)
+        {
+            self.entries.push((rule_id.to_owned(), k));
+            self.save();
+        }
+    }
+
+    pub fn remove(&mut self, rule_id: &str, path_or_name: &str) {
+        let k = path_or_name.trim().to_ascii_lowercase();
+        self.entries
+            .retain(|(r, p)| !(r.eq_ignore_ascii_case(rule_id) && *p == k));
+        self.save();
+    }
+}
+
+/// Core Windows shell and OS processes that must never be suspended as a parent.
+fn is_protected_system_parent(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "system"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "dwm.exe"
+            | "explorer.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "housecat-taskman.exe"
+            | "hck-service.exe"
+            | "hck.exe"
+    )
+}
+
+/// Collects `target_pid`, its non-system parent PID, and all non-system
+/// descendant child PIDs so a HIGH/CRITICAL behavioral detection can be
+/// halted in memory safely without freezing Windows or Explorer.
+pub fn collect_tree_pids_to_hold(processes: &[ProcessInfo], target_pid: u32) -> Vec<u32> {
+    let own_pid = std::process::id();
+    let by_pid: HashMap<u32, &ProcessInfo> = processes.iter().map(|p| (p.pid, p)).collect();
+    let mut result = Vec::new();
+    let push_safe = |pid: u32, out: &mut Vec<u32>| -> bool {
+        if pid <= 4 || pid == own_pid || out.contains(&pid) {
+            return false;
+        }
+        if let Some(p) = by_pid.get(&pid)
+            && is_protected_system_parent(&p.name)
+        {
+            return false;
+        }
+        out.push(pid);
+        true
+    };
+
+    if let Some(target) = by_pid.get(&target_pid) {
+        // Include immediate parent if it is not a protected OS/shell process.
+        if target.parent_pid > 4 {
+            push_safe(target.parent_pid, &mut result);
+        }
+        push_safe(target_pid, &mut result);
+    } else if target_pid > 4 && target_pid != own_pid {
+        result.push(target_pid);
+    }
+
+    // BFS for all descendant children of target_pid.
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(target_pid);
+    while let Some(parent) = queue.pop_front() {
+        for p in processes {
+            if p.parent_pid == parent && p.pid != parent && push_safe(p.pid, &mut result) {
+                queue.push_back(p.pid);
+            }
+        }
+    }
+    result
+}
+
+/// Suspends every non-critical PID in `pids` in memory and returns those that
+/// were successfully halted.
+pub fn suspend_pids(pids: &[u32]) -> Vec<u32> {
+    use wtm_sys::control::{Access, ProcessHandle};
+    let mut suspended = Vec::new();
+    for &pid in pids {
+        if let Ok(h) = ProcessHandle::open(pid, Access::SUSPEND_RESUME | Access::QUERY) {
+            if h.is_critical().unwrap_or(false) {
+                continue;
+            }
+            if h.suspend().is_ok() {
+                suspended.push(pid);
+            }
+        }
+    }
+    suspended
+}
+
+/// Resumes previously halted PIDs (`Allow Once` / `Allow & Add Exception`).
+pub fn resume_pids(pids: &[u32]) -> usize {
+    use wtm_sys::control::{Access, ProcessHandle};
+    let mut resumed = 0;
+    for &pid in pids {
+        if let Ok(h) = ProcessHandle::open(pid, Access::SUSPEND_RESUME)
+            && h.resume().is_ok()
+        {
+            resumed += 1;
+        }
+    }
+    resumed
+}
+
+/// Terminates previously halted PIDs (`Block`).
+pub fn terminate_pids(pids: &[u32]) -> usize {
+    use wtm_sys::control::{Access, ProcessHandle};
+    let mut terminated = 0;
+    for &pid in pids {
+        if let Ok(h) = ProcessHandle::open(pid, Access::TERMINATE | Access::QUERY) {
+            if h.is_critical().unwrap_or(false) {
+                continue;
+            }
+            if h.terminate(1).is_ok() {
+                terminated += 1;
+            }
+        }
+    }
+    terminated
 }

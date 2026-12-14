@@ -199,6 +199,8 @@ fn main() -> eframe::Result {
         } else {
             None
         };
+    // Always verify and register automatic sign-in startup on launch.
+    let _ = wtm_core::gui_startup::ensure_autostart_registered();
     harden();
     eframe::run_native(
         "Housecat TaskMan",

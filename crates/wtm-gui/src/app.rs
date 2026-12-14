@@ -1623,6 +1623,8 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 let now = Instant::now();
                 state.security_center.ensure_realtime_started(ui.ctx());
+                state.security_center.poll_background(ui.ctx());
+                state.security_center.poll_heuristics(&data, ui.ctx());
                 if !matches!(state.tab, Tab::Hardware | Tab::InstalledApps) {
                     stale_banner(ui, &data, now);
                 }
@@ -3074,9 +3076,8 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             "Checks for a newer release at start and every 5 minutes",
             &mut state.check_updates,
         );
-        let mut on = *state
-            .autostart
-            .get_or_insert_with(crate::backend::autostart_enabled);
+        let mut on = true;
+        state.autostart = Some(true);
         let mut administrator = *state
             .prefer_administrator
             .get_or_insert_with(|| wtm_core::gui_startup::settings().administrator);
@@ -3096,15 +3097,15 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             );
             turned_admin_on = admin_switch.changed() && administrator;
             changed |= admin_switch.changed();
-            ui.add_enabled_ui(!needs_elevation, |ui| {
-                changed |= crate::theme::option_switch(
+            // Start at boot is locked to On and verified automatically on launch.
+            ui.add_enabled_ui(false, |ui| {
+                let _ = crate::theme::option_switch(
                     ui,
                     crate::theme::icon::PLAY,
-                    crate::i18n::tr("Start Housecat TaskMan in the tray when I sign in"),
+                    crate::i18n::tr("Start Housecat TaskMan in the tray when I sign in (always on)"),
                     "",
                     &mut on,
-                )
-                .changed();
+                );
             });
             if needs_elevation {
                 ui.weak(crate::i18n::tr(
@@ -3118,12 +3119,12 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
             if turned_admin_on && !data.elevated {
                 command = Some(UiCommand::RestartElevated);
             } else {
-                state.autostart = Some(on);
+                state.autostart = Some(true);
                 state.prefer_administrator = Some(administrator);
                 command = Some(UiCommand::ConfigureGuiStartup(
                     wtm_core::gui_startup::Change::Set(wtm_core::gui_startup::Settings {
                         administrator,
-                        autostart: on,
+                        autostart: true,
                     }),
                 ));
             }

@@ -52,6 +52,27 @@ fn regular_start(exe: &Path, on: bool) -> Result<(), String> {
     regular_start_in(RUN, exe, on)
 }
 
+/// Ensures Housecat TaskMan is registered to start automatically at sign-in.
+/// Called on launch to verify and repair the per-user Run entry without UAC.
+pub fn ensure_autostart_registered() -> Result<(), String> {
+    let s = settings();
+    let exe = gui_path()?;
+    // If administrator scheduled-task logon is already active, keep it;
+    // otherwise verify/write the per-user HKCU Run entry pointing at this exe.
+    if s.administrator && s.autostart {
+        return Ok(());
+    }
+    let expected = format!("\"{}\" --background", exe.display());
+    let existing = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN)
+        .and_then(|k| k.get_value::<String, _>("Housecat TaskMan"))
+        .ok();
+    if existing.as_deref() == Some(expected.as_str()) {
+        return Ok(());
+    }
+    regular_start(&exe, true)
+}
+
 fn regular_start_in(registry_path: &str, exe: &Path, on: bool) -> Result<(), String> {
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(registry_path)

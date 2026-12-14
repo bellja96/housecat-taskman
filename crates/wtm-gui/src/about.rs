@@ -93,6 +93,24 @@ pub fn about(
                 };
                 ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(size, size)));
                 ui.label(RichText::new("Housecat TaskMan").size(34.0).strong().color(ACCENT));
+                let mut hearts = egui::text::LayoutJob::default();
+                let font = egui::FontId::proportional(22.0);
+                hearts.append(
+                    "♥ ",
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), egui::Color32::from_rgb(56, 152, 255)),
+                );
+                hearts.append(
+                    "♥ ",
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), egui::Color32::from_rgb(168, 85, 247)),
+                );
+                hearts.append(
+                    "♥",
+                    0.0,
+                    egui::TextFormat::simple(font, egui::Color32::from_rgb(249, 115, 22)),
+                );
+                ui.label(hearts);
                 ui.label(
                     RichText::new(crate::i18n::tr(
                         "The Windows task manager that keeps your PC responsive",

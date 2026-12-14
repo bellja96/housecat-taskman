@@ -3335,6 +3335,27 @@ pub fn security_notification(title: &str, body: &str, quiet: bool) -> notify_rus
     n.finalize()
 }
 
+/// Interactive Windows 11 Notification Center alert with "Allow" and "Block"
+/// action buttons for HIGH/CRITICAL halted heuristic detections.
+pub fn security_action_notification(
+    title: &str,
+    body: &str,
+    quiet: bool,
+) -> notify_rust::Notification {
+    let mut n = notify_rust::Notification::new();
+    n.app_id(APP_ID)
+        .appname("Housecat TaskMan")
+        .summary(title)
+        .body(body)
+        .action("allow", "Allow")
+        .action("block", "Block")
+        .urgency(notify_rust::Urgency::Critical);
+    if quiet {
+        n.sound_name("none");
+    }
+    n.finalize()
+}
+
 /// The toast shown when Windows starts us instead of a blocked program.
 pub fn blocked_notification(name: &str) -> notify_rust::Notification {
     notify_rust::Notification::new()
@@ -3379,6 +3400,7 @@ pub fn register_app_id() {
 }
 
 /// Includes the privileged logon-task preference as well as the ordinary Run entry.
+#[allow(dead_code)]
 pub fn autostart_enabled() -> bool {
     wtm_core::gui_startup::settings().autostart
 }

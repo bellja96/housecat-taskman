@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use wtm_core::av::{AvScanReport, DaemonStatus, SignatureStatus};
-use wtm_core::heuristics::{HeuristicFinding, Severity};
+use wtm_core::heuristics::{
+    HeuristicExceptions, HeuristicFinding, HeuristicLog, HeuristicLogEntry, Severity,
+};
 use wtm_core::quarantine::{Exclusions, QuarantineItem, QuarantineVault};
 use wtm_core::realtime_av::{ProtectionEvent, RealtimeAvEngine, RealtimeConfig, RealtimeStats};
 use wtm_core::security::{AlertSeverity, PostureReport, PostureStatus, SecuritySettings};
@@ -24,11 +26,29 @@ use crate::theme::{ACCENT, BAD, GOOD, WARN};
 
 const HOURLY: Duration = Duration::from_secs(3600);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeuristicDecision {
+    AllowOnce,
+    AllowAndExclude,
+    Block,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingHeuristicHold {
+    pub id: String,
+    pub finding: HeuristicFinding,
+    pub held_pids: Vec<u32>,
+}
+
 enum WorkerEvent {
     FeedUpdated(Result<ThreatIntelFeed, String>),
     SignaturesUpdated(SignatureStatus),
     ScanFinished(AvScanReport),
     RealtimeAlert(ProtectionEvent),
+    HeuristicToastAction {
+        hold_id: String,
+        action: String,
+    },
     VtResult {
         key: String,
         result: Result<VtVerdict, String>,
@@ -66,6 +86,11 @@ pub struct SecurityCenterState {
     pub vt_results: HashMap<String, Result<VtVerdict, String>>,
     pub vt_pending: HashSet<String>,
     notified_alerts: HashSet<String>,
+    pub heuristic_log: HeuristicLog,
+    pub heuristic_exceptions: HeuristicExceptions,
+    pub pending_holds: Vec<PendingHeuristicHold>,
+    allowed_once: HashSet<String>,
+    last_heuristics_poll: Option<Instant>,
 
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -108,6 +133,11 @@ impl Default for SecurityCenterState {
             vt_results: HashMap::new(),
             vt_pending: HashSet::new(),
             notified_alerts: HashSet::new(),
+            heuristic_log: HeuristicLog::load(),
+            heuristic_exceptions: HeuristicExceptions::load(),
+            pending_holds: Vec::new(),
+            allowed_once: HashSet::new(),
+            last_heuristics_poll: None,
             tx,
             rx,
         }
@@ -207,6 +237,11 @@ impl SecurityCenterState {
                         ),
                     ));
                 }
+                WorkerEvent::HeuristicToastAction { hold_id, action } => match action.as_str() {
+                    "allow" => self.resolve_heuristic_hold(&hold_id, HeuristicDecision::AllowOnce),
+                    "block" => self.resolve_heuristic_hold(&hold_id, HeuristicDecision::Block),
+                    _ => {}
+                },
                 WorkerEvent::VtResult { key, result } => {
                     self.vt_pending.remove(&key);
                     self.vt_results.insert(key, result);
@@ -302,32 +337,188 @@ impl SecurityCenterState {
         });
     }
 
-    fn maybe_notify_finding(&mut self, finding: &HeuristicFinding) {
-        let should_alert = match self.settings.notification_severity {
-            AlertSeverity::Off => false,
-            AlertSeverity::Critical => finding.severity == Severity::Critical,
-            AlertSeverity::High => finding.severity >= Severity::High,
-            AlertSeverity::All => true,
+    /// Continuously evaluates process heuristics (~1 Hz), logs all detections
+    /// into the rolling 24-hour log, notifies the user, and halts HIGH/CRITICAL
+    /// parent+child process trees in memory until the user chooses Allow/Block.
+    pub fn poll_heuristics(&mut self, data: &Data, ctx: &egui::Context) {
+        if self
+            .last_heuristics_poll
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_heuristics_poll = Some(Instant::now());
+        let Some(snap) = data.snapshot.as_ref() else {
+            return;
         };
-        if !should_alert {
-            return;
-        }
-        let key = format!("{}:{}", finding.rule_id, finding.pid);
-        if !self.notified_alerts.insert(key) {
-            return;
-        }
-        crate::backend::register_app_id();
-        let title = format!(
-            "Security Alert ({}): {}",
-            finding.severity.label(),
-            finding.name
+        let findings = wtm_core::heuristics::analyze_processes(
+            &snap.processes,
+            &data.image_paths,
+            &data.command_lines,
         );
-        let _ = crate::backend::security_notification(
-            &title,
-            &finding.explanation,
-            self.settings.quiet_notifications,
-        )
-        .show();
+        for f in findings {
+            if self.heuristic_exceptions.is_excepted(&f) {
+                continue;
+            }
+            let key = format!("{}:{}", f.rule_id, f.pid);
+            if self.allowed_once.contains(&key) || !self.notified_alerts.insert(key.clone()) {
+                continue;
+            }
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let hold_id = format!("{now}-{}-{}", f.pid, f.rule_id);
+            let chain_text = f.execution_chain.join(" → ");
+
+            if f.severity >= Severity::High {
+                let to_hold =
+                    wtm_core::heuristics::collect_tree_pids_to_hold(&snap.processes, f.pid);
+                let held = wtm_core::heuristics::suspend_pids(&to_hold);
+
+                self.heuristic_log.record(HeuristicLogEntry {
+                    id: hold_id.clone(),
+                    detected_at_unix: now,
+                    rule_id: f.rule_id.clone(),
+                    category: f.category.clone(),
+                    severity: f.severity,
+                    pid: f.pid,
+                    name: f.name.clone(),
+                    path: f.path.clone(),
+                    execution_chain: chain_text.clone(),
+                    explanation: f.explanation.clone(),
+                    held_pids: held.clone(),
+                    status: if held.is_empty() {
+                        "Detected (Process Exited)".into()
+                    } else {
+                        format!("Halted ({} PIDs suspended)", held.len())
+                    },
+                });
+
+                if !held.is_empty() {
+                    self.pending_holds.push(PendingHeuristicHold {
+                        id: hold_id.clone(),
+                        finding: f.clone(),
+                        held_pids: held.clone(),
+                    });
+                }
+
+                // Fire interactive Windows 11 notification with Allow / Block buttons
+                crate::backend::register_app_id();
+                let title = format!(
+                    "Threat Halted ({}): {}",
+                    f.severity.label(),
+                    f.name
+                );
+                let body = format!(
+                    "{} (PID {} · {} process(es) halted in memory)\nChoose Allow or Block.",
+                    f.explanation,
+                    f.pid,
+                    held.len().max(1)
+                );
+                let notif = crate::backend::security_action_notification(
+                    &title,
+                    &body,
+                    self.settings.quiet_notifications,
+                );
+                let tx = self.tx.clone();
+                let ctx_clone = ctx.clone();
+                let id_for_thread = hold_id;
+                std::thread::spawn(move || {
+                    if let Ok(handle) = notif.show() {
+                        handle.wait_for_action(|action| {
+                            if matches!(action, "allow" | "block") {
+                                let _ = tx.send(WorkerEvent::HeuristicToastAction {
+                                    hold_id: id_for_thread.clone(),
+                                    action: action.to_owned(),
+                                });
+                                ctx_clone.request_repaint();
+                            }
+                        });
+                    }
+                });
+            } else {
+                self.heuristic_log.record(HeuristicLogEntry {
+                    id: hold_id,
+                    detected_at_unix: now,
+                    rule_id: f.rule_id.clone(),
+                    category: f.category.clone(),
+                    severity: f.severity,
+                    pid: f.pid,
+                    name: f.name.clone(),
+                    path: f.path.clone(),
+                    execution_chain: chain_text,
+                    explanation: f.explanation.clone(),
+                    held_pids: Vec::new(),
+                    status: "Notified".into(),
+                });
+                crate::backend::register_app_id();
+                let title = format!(
+                    "Behavioral Detection ({}): {}",
+                    f.severity.label(),
+                    f.name
+                );
+                let _ = crate::backend::security_notification(
+                    &title,
+                    &f.explanation,
+                    self.settings.quiet_notifications,
+                )
+                .show();
+            }
+        }
+    }
+
+    pub fn resolve_heuristic_hold(&mut self, hold_id: &str, decision: HeuristicDecision) {
+        let Some(pos) = self.pending_holds.iter().position(|h| h.id == hold_id) else {
+            return;
+        };
+        let hold = self.pending_holds.remove(pos);
+        let key = format!("{}:{}", hold.finding.rule_id, hold.finding.pid);
+        match decision {
+            HeuristicDecision::AllowOnce => {
+                let n = wtm_core::heuristics::resume_pids(&hold.held_pids);
+                self.allowed_once.insert(key);
+                self.heuristic_log
+                    .update_status(&hold.id, &format!("Allowed Once ({n} resumed)"));
+                self.status_notice = Some((
+                    GOOD,
+                    format!("Allowed {} once ({n} process(es) resumed).", hold.finding.name),
+                ));
+            }
+            HeuristicDecision::AllowAndExclude => {
+                let n = wtm_core::heuristics::resume_pids(&hold.held_pids);
+                let target = if !hold.finding.path.is_empty() {
+                    hold.finding.path.as_str()
+                } else {
+                    hold.finding.name.as_str()
+                };
+                self.heuristic_exceptions.add(&hold.finding.rule_id, target);
+                self.allowed_once.insert(key);
+                self.heuristic_log.update_status(
+                    &hold.id,
+                    &format!("Allowed & Exception Added ({n} resumed)"),
+                );
+                self.status_notice = Some((
+                    GOOD,
+                    format!(
+                        "Allowed {} and added exception for {}.",
+                        hold.finding.name, hold.finding.rule_id
+                    ),
+                ));
+            }
+            HeuristicDecision::Block => {
+                let n = wtm_core::heuristics::terminate_pids(&hold.held_pids);
+                self.heuristic_log
+                    .update_status(&hold.id, &format!("Blocked ({n} terminated)"));
+                self.status_notice = Some((
+                    WARN,
+                    format!(
+                        "Blocked {} ({n} process(es) terminated).",
+                        hold.finding.name
+                    ),
+                ));
+            }
+        }
     }
 
     fn persist_settings(&mut self) {
@@ -1522,7 +1713,32 @@ pub fn show_security_updates(
                 if let Some(dir) = wtm_core::av::signatures_dir().map(|d| d.join("yara")) {
                     ui.weak(format!("Rules folder: {}", dir.display()));
                 }
-                ui.weak("Includes built-in high-signal rules plus community YARA malware script signatures updated automatically every hour.");
+                ui.weak("Subscribes to 8 curated, low-false-positive Nextron Signature-Base feeds updated automatically every hour.");
+                if !state.sig_status.yara_feeds.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Grid::new("yara_feeds_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Feed");
+                            ui.strong("Category");
+                            ui.strong("Rules");
+                            ui.strong("Status");
+                            ui.end_row();
+                            for feed in &state.sig_status.yara_feeds {
+                                ui.label(&feed.label);
+                                ui.weak(&feed.category);
+                                ui.monospace(feed.rule_count.to_string());
+                                status_badge(
+                                    ui,
+                                    if feed.downloaded { "Synced" } else { "Pending" },
+                                    if feed.downloaded { GOOD } else { WARN },
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
             });
 
             ui.add_space(6.0);
@@ -1578,10 +1794,11 @@ pub fn show_threat_heuristics(
     cmds: &mut Vec<UiCommand>,
 ) {
     state.poll_background(ui.ctx());
+    state.poll_heuristics(data, ui.ctx());
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
 
-    let findings = data
+    let findings: Vec<HeuristicFinding> = data
         .snapshot
         .as_ref()
         .map(|snap| {
@@ -1590,97 +1807,261 @@ pub fn show_threat_heuristics(
                 &data.image_paths,
                 &data.command_lines,
             )
+            .into_iter()
+            .filter(|f| !state.heuristic_exceptions.is_excepted(f))
+            .collect()
         })
         .unwrap_or_default();
 
-    for f in &findings {
-        state.maybe_notify_finding(f);
-    }
-
-    crate::theme::card(ui, "Execution-Chain & Process-Tree Heuristics (LOLBAS / Sigma / Known-Safe)", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.heuristics_filter)
-                    .hint_text("Filter by process, rule, chain, or command line…")
-                    .desired_width(300.0),
-            );
-            status_badge(
-                ui,
-                &format!("{} active behavioral findings", findings.len()),
-                if findings.is_empty() { GOOD } else { WARN },
-            );
-        });
-        ui.add_space(6.0);
-
-        let filter = state.heuristics_filter.trim().to_ascii_lowercase();
-        let vt_on = state.settings.virustotal_enabled();
-        let mut vt_request: Option<String> = None;
-
-        egui::ScrollArea::vertical()
-            .id_salt("heuristics_findings_scroll")
-            .show(ui, |ui| {
-                let mut shown = 0usize;
-                for f in &findings {
-                    let chain_text = f.execution_chain.join(" → ");
-                    if !filter.is_empty()
-                        && !f.name.to_ascii_lowercase().contains(&filter)
-                        && !f.rule_id.to_ascii_lowercase().contains(&filter)
-                        && !chain_text.to_ascii_lowercase().contains(&filter)
-                        && !f.cmdline.to_ascii_lowercase().contains(&filter)
-                    {
-                        continue;
-                    }
-                    shown += 1;
-                    crate::theme::panel(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            status_badge(ui, f.severity.label(), severity_color(f.severity));
-                            status_badge(ui, &f.category, ACCENT);
-                            ui.strong(format!("{} (PID {})", f.name, f.pid));
-                            ui.weak(&f.rule_id);
-                        });
-                        ui.label(&f.explanation);
-                        if !chain_text.is_empty() {
-                            ui.weak(format!("Execution chain: {chain_text}"));
-                        }
-                        if !f.path.is_empty() {
-                            ui.monospace(&f.path);
-                        }
-                        if !f.cmdline.is_empty() {
-                            ui.weak(format!("Command line: {}", f.cmdline));
-                        }
-                        if vt_on && !f.path.is_empty() {
-                            ui.horizontal(|ui| {
-                                if let Some(res) = state.vt_results.get(&f.path) {
-                                    match res {
-                                        Ok(v) => {
-                                            let c = if v.malicious > 0 { BAD } else { GOOD };
-                                            status_badge(
-                                                ui,
-                                                &format!("VirusTotal: {}", v.summary()),
-                                                c,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            ui.weak(format!("VirusTotal: {e}"));
-                                        }
-                                    }
-                                } else if state.vt_pending.contains(&f.path) {
-                                    ui.weak("Checking VirusTotal hash…");
-                                } else if ui.small_button("Check SHA-256 on VirusTotal").clicked() {
-                                    vt_request = Some(f.path.clone());
+    egui::ScrollArea::vertical()
+        .id_salt("heuristics_page_scroll")
+        .show(ui, |ui| {
+            // 1. Halted HIGH/CRITICAL Process Trees Awaiting User Decision
+            if !state.pending_holds.is_empty() {
+                let mut decision_req: Option<(String, HeuristicDecision)> = None;
+                crate::theme::card(ui, "Halted Processes — Action Required", |ui| {
+                    ui.colored_label(
+                        crate::theme::text_color(ui, BAD),
+                        "HIGH / CRITICAL behavioral detections have been suspended in memory (parent & children) pending your decision:",
+                    );
+                    ui.add_space(6.0);
+                    for hold in &state.pending_holds {
+                        let pids_str: Vec<String> =
+                            hold.held_pids.iter().map(u32::to_string).collect();
+                        crate::theme::panel(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                status_badge(
+                                    ui,
+                                    hold.finding.severity.label(),
+                                    severity_color(hold.finding.severity),
+                                );
+                                ui.strong(format!(
+                                    "{} (PID {})",
+                                    hold.finding.name, hold.finding.pid
+                                ));
+                                ui.weak(format!(
+                                    "{} · Suspended PIDs: {}",
+                                    hold.finding.rule_id,
+                                    pids_str.join(", ")
+                                ));
+                            });
+                            ui.label(&hold.finding.explanation);
+                            if !hold.finding.execution_chain.is_empty() {
+                                ui.weak(format!(
+                                    "Execution chain: {}",
+                                    hold.finding.execution_chain.join(" → ")
+                                ));
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Allow Once").clicked() {
+                                    decision_req =
+                                        Some((hold.id.clone(), HeuristicDecision::AllowOnce));
+                                }
+                                if ui.button("Allow & Add Exception").clicked() {
+                                    decision_req = Some((
+                                        hold.id.clone(),
+                                        HeuristicDecision::AllowAndExclude,
+                                    ));
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new("Block (Terminate)")
+                                            .color(crate::theme::text_color(ui, BAD)),
+                                    )
+                                    .clicked()
+                                {
+                                    decision_req =
+                                        Some((hold.id.clone(), HeuristicDecision::Block));
                                 }
                             });
-                        }
-                    });
-                    ui.add_space(4.0);
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+                if let Some((id, dec)) = decision_req {
+                    state.resolve_heuristic_hold(&id, dec);
                 }
-                if shown == 0 {
-                    ui.weak("No suspicious process execution chains or LOLBAS/Sigma patterns detected right now.");
+                ui.add_space(6.0);
+            }
+
+            // 2. Live Execution-Chain & Process-Tree Heuristics
+            crate::theme::card(
+                ui,
+                "Live Execution-Chain & Process-Tree Heuristics (LOLBAS / Sigma / Known-Safe)",
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.heuristics_filter)
+                                .hint_text("Filter by process, rule, chain, or command line…")
+                                .desired_width(300.0),
+                        );
+                        status_badge(
+                            ui,
+                            &format!("{} active behavioral findings", findings.len()),
+                            if findings.is_empty() { GOOD } else { WARN },
+                        );
+                        status_badge(
+                            ui,
+                            &format!("{} halted in memory", state.pending_holds.len()),
+                            if state.pending_holds.is_empty() {
+                                GOOD
+                            } else {
+                                BAD
+                            },
+                        );
+                    });
+                    if let Some((color, msg)) = &state.status_notice {
+                        ui.add_space(4.0);
+                        ui.colored_label(crate::theme::text_color(ui, *color), msg);
+                    }
+                    ui.add_space(6.0);
+
+                    let filter = state.heuristics_filter.trim().to_ascii_lowercase();
+                    let vt_on = state.settings.virustotal_enabled();
+                    let mut vt_request: Option<String> = None;
+
+                    let mut shown = 0usize;
+                    for f in &findings {
+                        let chain_text = f.execution_chain.join(" → ");
+                        if !filter.is_empty()
+                            && !f.name.to_ascii_lowercase().contains(&filter)
+                            && !f.rule_id.to_ascii_lowercase().contains(&filter)
+                            && !chain_text.to_ascii_lowercase().contains(&filter)
+                            && !f.cmdline.to_ascii_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
+                        shown += 1;
+                        crate::theme::panel(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                status_badge(ui, f.severity.label(), severity_color(f.severity));
+                                status_badge(ui, &f.category, ACCENT);
+                                ui.strong(format!("{} (PID {})", f.name, f.pid));
+                                ui.weak(&f.rule_id);
+                            });
+                            ui.label(&f.explanation);
+                            if !chain_text.is_empty() {
+                                ui.weak(format!("Execution chain: {chain_text}"));
+                            }
+                            if !f.path.is_empty() {
+                                ui.monospace(&f.path);
+                            }
+                            if !f.cmdline.is_empty() {
+                                ui.weak(format!("Command line: {}", f.cmdline));
+                            }
+                            if vt_on && !f.path.is_empty() {
+                                ui.horizontal(|ui| {
+                                    if let Some(res) = state.vt_results.get(&f.path) {
+                                        match res {
+                                            Ok(v) => {
+                                                let c = if v.malicious > 0 { BAD } else { GOOD };
+                                                status_badge(
+                                                    ui,
+                                                    &format!("VirusTotal: {}", v.summary()),
+                                                    c,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                ui.weak(format!("VirusTotal: {e}"));
+                                            }
+                                        }
+                                    } else if state.vt_pending.contains(&f.path) {
+                                        ui.weak("Checking VirusTotal hash…");
+                                    } else if ui
+                                        .small_button("Check SHA-256 on VirusTotal")
+                                        .clicked()
+                                    {
+                                        vt_request = Some(f.path.clone());
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if shown == 0 {
+                        ui.weak("No suspicious process execution chains or LOLBAS/Sigma patterns detected right now.");
+                    }
+
+                    if let Some(path) = vt_request {
+                        state.start_vt_file_lookup(path, ui.ctx());
+                    }
+                },
+            );
+
+            ui.add_space(6.0);
+
+            // 3. Last 24 Hours Detections Log
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            state.heuristic_log.prune_older_than_24h(now);
+            crate::theme::card(ui, "Behavioral Detections — Last 24 Hours", |ui| {
+                status_badge(
+                    ui,
+                    &format!("{} detection(s) in last 24h", state.heuristic_log.entries.len()),
+                    if state.heuristic_log.entries.is_empty() {
+                        GOOD
+                    } else {
+                        WARN
+                    },
+                );
+                ui.add_space(4.0);
+                if state.heuristic_log.entries.is_empty() {
+                    ui.weak("No behavioral detections logged in the past 24 hours.");
+                } else {
+                    egui::Grid::new("heuristics_24h_log_grid")
+                        .num_columns(6)
+                        .striped(true)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("Age");
+                            ui.strong("Severity");
+                            ui.strong("Process");
+                            ui.strong("Rule");
+                            ui.strong("Status");
+                            ui.strong("Detail");
+                            ui.end_row();
+                            for entry in &state.heuristic_log.entries {
+                                let age_secs = now.saturating_sub(entry.detected_at_unix);
+                                let age_str = if age_secs < 60 {
+                                    format!("{age_secs}s ago")
+                                } else if age_secs < 3600 {
+                                    format!("{}m ago", age_secs / 60)
+                                } else {
+                                    format!("{}h ago", age_secs / 3600)
+                                };
+                                ui.weak(age_str);
+                                status_badge(
+                                    ui,
+                                    entry.severity.label(),
+                                    severity_color(entry.severity),
+                                );
+                                ui.label(format!("{} ({})", entry.name, entry.pid));
+                                ui.monospace(&entry.rule_id);
+                                ui.label(&entry.status);
+                                ui.weak(&entry.explanation);
+                                ui.end_row();
+                            }
+                        });
                 }
             });
 
-        if let Some(path) = vt_request {
-            state.start_vt_file_lookup(path, ui.ctx());
-        }
-    });
+            if !state.heuristic_exceptions.entries.is_empty() {
+                ui.add_space(6.0);
+                let mut rm_exc: Option<(String, String)> = None;
+                crate::theme::card(ui, "Behavioral Exceptions", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (rule, target) in &state.heuristic_exceptions.entries {
+                            if ui.small_button(format!("✕ {rule} :: {target}")).clicked() {
+                                rm_exc = Some((rule.clone(), target.clone()));
+                            }
+                        }
+                    });
+                });
+                if let Some((r, t)) = rm_exc {
+                    state.heuristic_exceptions.remove(&r, &t);
+                }
+            }
+        });
 }

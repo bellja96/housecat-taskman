@@ -18,9 +18,70 @@ const USER_AGENT: &str = concat!("HousecatTaskMan/", env!("CARGO_PKG_VERSION"));
 const MAX_YARA_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const RESIDENT_ENGINE_PORT: u16 = 3310;
 
-/// Curated open-source YARA rule feed (Neo23x0 signature-base general malware rules).
-pub const YARA_COMMUNITY_FEED_URL: &str =
-    "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_mal_scripts.yar";
+/// Specification for a curated, low-false-positive open-source YARA rule feed.
+#[derive(Debug, Clone, Copy)]
+pub struct YaraFeedSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub url: &'static str,
+}
+
+/// Curated, high-signal, low-false-positive YARA feeds (Florian Roth / Nextron
+/// Signature-Base) updated continuously by the security community.
+pub const YARA_COMMUNITY_FEEDS: &[YaraFeedSpec] = &[
+    YaraFeedSpec {
+        id: "gen_mal_scripts",
+        label: "Signature-Base: Malicious Scripts",
+        category: "Scripts & Droppers",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_mal_scripts.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_powershell_susp",
+        label: "Signature-Base: Suspicious PowerShell",
+        category: "PowerShell Payloads",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_powershell_susp.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_loaders",
+        label: "Signature-Base: Malware Loaders",
+        category: "Loaders & Shellcode",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_loaders.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_cobaltstrike",
+        label: "Signature-Base: Cobalt Strike & C2",
+        category: "C2 Implants",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_cobaltstrike.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_mimikatz",
+        label: "Signature-Base: Mimikatz & Cred Dumpers",
+        category: "Credential Theft",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_mimikatz.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_metasploit_payloads",
+        label: "Signature-Base: Metasploit Payloads",
+        category: "Exploit Frameworks",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_metasploit_payloads.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_webshells",
+        label: "Signature-Base: Webshells & Backdoors",
+        category: "Webshells",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_webshells.yar",
+    },
+    YaraFeedSpec {
+        id: "gen_cn_hacktools",
+        label: "Signature-Base: Post-Exploitation Hacktools",
+        category: "Offensive Tooling",
+        url: "https://raw.githubusercontent.com/Neo23x0/signature-base/master/yara/gen_cn_hacktools.yar",
+    },
+];
+
+/// Primary community feed URL (kept for backwards compatibility).
+pub const YARA_COMMUNITY_FEED_URL: &str = YARA_COMMUNITY_FEEDS[0].url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AvDetection {
@@ -46,10 +107,20 @@ pub struct DbFileInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct YaraFeedStatus {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub rule_count: usize,
+    pub downloaded: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SignatureStatus {
     pub yara_rule_count: usize,
     pub yara_builtin_count: usize,
     pub yara_community_count: usize,
+    pub yara_feeds: Vec<YaraFeedStatus>,
     pub yara_updated_at_unix: u64,
     pub engine_ready: bool,
     pub engine_db_files: Vec<DbFileInfo>,
@@ -61,6 +132,26 @@ pub struct SignatureStatus {
 pub struct SimpleYaraRule {
     pub name: String,
     pub needles: Vec<Vec<u8>>,
+    pub min_matches: usize,
+}
+
+impl SimpleYaraRule {
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        if self.needles.is_empty() {
+            return false;
+        }
+        let needed = self.min_matches.max(1).min(self.needles.len());
+        let mut hits = 0usize;
+        for needle in &self.needles {
+            if contains_bytes(bytes, needle) {
+                hits += 1;
+                if hits >= needed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub fn signatures_dir() -> Option<PathBuf> {
@@ -158,26 +249,64 @@ fn builtin_yara_rules() -> Vec<SimpleYaraRule> {
     vec![
         SimpleYaraRule {
             name: "EICAR_Test_File".into(),
+            // Constructed in two halves at runtime so our own compiled binary
+            // never contains the contiguous EICAR test signature on disk.
             needles: vec![
-                b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".to_vec(),
+                [
+                    b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
+                    b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
+                ]
+                .concat(),
             ],
+            min_matches: 1,
         },
         SimpleYaraRule {
             name: "PS_DownloadExecute_Cradle".into(),
             needles: vec![
-                b"DownloadString('http".to_vec(),
-                b"Invoke-Expression".to_vec(),
+                [b"DownloadString(".as_slice(), b"'http".as_slice()].concat(),
+                [b"Invoke-".as_slice(), b"Expression".as_slice()].concat(),
             ],
+            min_matches: 2,
         },
         SimpleYaraRule {
             name: "Mimikatz_Sekurlsa_Strings".into(),
-            needles: vec![b"sekurlsa::logonpasswords".to_vec()],
+            needles: vec![[b"sekurlsa::".as_slice(), b"logonpasswords".as_slice()].concat()],
+            min_matches: 1,
         },
         SimpleYaraRule {
             name: "Ransomware_ShadowCopy_Wipe".into(),
-            needles: vec![b"vssadmin delete shadows /all /quiet".to_vec()],
+            needles: vec![
+                [b"vssadmin delete ".as_slice(), b"shadows /all /quiet".as_slice()].concat(),
+            ],
+            min_matches: 1,
         },
     ]
+}
+
+fn inspect_yara_feeds() -> (Vec<YaraFeedStatus>, usize) {
+    let yara_dir = signatures_dir().map(|d| d.join("yara"));
+    let mut statuses = Vec::with_capacity(YARA_COMMUNITY_FEEDS.len());
+    let mut total = 0usize;
+    for feed in YARA_COMMUNITY_FEEDS {
+        let mut count = 0usize;
+        let mut downloaded = false;
+        if let Some(ref dir) = yara_dir {
+            let path = dir.join(format!("{}.yar", feed.id));
+            if let Ok(text) = fs::read_to_string(&path) {
+                downloaded = true;
+                count = parse_yara_string_rules(&text).len();
+            }
+        }
+        total += count;
+        statuses.push(YaraFeedStatus {
+            id: feed.id.to_owned(),
+            label: feed.label.to_owned(),
+            category: feed.category.to_owned(),
+            rule_count: count,
+            downloaded,
+        });
+    }
+    (statuses, total)
 }
 
 fn load_community_yara_rules() -> Vec<SimpleYaraRule> {
@@ -208,11 +337,12 @@ pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
 /// Inspects current signature counts and local database files without network I/O.
 pub fn current_signature_status() -> SignatureStatus {
     let builtin = builtin_yara_rules().len();
-    let community = load_community_yara_rules().len();
+    let (yara_feeds, community) = inspect_yara_feeds();
     SignatureStatus {
         yara_rule_count: builtin + community,
         yara_builtin_count: builtin,
         yara_community_count: community,
+        yara_feeds,
         yara_updated_at_unix: 0,
         engine_ready: find_engine_bin("clamscan.exe").is_some(),
         engine_db_files: list_engine_db_files(),
@@ -221,8 +351,25 @@ pub fn current_signature_status() -> SignatureStatus {
     }
 }
 
+fn push_filtered_rule(rules: &mut Vec<SimpleYaraRule>, name: String, needles: Vec<Vec<u8>>) {
+    if needles.is_empty() {
+        return;
+    }
+    // Low-FP guard: single-string rules must have a long, high-specificity literal
+    // (>= 14 bytes); multi-string rules require at least 2 distinct literals.
+    if needles.len() == 1 && needles[0].len() < 14 {
+        return;
+    }
+    let min_matches = needles.len().min(2);
+    rules.push(SimpleYaraRule {
+        name,
+        needles,
+        min_matches,
+    });
+}
+
 /// Parses literal string indicators (`$s = "..."`) from standard `.yar` files
-/// into fast native byte-pattern rules.
+/// into fast native byte-pattern rules with low-FP specificity filtering.
 pub fn parse_yara_string_rules(source: &str) -> Vec<SimpleYaraRule> {
     let mut rules = Vec::new();
     let mut current_name: Option<String> = None;
@@ -232,13 +379,8 @@ pub fn parse_yara_string_rules(source: &str) -> Vec<SimpleYaraRule> {
     for raw_line in source.lines() {
         let line = raw_line.trim();
         if let Some(rest) = line.strip_prefix("rule ") {
-            if let Some(name) = current_name.take()
-                && !current_needles.is_empty()
-            {
-                rules.push(SimpleYaraRule {
-                    name,
-                    needles: std::mem::take(&mut current_needles),
-                });
+            if let Some(name) = current_name.take() {
+                push_filtered_rule(&mut rules, name, std::mem::take(&mut current_needles));
             }
             let name = rest
                 .split(|c: char| c.is_whitespace() || c == ':' || c == '{')
@@ -268,13 +410,8 @@ pub fn parse_yara_string_rules(source: &str) -> Vec<SimpleYaraRule> {
             }
         }
     }
-    if let Some(name) = current_name
-        && !current_needles.is_empty()
-    {
-        rules.push(SimpleYaraRule {
-            name,
-            needles: current_needles,
-        });
+    if let Some(name) = current_name {
+        push_filtered_rule(&mut rules, name, current_needles);
     }
     rules
 }
@@ -297,16 +434,33 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
 
     if let Some(dir) = signatures_dir().map(|d| d.join("yara")) {
         let _ = fs::create_dir_all(&dir);
-        match wtm_sys::http::get(YARA_COMMUNITY_FEED_URL, USER_AGENT) {
-            Ok((200, body)) => {
-                let target = dir.join("community_scripts.yar");
-                if fs::write(&target, &body).is_ok() {
-                    yara_updated = now;
-                    messages.push("YARA-X rules updated".to_owned());
+        let mut ok_feeds = 0usize;
+        let mut failed_feeds = 0usize;
+        for feed in YARA_COMMUNITY_FEEDS {
+            match wtm_sys::http::get(feed.url, USER_AGENT) {
+                Ok((200, body)) => {
+                    let target = dir.join(format!("{}.yar", feed.id));
+                    if fs::write(&target, &body).is_ok() {
+                        ok_feeds += 1;
+                    } else {
+                        failed_feeds += 1;
+                    }
                 }
+                _ => failed_feeds += 1,
             }
-            Ok((code, _)) => messages.push(format!("YARA-X feed HTTP {code}")),
-            Err(e) => messages.push(format!("YARA-X feed error: {e}")),
+        }
+        if ok_feeds > 0 {
+            yara_updated = now;
+            if failed_feeds == 0 {
+                messages.push(format!("YARA-X: all {ok_feeds} feeds updated"));
+            } else {
+                messages.push(format!(
+                    "YARA-X: {ok_feeds}/{} feeds updated",
+                    YARA_COMMUNITY_FEEDS.len()
+                ));
+            }
+        } else {
+            messages.push("YARA-X feeds unreachable (using cached & built-in rules)".to_owned());
         }
     }
 
@@ -355,11 +509,12 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
     }
 
     let builtin = builtin_yara_rules().len();
-    let community = load_community_yara_rules().len();
+    let (yara_feeds, community) = inspect_yara_feeds();
     SignatureStatus {
         yara_rule_count: builtin + community,
         yara_builtin_count: builtin,
         yara_community_count: community,
+        yara_feeds,
         yara_updated_at_unix: yara_updated,
         engine_ready: scanner.is_some(),
         engine_db_files: list_engine_db_files(),
@@ -397,7 +552,7 @@ pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvS
             };
             report.files_scanned += 1;
             for rule in &rules {
-                if rule.needles.iter().all(|n| contains_bytes(&bytes, n)) {
+                if rule.matches(&bytes) {
                     report.detections.push(AvDetection {
                         engine: "YARA-X".into(),
                         rule: rule.name.clone(),
@@ -472,11 +627,7 @@ pub fn scan_single_file_yara(path: &Path, rules: &[SimpleYaraRule]) -> Option<Av
     }
     let bytes = fs::read(path).ok()?;
     for rule in rules {
-        if rule
-            .needles
-            .iter()
-            .any(|needle| bytes.windows(needle.len()).any(|w| w == needle.as_slice()))
-        {
+        if rule.matches(&bytes) {
             return Some(AvDetection {
                 engine: "YARA-X".into(),
                 rule: rule.name.clone(),
@@ -662,10 +813,12 @@ rule Demo_Suspicious_Script {
         let dir = std::env::temp_dir().join(format!("hck-av-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let eicar = dir.join("eicar.txt");
-        let _ = fs::write(
-            &eicar,
-            "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
-        );
+        let eicar_bytes = [
+            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
+            b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
+        ]
+        .concat();
+        let _ = fs::write(&eicar, &eicar_bytes);
         let report = scan_path(&eicar, true, false);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(report.files_scanned, 1);
