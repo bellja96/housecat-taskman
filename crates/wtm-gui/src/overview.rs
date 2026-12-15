@@ -1234,6 +1234,7 @@ pub fn overview(
     data: &Data,
     layout: &crate::overview_layout::Layout,
     security: &SecurityBanner,
+    basic_mode: bool,
 ) -> (Vec<UiCommand>, Vec<Intent>, SecurityBarAction) {
     let mut commands = Vec::new();
     let mut intents = Vec::new();
@@ -1371,6 +1372,9 @@ pub fn overview(
         }
         ui.add_space(6.0);
         sec_action = security_status_bar(ui, security);
+        if basic_mode {
+            return (commands, intents, sec_action);
+        }
         if let Some(rescue) = data.status.as_ref().and_then(|s| s.rescue_core.as_ref()) {
             ui.add_space(0.0);
             notice(ui, crate::theme::CPU, "⛨", &rescue_text(rescue));
@@ -1383,6 +1387,9 @@ pub fn overview(
         swarms(ui, data, &snap.processes, &swarm_list, &mut intents);
     } else {
         crate::theme::loading(ui, crate::i18n::tr("Waiting for monitoring data…"));
+        if basic_mode {
+            return (commands, intents, sec_action);
+        }
     }
     ui.add_space(0.0);
     let mut section = |ui: &mut Ui, card: Card| {

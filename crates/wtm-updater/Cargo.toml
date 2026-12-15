@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 eframe = { workspace = true, features = ["default_fonts", "glow"] }
+raw-window-handle = "0.6.2"
 wtm-core.workspace = true
 wtm-sys.workspace = true
 

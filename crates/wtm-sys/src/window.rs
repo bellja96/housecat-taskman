@@ -828,6 +828,24 @@ pub fn release_topmost(raw: isize) {
     }
 }
 
+/// Places `raw` at the bottom of the Z-order without moving, resizing, or
+/// activating it (used so background updaters stay behind fullscreen apps).
+pub fn send_to_back(raw: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::HWND_BOTTOM;
+    // SAFETY: see `bring_to_front`.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd(raw),
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 pub fn hide(raw: isize) {
     // SAFETY: see `bring_to_front`.
     unsafe {

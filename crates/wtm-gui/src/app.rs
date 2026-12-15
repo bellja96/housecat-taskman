@@ -49,6 +49,35 @@ enum Tab {
     SecurityUpdates,
 }
 
+impl Tab {
+    fn visible_in_basic(self) -> bool {
+        matches!(
+            self,
+            Self::Overview
+                | Self::Processes
+                | Self::Performance
+                | Self::Disks
+                | Self::Sensors
+                | Self::Hardware
+                | Self::SecurityOverview
+                | Self::VirusScanner
+                | Self::Startup
+                | Self::Services
+                | Self::Settings
+                | Self::About
+        )
+    }
+}
+
+/// Basic mode trims the sidebar and Overview page to essential monitoring and security.
+/// Advanced mode exposes all pages and full Overview cards.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum UiMode {
+    #[default]
+    Basic,
+    Advanced,
+}
+
 /// Navigation follows the task: observe, security, protect, inspect the system, configure.
 const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
     use crate::navigation::Icon as I;
@@ -434,6 +463,52 @@ fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
             if collapsed {
                 nav_toggle(ui, state, collapsed);
             }
+            ui.add_space(6.0);
+            if collapsed {
+                let is_adv = state.ui_mode == UiMode::Advanced;
+                if ui
+                    .add_sized(
+                        [28.0, 22.0],
+                        egui::Button::new(if is_adv { "A" } else { "B" }),
+                    )
+                    .on_hover_text(if is_adv {
+                        "Advanced mode (click for Basic)"
+                    } else {
+                        "Basic mode (click for Advanced)"
+                    })
+                    .clicked()
+                {
+                    state.ui_mode = if is_adv {
+                        UiMode::Basic
+                    } else {
+                        UiMode::Advanced
+                    };
+                    if state.ui_mode == UiMode::Basic && !state.tab.visible_in_basic() {
+                        state.tab = Tab::Overview;
+                    }
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .selectable_label(state.ui_mode == UiMode::Basic, "Basic")
+                        .on_hover_text("Streamlined sidebar and Overview")
+                        .clicked()
+                    {
+                        state.ui_mode = UiMode::Basic;
+                        if !state.tab.visible_in_basic() {
+                            state.tab = Tab::Overview;
+                        }
+                    }
+                    if ui
+                        .selectable_label(state.ui_mode == UiMode::Advanced, "Advanced")
+                        .on_hover_text("Show all sidebar items and Overview cards")
+                        .clicked()
+                    {
+                        state.ui_mode = UiMode::Advanced;
+                    }
+                });
+            }
         });
     if crate::navigation::row(
         ui,
@@ -447,12 +522,17 @@ fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
     {
         state.quick_navigation.show();
     }
+    let basic = state.ui_mode == UiMode::Basic;
     for (tab, icon, label) in &NAV {
+        if basic && !tab.visible_in_basic() {
+            continue;
+        }
         let group = match tab {
             Tab::Overview => Some(crate::i18n::tr("MONITOR")),
             Tab::SecurityOverview => Some("SECURITY"),
             Tab::Governor => Some(crate::i18n::tr("PROTECT")),
-            Tab::InstalledApps => Some(crate::i18n::tr("SYSTEM")),
+            Tab::InstalledApps if !basic => Some(crate::i18n::tr("SYSTEM")),
+            Tab::Startup if basic => Some(crate::i18n::tr("SYSTEM")),
             Tab::Settings => Some("HOUSECAT"),
             _ => None,
         };
@@ -594,6 +674,10 @@ struct UiState {
     notifications_calmed_v124: bool,
     /// One-time migration flag for v1.2.5 Apps default process view.
     process_apps_default_v125: bool,
+    /// One-time migration flag for v1.2.6 Overview startup default.
+    overview_default_v126: bool,
+    /// Basic vs Advanced UI view mode.
+    ui_mode: UiMode,
     tray_on_close: bool,
     #[cfg(test)]
     tray_available_for_test: bool,
@@ -756,6 +840,12 @@ struct Prefs {
     /// One-time migration flag so upgrades from <= v1.2.4 adopt the Apps process view once.
     #[serde(default)]
     process_apps_default_v125: bool,
+    /// One-time migration flag so upgrades from <= v1.2.5 open on Overview by default.
+    #[serde(default)]
+    overview_default_v126: bool,
+    /// Basic vs Advanced UI view mode.
+    #[serde(default)]
+    ui_mode: UiMode,
     tray_on_close: bool,
     check_updates: bool,
     /// A release the user chose to skip.
@@ -864,6 +954,8 @@ impl UiState {
             notifications: self.notifications,
             notifications_calmed_v124: self.notifications_calmed_v124,
             process_apps_default_v125: self.process_apps_default_v125,
+            overview_default_v126: self.overview_default_v126,
+            ui_mode: self.ui_mode,
             tray_on_close: self.tray_on_close,
             check_updates: self.check_updates,
             skip_version: self.skip_version.clone(),
@@ -895,6 +987,8 @@ impl UiState {
         }
         self.notifications_calmed_v124 = true;
         self.process_apps_default_v125 = true;
+        self.overview_default_v126 = true;
+        self.ui_mode = prefs.ui_mode;
         self.onboarding.seen_version = prefs.onboarding_version;
         self.numeric_tray = prefs.numeric_tray;
         self.experience.prefs = prefs.experience;
@@ -911,8 +1005,15 @@ impl UiState {
         self.performance.order = prefs.performance_order;
         self.performance.engines = prefs.performance_engines;
         self.language = prefs.language;
-        self.start_tab = prefs.start_tab.filter(|t| NAV.iter().any(|n| n.0 == *t));
-        self.tab = self.start_tab.unwrap_or(prefs.tab);
+        self.start_tab = if prefs.overview_default_v126 {
+            prefs.start_tab.filter(|t| NAV.iter().any(|n| n.0 == *t))
+        } else {
+            Some(Tab::Overview)
+        };
+        self.tab = self.start_tab.unwrap_or(Tab::Overview);
+        if self.ui_mode == UiMode::Basic && !self.tab.visible_in_basic() {
+            self.tab = Tab::Overview;
+        }
         self.nav_collapsed = prefs.nav_collapsed;
         let p = &mut self.processes;
         p.mode = if prefs.process_apps_default_v125 {
@@ -974,7 +1075,7 @@ impl Default for UiState {
             language: crate::i18n::Language::System,
             language_error: None,
             tab: Tab::Overview,
-            start_tab: None,
+            start_tab: Some(Tab::Overview),
             performance_focus: None,
             processes: ProcessView::default(),
             sensors: crate::sensors::SensorsView::default(),
@@ -1017,6 +1118,8 @@ impl Default for UiState {
             notifications: false,
             notifications_calmed_v124: true,
             process_apps_default_v125: true,
+            overview_default_v126: true,
+            ui_mode: UiMode::Basic,
             tray_on_close: true,
             #[cfg(test)]
             tray_available_for_test: false,
@@ -1913,6 +2016,7 @@ impl eframe::App for App {
                             &data,
                             &state.overview_layout,
                             &sec_banner,
+                            state.ui_mode == UiMode::Basic,
                         );
                         match sec_action {
                             crate::overview::SecurityBarAction::PauseAll => {
@@ -3056,6 +3160,39 @@ fn window_settings(ui: &mut Ui, state: &mut UiState, data: &Data) -> Option<UiCo
                 &mut state.tray_on_close,
             );
         });
+        crate::theme::option_labelled(
+            ui,
+            crate::theme::icon::VIEW,
+            "View mode",
+            "Basic shows essential pages and a streamlined Overview; Advanced shows everything.",
+            |ui, id| {
+                egui::ComboBox::from_id_salt("ui_view_mode")
+                    .width(220.0)
+                    .selected_text(match state.ui_mode {
+                        UiMode::Basic => "Basic",
+                        UiMode::Advanced => "Advanced",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(state.ui_mode == UiMode::Basic, "Basic")
+                            .clicked()
+                        {
+                            state.ui_mode = UiMode::Basic;
+                            if !state.tab.visible_in_basic() {
+                                state.tab = Tab::Overview;
+                            }
+                        }
+                        if ui
+                            .selectable_label(state.ui_mode == UiMode::Advanced, "Advanced")
+                            .clicked()
+                        {
+                            state.ui_mode = UiMode::Advanced;
+                        }
+                    })
+                    .response
+                    .labelled_by(id);
+            },
+        );
         crate::theme::option_labelled(
             ui,
             crate::theme::icon::VIEW,

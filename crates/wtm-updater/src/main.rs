@@ -74,14 +74,28 @@ struct UpdaterApp {
     state: Arc<Mutex<ProgressState>>,
     logo_tex: Option<egui::TextureHandle>,
     done_at: Option<Instant>,
+    hwnd: Option<isize>,
+    behind_fullscreen: bool,
+    pushed_back_once: bool,
 }
 
 impl UpdaterApp {
-    fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, args: Args, behind_fullscreen: bool) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_SURFACE;
         visuals.window_fill = BG_SURFACE;
         cc.egui_ctx.set_visuals(visuals);
+
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+        };
+        if behind_fullscreen && let Some(h) = hwnd {
+            wtm_sys::window::send_to_back(h);
+        }
 
         let state = Arc::new(Mutex::new(ProgressState::default()));
         let worker_state = Arc::clone(&state);
@@ -103,12 +117,21 @@ impl UpdaterApp {
             state,
             logo_tex,
             done_at: None,
+            hwnd,
+            behind_fullscreen,
+            pushed_back_once: false,
         }
     }
 }
 
 impl eframe::App for UpdaterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.behind_fullscreen && !self.pushed_back_once {
+            self.pushed_back_once = true;
+            if let Some(h) = self.hwnd {
+                wtm_sys::window::send_to_back(h);
+            }
+        }
         let ctx = ui.ctx().clone();
         let snap = self
             .state
@@ -452,25 +475,32 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
 
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
+    // Respect fullscreen / borderless-fullscreen foreground apps: never force
+    // always-on-top, and launch behind the fullscreen window without stealing focus.
+    let behind_fullscreen =
+        wtm_sys::window::foreground_fullscreen().is_some_and(|(_, fullscreen)| fullscreen);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("TaskCat Updater")
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_inner_size([460.0, 175.0])
+        .with_icon(Arc::new(egui::IconData {
+            rgba: logo::rgba(64),
+            width: 64,
+            height: 64,
+        }));
+    if behind_fullscreen {
+        viewport = viewport.with_active(false);
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         centered: true,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("TaskCat Updater")
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_resizable(false)
-            .with_inner_size([460.0, 175.0])
-            .with_icon(Arc::new(egui::IconData {
-                rgba: logo::rgba(64),
-                width: 64,
-                height: 64,
-            })),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "TaskCat Updater",
         options,
-        Box::new(move |cc| Ok(Box::new(UpdaterApp::new(cc, args)))),
+        Box::new(move |cc| Ok(Box::new(UpdaterApp::new(cc, args, behind_fullscreen)))),
     )
 }

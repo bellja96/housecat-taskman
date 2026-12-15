@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.6] - 2026-12-15
+
+### Added
+
+- **Basic & Advanced view modes**: Switch between **Basic** (streamlined 12-item sidebar and clean Overview showing only resource cards and the system/security status bars) and **Advanced** (full sidebar and all Overview cards) directly from the sidebar or Settings.
+- **Fullscreen-aware updater**: The TaskCat updater no longer forces itself always-on-top and launches cleanly behind fullscreen or borderless-fullscreen apps without interrupting games, while still firing the update notification.
+
+### Changed
+
+- **Overview default start page**: TaskCat now opens on **Overview** by default every time the window is opened (migrated automatically for existing installs).
+- **Recent highlights**: Includes **Network activity** dynamic green/red connection status bar, **Apps** default process view, calm security-only ephemeral notifications, Anti-Tamper Self-Defense with mutual watchdog, Real-Time Anti-Virus & Threat Heuristics, and PawnIO CPU/GPU package temperatures.
+
 ## [1.2.5] - 2026-12-15
 
 ### Security
