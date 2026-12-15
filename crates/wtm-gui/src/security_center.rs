@@ -1113,7 +1113,103 @@ pub fn show_packet_trace(
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
 
-    crate::theme::card(ui, "Tier 1 Kernel ETW Packet & Connection Trace", |ui| {
+    // Dynamic color status bar summarizing active connection security
+    {
+        let (bar_color, glyph, headline, detail, threat_count) = match &data.connections {
+            None => (
+                GOOD,
+                "✔",
+                "Network activity: Scanning active connections…",
+                "Checking live TCP/UDP connections against threat intelligence.".to_owned(),
+                0usize,
+            ),
+            Some(Err(e)) => (
+                BAD,
+                "!",
+                "Network activity: Attention required",
+                format!("Unable to inspect live connections ({e})."),
+                0usize,
+            ),
+            Some(Ok(conns)) => {
+                let total = conns.len();
+                let threats = if state.settings.abuse_ch_feed_enabled {
+                    conns
+                        .iter()
+                        .filter(|c| {
+                            c.remote
+                                .map(|r| r.ip().to_string())
+                                .as_deref()
+                                .and_then(|ip| state.threat_feed.check_ip(ip))
+                                .is_some()
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                if threats > 0 {
+                    (
+                        BAD,
+                        "!",
+                        "Network activity: Attention required",
+                        format!(
+                            "{threats} of {total} active connection(s) matched threat intelligence indicators — review and block below."
+                        ),
+                        threats,
+                    )
+                } else {
+                    (
+                        GOOD,
+                        "✔",
+                        "Network activity: All connections safe",
+                        format!(
+                            "{total} active connections checked — all recognised and clear of known threat indicators."
+                        ),
+                        0,
+                    )
+                }
+            }
+        };
+
+        egui::Frame::group(ui.style())
+            .fill(bar_color.gamma_multiply(0.14))
+            .stroke(egui::Stroke::new(1.0, bar_color.gamma_multiply(0.55)))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 11.0, bar_color);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        egui::FontId::proportional(14.0),
+                        Color32::WHITE,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(headline)
+                            .size(15.0)
+                            .strong()
+                            .color(crate::theme::text_color(ui, bar_color)),
+                    );
+                    ui.add_space(8.0);
+                    ui.weak(detail);
+                    if threat_count > 0 && !state.threats_only {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Show threats only").clicked() {
+                                state.threats_only = true;
+                            }
+                        });
+                    }
+                });
+            });
+    }
+    ui.add_space(6.0);
+
+    crate::theme::card(ui, "Network Activity — Live Connections & Threat Intel", |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.packet_filter)
@@ -2142,7 +2238,7 @@ pub fn show_security_updates(
                     }
                 });
                 ui.add_space(4.0);
-                ui.weak("Combines Feodo Tracker botnet C2 IPs and URLhaus malicious domains for local Packet Trace matching.");
+                ui.weak("Combines Feodo Tracker botnet C2 IPs and URLhaus malicious domains for local Network activity matching.");
             });
         });
 }

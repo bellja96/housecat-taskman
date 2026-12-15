@@ -906,7 +906,7 @@ impl Default for ProcessView {
     fn default() -> Self {
         Self {
             search: String::new(),
-            mode: ViewMode::List,
+            mode: ViewMode::Apps,
             expanded: HashSet::new(),
             sort: Col::Cpu,
             descending: true,

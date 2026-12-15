@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.5] - 2026-12-15
+
+### Security
+
+- **Network activity status bar**: Renamed Packet trace to **Network activity** and added a dynamic green/red status bar summarizing whether all active connections are recognised and safe or require attention.
+- **Anti-Tamper Self-Defense**: Added hardened DACL protection and a mutual-watchdog companion service (`HousecatWatchdog`) so security services stay active and automatically recover from tamper attempts.
+- **Real-Time Anti-Virus & Threat Heuristics**: Bundled the Housecat Security Engine with live on-access file/download shielding, Quarantine Vault, 8 curated YARA feeds, and HIGH/CRITICAL process-tree suspension with interactive Allow/Block alerts.
+- **Pause All Protection (1h)**: Added a one-click pause control on the Overview security bar that automatically resumes protection after 1 hour.
+
+### Added
+
+- **Automatic Background Updates**: TaskCat now checks for updates every 2 minutes and installs them seamlessly via a branded borderless updater without losing settings or re-opening the quick setup guide.
+- **CPU & GPU Package Temperatures**: Bundled the signed PawnIO driver to display live CPU and GPU package temperatures on Overview and Sensors & cooling, plus honest Intel BD-PROCHOT telemetry.
+
+### Changed
+
+- **Processes defaults to Apps view**: The Processes tab now opens in **Apps** mode by default (including for upgraded clients) for a familiar Task Manager experience.
+- **Calm, Security-Only Notifications**: Disabled routine high CPU/GPU overload popups by default so gaming and heavy workloads stay uninterrupted, and switched alerts to live ephemeral banners that never queue or clutter Windows Notification Center.
+- **TaskCat Branding**: Rebranded the interface to **TaskCat** with a cleaner Overview layout, aligned resource bars, and a revertable Taskbar right-click Task Manager replacement option.
+
 ## [Unreleased]
 
 ### Fixed

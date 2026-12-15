@@ -62,7 +62,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
         (Tab::History, I::History, "App history"),
         (Tab::Containers, I::Containers, "Containers"),
         (Tab::SecurityOverview, I::Shield, "Security overview"),
-        (Tab::PacketTrace, I::Network, "Packet trace"),
+        (Tab::PacketTrace, I::Network, "Network activity"),
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security updates"),
@@ -592,6 +592,8 @@ struct UiState {
     notifications: bool,
     /// One-time migration flag for v1.2.4 calm notification defaults.
     notifications_calmed_v124: bool,
+    /// One-time migration flag for v1.2.5 Apps default process view.
+    process_apps_default_v125: bool,
     tray_on_close: bool,
     #[cfg(test)]
     tray_available_for_test: bool,
@@ -751,6 +753,9 @@ struct Prefs {
     /// One-time migration flag so upgrades from <= v1.2.3 adopt calm defaults once.
     #[serde(default)]
     notifications_calmed_v124: bool,
+    /// One-time migration flag so upgrades from <= v1.2.4 adopt the Apps process view once.
+    #[serde(default)]
+    process_apps_default_v125: bool,
     tray_on_close: bool,
     check_updates: bool,
     /// A release the user chose to skip.
@@ -858,6 +863,7 @@ impl UiState {
             container_alerts: self.container_alerts,
             notifications: self.notifications,
             notifications_calmed_v124: self.notifications_calmed_v124,
+            process_apps_default_v125: self.process_apps_default_v125,
             tray_on_close: self.tray_on_close,
             check_updates: self.check_updates,
             skip_version: self.skip_version.clone(),
@@ -888,6 +894,7 @@ impl UiState {
             };
         }
         self.notifications_calmed_v124 = true;
+        self.process_apps_default_v125 = true;
         self.onboarding.seen_version = prefs.onboarding_version;
         self.numeric_tray = prefs.numeric_tray;
         self.experience.prefs = prefs.experience;
@@ -908,7 +915,11 @@ impl UiState {
         self.tab = self.start_tab.unwrap_or(prefs.tab);
         self.nav_collapsed = prefs.nav_collapsed;
         let p = &mut self.processes;
-        p.mode = prefs.process_mode;
+        p.mode = if prefs.process_apps_default_v125 {
+            prefs.process_mode
+        } else {
+            crate::processes::ViewMode::Apps
+        };
         p.sort = prefs.process_sort;
         p.descending = prefs.process_descending;
         p.visible = prefs.process_columns;
@@ -1005,6 +1016,7 @@ impl Default for UiState {
             container_alerts: Default::default(),
             notifications: false,
             notifications_calmed_v124: true,
+            process_apps_default_v125: true,
             tray_on_close: true,
             #[cfg(test)]
             tray_available_for_test: false,
