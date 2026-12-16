@@ -432,6 +432,371 @@ fn nav_toggle(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
     }
 }
 
+/// Custom integrated Dark Gray & Orange titlebar with drag, double-click
+/// maximize, live telemetry pills, quick jump, and native-style window controls.
+fn custom_titlebar(ui: &mut Ui, ctx: &egui::Context, data: &Data, state: &mut UiState) {
+    let dark = ui.visuals().dark_mode;
+    let bar_fill = if dark {
+        egui::Color32::from_rgb(30, 30, 33)
+    } else {
+        egui::Color32::WHITE
+    };
+    let bar_border = if dark {
+        egui::Color32::from_rgb(52, 52, 59)
+    } else {
+        egui::Color32::from_rgb(218, 222, 230)
+    };
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+    egui::Panel::top("custom_titlebar")
+        .exact_size(38.0)
+        .frame(
+            egui::Frame::new()
+                .fill(bar_fill)
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                }),
+        )
+        .show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            // Bottom hairline divider
+            ui.painter().line_segment(
+                [bar_rect.left_bottom(), bar_rect.right_bottom()],
+                egui::Stroke::new(1.0, bar_border),
+            );
+
+            // Titlebar drag & double-click maximize (excluding the right-side window buttons)
+            let drag_rect = egui::Rect::from_min_max(
+                bar_rect.min,
+                egui::pos2((bar_rect.right() - 130.0).max(bar_rect.left()), bar_rect.bottom()),
+            );
+            let drag_resp = ui.interact(
+                drag_rect,
+                egui::Id::new("custom_titlebar_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag_resp.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Left: TaskCat logo + title + version badge
+                let logo_id = egui::Id::unique("titlebar-logo-texture");
+                let logo = ui
+                    .data(|d| d.get_temp::<egui::TextureHandle>(logo_id))
+                    .unwrap_or_else(|| {
+                        let texture = ui.ctx().load_texture(
+                            "titlebar-logo",
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [32, 32],
+                                &crate::logo::rgba(32),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        ui.data_mut(|d| d.insert_temp(logo_id, texture.clone()));
+                        texture
+                    });
+                ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(20.0, 20.0)));
+                ui.label(RichText::new("TaskCat").size(14.0).strong());
+                egui::Frame::new()
+                    .fill(crate::theme::ACCENT.gamma_multiply(0.18))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .strong()
+                                .color(crate::theme::text_color(ui, crate::theme::ACCENT)),
+                        );
+                    });
+
+                ui.add_space(6.0);
+                // Quick jump pill (Ctrl+K)
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("⌕ Quick jump (Ctrl+K)").size(11.5).weak())
+                            .corner_radius(5.0),
+                    )
+                    .clicked()
+                {
+                    state.quick_navigation.show();
+                }
+
+                // Right side: window controls + live telemetry mini-pills
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                    // Close button (hides to tray)
+                    let close_btn = |ui: &mut Ui| {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(42.0, 38.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                egui::Color32::from_rgb(232, 17, 35),
+                            );
+                        }
+                        let fg = if resp.hovered() {
+                            egui::Color32::WHITE
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let c = rect.center();
+                        let s = egui::Stroke::new(1.3, fg);
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x - 4.5, c.y - 4.5), egui::pos2(c.x + 4.5, c.y + 4.5)],
+                            s,
+                        );
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x + 4.5, c.y - 4.5), egui::pos2(c.x - 4.5, c.y + 4.5)],
+                            s,
+                        );
+                        if resp.on_hover_text("Close to tray").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    };
+                    close_btn(ui);
+
+                    // Maximize / Restore button
+                    {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(42.0, 38.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                if dark {
+                                    egui::Color32::from_white_alpha(22)
+                                } else {
+                                    egui::Color32::from_black_alpha(18)
+                                },
+                            );
+                        }
+                        let c = rect.center();
+                        let stroke = egui::Stroke::new(1.2, ui.visuals().text_color());
+                        if is_maximized {
+                            let r1 = egui::Rect::from_center_size(
+                                egui::pos2(c.x - 1.5, c.y + 1.5),
+                                egui::vec2(8.0, 8.0),
+                            );
+                            let r2 = egui::Rect::from_center_size(
+                                egui::pos2(c.x + 1.5, c.y - 1.5),
+                                egui::vec2(8.0, 8.0),
+                            );
+                            ui.painter().rect_stroke(r2, 1.0, stroke, egui::StrokeKind::Middle);
+                            ui.painter().rect_filled(r1, 1.0, bar_fill);
+                            ui.painter().rect_stroke(r1, 1.0, stroke, egui::StrokeKind::Middle);
+                        } else {
+                            let r = egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0));
+                            ui.painter().rect_stroke(r, 1.0, stroke, egui::StrokeKind::Middle);
+                        }
+                        if resp
+                            .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                    }
+
+                    // Minimize button
+                    {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(42.0, 38.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                0.0,
+                                if dark {
+                                    egui::Color32::from_white_alpha(22)
+                                } else {
+                                    egui::Color32::from_black_alpha(18)
+                                },
+                            );
+                        }
+                        let c = rect.center();
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
+                            egui::Stroke::new(1.3, ui.visuals().text_color()),
+                        );
+                        if resp.on_hover_text("Minimize").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    }
+
+                    // Live telemetry mini-pills (wide windows)
+                    if ctx.content_rect().width() >= 920.0 {
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let sec = state.security_center.overview_banner();
+                        let (sec_label, sec_col) = if sec.at_risk {
+                            ("! At risk", crate::theme::BAD)
+                        } else if sec.paused {
+                            ("⏸ Paused", crate::theme::WARN)
+                        } else {
+                            ("✔ Protected", crate::theme::GOOD)
+                        };
+                        let sec_resp = egui::Frame::new()
+                            .fill(sec_col.gamma_multiply(0.16))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(sec_label)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(crate::theme::text_color(ui, sec_col)),
+                                )
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if sec_resp.clicked() {
+                            state.tab = Tab::SecurityOverview;
+                        }
+
+                        if let Some(snap) = &data.snapshot {
+                            let s = &snap.system;
+                            let ram_pct = if s.memory_total > 0 {
+                                (s.memory_used() as f64 / s.memory_total as f64 * 100.0).round()
+                                    as u32
+                            } else {
+                                0
+                            };
+                            let ram_resp = egui::Frame::new()
+                                .fill(crate::theme::MEMORY.gamma_multiply(0.16))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("RAM {ram_pct}%"))
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(crate::theme::text_color(
+                                                ui,
+                                                crate::theme::MEMORY,
+                                            )),
+                                    )
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if ram_resp.clicked() {
+                                state.tab = Tab::Performance;
+                            }
+
+                            let cpu_resp = egui::Frame::new()
+                                .fill(crate::theme::CPU.gamma_multiply(0.16))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("CPU {:.0}%", s.cpu_percent))
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(crate::theme::text_color(
+                                                ui,
+                                                crate::theme::CPU,
+                                            )),
+                                    )
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if cpu_resp.clicked() {
+                                state.tab = Tab::Performance;
+                            }
+                        }
+                    }
+                });
+            });
+        });
+}
+
+/// Paints the Housecat Orange accent glow window border on the foreground layer
+/// and handles 8-direction perimeter resize for the borderless window.
+fn custom_window_chrome_overlay(ctx: &egui::Context) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("taskcat-window-accent-border"),
+    ));
+    // Soft inner accent glow ring + crisp outer Housecat Orange frame
+    painter.rect_stroke(
+        rect.shrink(2.0),
+        8.0,
+        egui::Stroke::new(2.0, crate::theme::ACCENT.gamma_multiply(0.20)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        8.0,
+        egui::Stroke::new(1.5, crate::theme::ACCENT.gamma_multiply(0.78)),
+        egui::StrokeKind::Inside,
+    );
+
+    // 8-direction edge/corner resize handling
+    const EDGE: f32 = 5.0;
+    let (pos, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    if let Some(p) = pos {
+        let left = p.x <= rect.left() + EDGE;
+        let right = p.x >= rect.right() - EDGE;
+        let top = p.y <= rect.top() + EDGE;
+        let bottom = p.y >= rect.bottom() - EDGE;
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNwSe,
+            )),
+            (_, true, true, _) => Some((
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            )),
+            (true, _, _, true) => Some((
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            )),
+            (_, true, _, true) => Some((
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            )),
+            (true, _, _, _) => Some((
+                egui::ResizeDirection::West,
+                egui::CursorIcon::ResizeHorizontal,
+            )),
+            (_, true, _, _) => Some((
+                egui::ResizeDirection::East,
+                egui::CursorIcon::ResizeHorizontal,
+            )),
+            (_, _, true, _) => Some((
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeVertical,
+            )),
+            (_, _, _, true) => Some((
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeVertical,
+            )),
+            _ => None,
+        };
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if pressed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
+}
+
 fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
     ui.spacing_mut().item_spacing.y = 2.0;
     ui.add_space(0.0);
@@ -683,6 +1048,8 @@ struct UiState {
     process_apps_default_v125: bool,
     /// One-time migration flag for v1.2.6 Overview startup default.
     overview_default_v126: bool,
+    /// One-time migration flag for v1.4.0 Dark Gray & Orange theme default.
+    theme_dark_orange_v140: bool,
     /// Basic vs Advanced UI view mode.
     ui_mode: UiMode,
     tray_on_close: bool,
@@ -740,11 +1107,17 @@ impl App {
         if let Ok(handle) = cc.window_handle()
             && let RawWindowHandle::Win32(w) = handle.as_raw()
         {
+            let hwnd = w.hwnd.get();
             backend
                 .window
-                .store(w.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+                .store(hwnd, std::sync::atomic::Ordering::Relaxed);
+            wtm_sys::window::apply_custom_frame(hwnd, 249, 115, 22);
         }
         let mut state = UiState::restored(cc.storage);
+        if !state.theme_dark_orange_v140 {
+            state.theme_dark_orange_v140 = true;
+            crate::theme::AppTheme::Dark.apply(&cc.egui_ctx);
+        }
         backend
             .notifications
             .store(state.notifications, std::sync::atomic::Ordering::Relaxed);
@@ -850,6 +1223,9 @@ struct Prefs {
     /// One-time migration flag so upgrades from <= v1.2.5 open on Overview by default.
     #[serde(default)]
     overview_default_v126: bool,
+    /// One-time migration flag so upgrades from <= v1.3.2 adopt the Dark Gray & Orange theme once.
+    #[serde(default)]
+    theme_dark_orange_v140: bool,
     /// Basic vs Advanced UI view mode.
     #[serde(default)]
     ui_mode: UiMode,
@@ -962,6 +1338,7 @@ impl UiState {
             notifications_calmed_v124: self.notifications_calmed_v124,
             process_apps_default_v125: self.process_apps_default_v125,
             overview_default_v126: self.overview_default_v126,
+            theme_dark_orange_v140: self.theme_dark_orange_v140,
             ui_mode: self.ui_mode,
             tray_on_close: self.tray_on_close,
             check_updates: self.check_updates,
@@ -995,6 +1372,7 @@ impl UiState {
         self.notifications_calmed_v124 = true;
         self.process_apps_default_v125 = true;
         self.overview_default_v126 = true;
+        self.theme_dark_orange_v140 = prefs.theme_dark_orange_v140;
         self.ui_mode = prefs.ui_mode;
         self.onboarding.seen_version = prefs.onboarding_version;
         self.numeric_tray = prefs.numeric_tray;
@@ -1126,6 +1504,7 @@ impl Default for UiState {
             notifications_calmed_v124: true,
             process_apps_default_v125: true,
             overview_default_v126: true,
+            theme_dark_orange_v140: true,
             ui_mode: UiMode::Basic,
             tray_on_close: true,
             #[cfg(test)]
@@ -1392,6 +1771,8 @@ impl eframe::App for App {
             nav_width(&ctx),
         );
         let collapsed = budget.nav_collapsed;
+        custom_titlebar(ui, &ctx, &data, state);
+        custom_window_chrome_overlay(&ctx);
         egui::Panel::left("nav")
             .frame(crate::theme::surface(ui))
             .resizable(false)

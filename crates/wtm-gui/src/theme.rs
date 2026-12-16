@@ -8,8 +8,8 @@ use eframe::egui::{
     epaint,
 };
 
-/// The logo's orange.
-pub const ACCENT: Color32 = Color32::from_rgb(222, 120, 60);
+/// Housecat Orange accent (`#f97316`).
+pub const ACCENT: Color32 = Color32::from_rgb(249, 115, 22);
 pub const CPU: Color32 = Color32::from_rgb(56, 139, 230);
 pub const MEMORY: Color32 = Color32::from_rgb(160, 108, 213);
 pub const GPU: Color32 = Color32::from_rgb(63, 185, 80);
@@ -26,9 +26,9 @@ pub const BAD: Color32 = Color32::from_rgb(220, 70, 70);
 /// surfaces so those pixels stay switched off on an OLED display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum AppTheme {
-    #[default]
     System,
     Light,
+    #[default]
     Dark,
     Oled,
 }
@@ -311,13 +311,13 @@ pub fn apply(ctx: &egui::Context) {
                 Color32::from_rgb(157, 67, 20)
             };
             if dark {
-                v.panel_fill = Color32::from_rgb(32, 32, 32);
-                v.window_fill = Color32::from_rgb(44, 44, 44);
-                v.extreme_bg_color = Color32::from_rgb(28, 28, 28);
-                v.faint_bg_color = Color32::from_rgb(50, 50, 50);
-                v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(222, 222, 222);
-                v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(58, 58, 58);
-                v.weak_text_color = Some(Color32::from_rgb(170, 170, 170));
+                v.panel_fill = Color32::from_rgb(22, 22, 24);
+                v.window_fill = Color32::from_rgb(34, 34, 38);
+                v.extreme_bg_color = Color32::from_rgb(26, 26, 29);
+                v.faint_bg_color = Color32::from_rgb(42, 42, 48);
+                v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(238, 240, 244);
+                v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(52, 52, 59);
+                v.weak_text_color = Some(Color32::from_rgb(166, 170, 180));
             } else {
                 v.panel_fill = Color32::from_rgb(243, 243, 243);
                 v.window_fill = Color32::from_rgb(251, 251, 251);
@@ -336,17 +336,17 @@ pub fn apply(ctx: &egui::Context) {
             };
             let border = control_border(dark);
             let resting = if dark {
-                Color32::from_rgb(55, 55, 55)
+                Color32::from_rgb(42, 42, 47)
             } else {
                 Color32::from_rgb(253, 253, 253)
             };
             let hover = if dark {
-                Color32::from_rgb(62, 62, 62)
+                Color32::from_rgb(54, 54, 61)
             } else {
                 Color32::from_rgb(246, 246, 246)
             };
             let active = if dark {
-                Color32::from_rgb(50, 50, 50)
+                Color32::from_rgb(46, 36, 30)
             } else {
                 Color32::from_rgb(240, 240, 240)
             };

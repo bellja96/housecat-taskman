@@ -846,6 +846,51 @@ pub fn send_to_back(raw: isize) {
     }
 }
 
+/// Applies Windows 11 DWM rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE`)
+/// and a custom accent border color (`DWMWA_BORDER_COLOR`) to a borderless
+/// window. Harmless no-op on Windows 10 or where DWM is unavailable.
+pub fn apply_custom_frame(raw: isize, r: u8, g: u8, b: u8) {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{PCSTR, w};
+
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+
+    let colorref: u32 = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
+    // SAFETY: `dwmapi.dll` is a standard Windows system library; `hwnd(raw)` is
+    // our own window handle and both attribute values are stack-allocated `u32`s.
+    unsafe {
+        let Ok(module) = LoadLibraryW(w!("dwmapi.dll")) else {
+            return;
+        };
+        if let Some(proc_fn) = GetProcAddress(module, PCSTR(c"DwmSetWindowAttribute".as_ptr().cast()))
+        {
+            let set_attr: DwmSetWindowAttributeFn = std::mem::transmute(proc_fn);
+            let h = hwnd(raw);
+            let corner = DWMWCP_ROUND;
+            let _ = set_attr(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            let _ = set_attr(
+                h,
+                DWMWA_BORDER_COLOR,
+                (&colorref as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+        let _ = FreeLibrary(module);
+    }
+}
+
 pub fn hide(raw: isize) {
     // SAFETY: see `bring_to_front`.
     unsafe {

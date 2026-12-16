@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-16
+
+### Added
+
+- **Custom Themed Window Border & Integrated Titlebar**: Replaced the stock Windows titlebar with a custom Dark Gray & Orange borderless frame featuring a Housecat Orange accent glow border, Windows 11 DWM rounded corners & colored outer border, integrated quick jump (`Ctrl+K`), live CPU/RAM/Security mini-pills, drag & double-click maximize, 8-direction edge resizing, and custom Minimize / Maximize / Close controls — while keeping the service status bar and **New Task** button at the bottom of the window.
+- **Dark Gray & Orange Default Theme**: Updated TaskCat's dark theme to rich charcoal surfaces (`#161618` / `#1e1e21` / `#222226`) with vibrant Housecat Orange (`#f97316`) accents, migrated automatically as the default theme for upgraded installs.
+
 ## [1.3.2] - 2026-12-16
 
 ### Changed

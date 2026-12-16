@@ -130,6 +130,7 @@ fn options(visible: bool) -> eframe::NativeOptions {
         persistence_path: persistence_path(),
         viewport: egui::ViewportBuilder::default()
             .with_title("TaskCat")
+            .with_decorations(false)
             .with_visible(visible)
             .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE)
