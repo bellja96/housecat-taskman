@@ -254,6 +254,13 @@ pub(crate) fn show(ui: &mut Ui, items: &[Item]) {
     }
 }
 
+/// Renders just the "This PC" hero card (used on both Hardware specifications
+/// and the top of the Overview page).
+pub fn show_hero(ui: &mut Ui, items: &[Item]) {
+    let spec = Spec::from_items(items);
+    hero(ui, &spec);
+}
+
 /// The banner: the PC's name and its headline numbers.
 fn hero(ui: &mut Ui, spec: &Spec) {
     let dark = ui.visuals().dark_mode;

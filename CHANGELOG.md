@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-16
+
+### Changed
+
+- **Overview "This PC" summary card**: Added the **This PC** system specifications banner from Hardware specifications to the top of the **Overview** page so core hardware specs are visible immediately on launch.
+- **Size-matched Overview status bars**: Matched the height, icon size, and typography of the dynamic Security status bar to the system status bar directly above it, and removed the redundant Pause all protection button from Overview (now managed in **Security overview**).
+
 ## [1.3.1] - 2026-12-16
 
 ### Changed

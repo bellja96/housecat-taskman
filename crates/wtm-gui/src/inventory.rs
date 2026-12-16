@@ -496,6 +496,26 @@ pub fn show(ui: &mut Ui) {
     show_cards(ui, false);
 }
 
+/// Renders the "This PC" summary hero card on the Overview page once the
+/// read-only hardware inventory snapshot is ready (non-blocking).
+pub fn show_this_pc(ui: &mut Ui) -> bool {
+    let shared = state(ui);
+    let items = match shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        Some(Ok(items)) if !items.is_empty() => Some(items.clone()),
+        _ => None,
+    };
+    if let Some(items) = items {
+        crate::hardware_showcase::show_hero(ui, &items);
+        true
+    } else {
+        false
+    }
+}
+
 fn item_card(ui: &mut Ui, item: &Item) {
     crate::theme::panel(ui, |ui| {
         let mut title = crate::i18n::tr(&item.kind).to_owned();

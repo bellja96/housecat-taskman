@@ -770,7 +770,6 @@ fn vital(ui: &mut Ui, v: &Vital) {
 }
 
 fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) -> SecurityBarAction {
-    let mut action = SecurityBarAction::None;
     let color = if security.at_risk { BAD } else { GOOD };
     let glyph = if security.at_risk { "!" } else { "✔" };
     let headline = if security.at_risk {
@@ -780,41 +779,23 @@ fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) -> SecurityBarAct
     };
     tinted(ui, color, |ui| {
         ui.horizontal(|ui| {
-            disc(ui, color, glyph, 26.0);
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(headline)
-                    .size(16.0)
-                    .strong()
-                    .color(crate::theme::text_color(ui, color)),
+            disc(ui, color, glyph, 30.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width().max(0.0), 38.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(headline)
+                            .size(17.0)
+                            .color(crate::theme::text_color(ui, color)),
+                    );
+                    ui.add_space(10.0);
+                    ui.weak(&security.detail);
+                },
             );
-            ui.add_space(8.0);
-            ui.weak(&security.detail);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if security.paused {
-                    if ui
-                        .button(
-                            RichText::new("Resume protection")
-                                .strong()
-                                .color(crate::theme::text_color(ui, GOOD)),
-                        )
-                        .clicked()
-                    {
-                        action = SecurityBarAction::ResumeAll;
-                    }
-                } else if ui
-                    .button("Pause all protection (1h)")
-                    .on_hover_text(
-                        "Temporarily pauses File Shield, Execution Blocker, and Threat Heuristics. Automatically re-enables after 1 hour.",
-                    )
-                    .clicked()
-                {
-                    action = SecurityBarAction::PauseAll;
-                }
-            });
         });
     });
-    action
+    SecurityBarAction::None
 }
 
 /// The verdict as the page's headline, with the machine's vital counts
@@ -1239,6 +1220,9 @@ pub fn overview(
     let mut commands = Vec::new();
     let mut intents = Vec::new();
     let mut sec_action = SecurityBarAction::None;
+    if crate::inventory::show_this_pc(ui) {
+        ui.add_space(6.0);
+    }
     // Found once per frame: the verdict, the swarm cards and the table share them.
     let apps = app_totals(data);
 
