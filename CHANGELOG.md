@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-16
+
+### Changed
+
+- **Streamlined Security Overview**: Replaced the cluttered settings cards on **Security overview** with a large, interactive dynamic-color status card — **Green** (All Good, Shield + Tick), **Yellow** (Warnings, Warning Triangle), or **Red** (At Risk, Red X) — with quick jump buttons and pause/resume controls.
+- **Dedicated Security Settings Page**: Moved **Self-Defense (Anti-Tamper)**, **Active Security Engines**, **Quiet Notifications**, and **VirusTotal Integration** into their own **Security settings** page under Security.
+- **OS Security Posture Audit moved to Anti-Virus**: Moved the informational Windows baseline audit to the **Anti-Virus** page and excluded its results from the overall Security status.
+
 ## [1.3.0] - 2026-12-16
 
 ### Security

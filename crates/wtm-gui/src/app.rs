@@ -47,6 +47,7 @@ enum Tab {
     VirusScanner,
     ThreatHeuristics,
     SecurityUpdates,
+    SecuritySettings,
 }
 
 impl Tab {
@@ -62,6 +63,7 @@ impl Tab {
                 | Self::SecurityOverview
                 | Self::PacketTrace
                 | Self::VirusScanner
+                | Self::SecuritySettings
                 | Self::Startup
                 | Self::Services
                 | Self::Settings
@@ -80,7 +82,7 @@ pub enum UiMode {
 }
 
 /// Navigation follows the task: observe, security, protect, inspect the system, configure.
-const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
+const NAV: [(Tab, crate::navigation::Icon, &str); 29] = {
     use crate::navigation::Icon as I;
     [
         (Tab::Overview, I::Overview, "Overview"),
@@ -96,6 +98,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security updates"),
+        (Tab::SecuritySettings, I::Settings, "Security settings"),
         (Tab::Governor, I::Shield, "Governor"),
         (Tab::Limits, I::Limits, "Limits"),
         (Tab::Cores, I::Cpu, "Cores"),
@@ -404,6 +407,9 @@ impl Tab {
             }
             Self::SecurityUpdates => {
                 "Housecat Security Engine signatures, YARA-X rules, and abuse.ch threat-intel updates"
+            }
+            Self::SecuritySettings => {
+                "Self-Defense, active engines, quiet alerts, and optional VirusTotal integration"
             }
             Self::Settings => crate::i18n::tr("Make TaskCat work the way you do"),
             Self::About => crate::i18n::tr("Built for a responsive Windows PC"),
@@ -2035,12 +2041,23 @@ impl eframe::App for App {
                         intents.extend(more);
                     }
                     Tab::SecurityOverview => {
-                        crate::security_center::show_overview(
+                        if let Some(target) = crate::security_center::show_overview(
                             ui,
                             &data,
                             &mut state.security_center,
                             &mut service_cmds,
-                        );
+                        ) {
+                            state.tab = match target {
+                                crate::security_center::OverviewNav::AntiVirus => Tab::VirusScanner,
+                                crate::security_center::OverviewNav::Firewall => Tab::PacketTrace,
+                                crate::security_center::OverviewNav::ThreatHeuristics => {
+                                    Tab::ThreatHeuristics
+                                }
+                                crate::security_center::OverviewNav::SecuritySettings => {
+                                    Tab::SecuritySettings
+                                }
+                            };
+                        }
                     }
                     Tab::PacketTrace => {
                         crate::security_center::show_packet_trace(
@@ -2068,6 +2085,14 @@ impl eframe::App for App {
                     }
                     Tab::SecurityUpdates => {
                         crate::security_center::show_security_updates(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
+                    Tab::SecuritySettings => {
+                        crate::security_center::show_security_settings(
                             ui,
                             &data,
                             &mut state.security_center,

@@ -1013,17 +1013,367 @@ fn service_privilege_banner(ui: &mut Ui, data: &Data, cmds: &mut Vec<UiCommand>)
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewNav {
+    AntiVirus,
+    Firewall,
+    ThreatHeuristics,
+    SecuritySettings,
+}
+
+fn paint_status_icon(ui: &mut Ui, level: u8, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 76.0), egui::Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    match level {
+        // 0 = Green Shield + Checkmark
+        0 => {
+            let pts = vec![
+                egui::pos2(c.x, rect.top() + 5.0),
+                egui::pos2(rect.right() - 10.0, rect.top() + 16.0),
+                egui::pos2(rect.right() - 12.0, c.y + 8.0),
+                egui::pos2(c.x, rect.bottom() - 5.0),
+                egui::pos2(rect.left() + 12.0, c.y + 8.0),
+                egui::pos2(rect.left() + 10.0, rect.top() + 16.0),
+            ];
+            p.add(egui::Shape::convex_polygon(
+                pts,
+                color,
+                egui::Stroke::new(2.0, color.gamma_multiply(1.2)),
+            ));
+            let tick = egui::Stroke::new(5.5, Color32::WHITE);
+            p.line_segment(
+                [egui::pos2(c.x - 14.0, c.y + 1.0), egui::pos2(c.x - 3.0, c.y + 12.0)],
+                tick,
+            );
+            p.line_segment(
+                [egui::pos2(c.x - 3.0, c.y + 12.0), egui::pos2(c.x + 16.0, c.y - 11.0)],
+                tick,
+            );
+        }
+        // 1 = Yellow Warning Triangle
+        1 => {
+            let pts = vec![
+                egui::pos2(c.x, rect.top() + 6.0),
+                egui::pos2(rect.right() - 6.0, rect.bottom() - 8.0),
+                egui::pos2(rect.left() + 6.0, rect.bottom() - 8.0),
+            ];
+            p.add(egui::Shape::convex_polygon(
+                pts,
+                color,
+                egui::Stroke::new(2.0, color.gamma_multiply(1.15)),
+            ));
+            let dark = Color32::from_rgb(24, 24, 28);
+            p.line_segment(
+                [egui::pos2(c.x, rect.top() + 26.0), egui::pos2(c.x, c.y + 11.0)],
+                egui::Stroke::new(5.5, dark),
+            );
+            p.circle_filled(egui::pos2(c.x, rect.bottom() - 18.0), 3.6, dark);
+        }
+        // 2 = Red X
+        _ => {
+            p.circle_filled(c, 33.0, color);
+            let x_stroke = egui::Stroke::new(6.0, Color32::WHITE);
+            p.line_segment(
+                [egui::pos2(c.x - 14.0, c.y - 14.0), egui::pos2(c.x + 14.0, c.y + 14.0)],
+                x_stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x + 14.0, c.y - 14.0), egui::pos2(c.x - 14.0, c.y + 14.0)],
+                x_stroke,
+            );
+        }
+    }
+}
+
+/// Streamlined Security Overview: a single large dynamic-color interactive card
+/// showing Green (All Good), Yellow (Warnings), or Red (At Risk). OS Security
+/// Posture Audit is intentionally excluded from this overall status.
 pub fn show_overview(
     ui: &mut Ui,
     data: &Data,
     state: &mut SecurityCenterState,
     cmds: &mut Vec<UiCommand>,
-) {
-    state.ensure_posture();
+) -> Option<OverviewNav> {
+    state.ensure_realtime_started(ui.ctx());
     state.poll_background(ui.ctx());
+    let mut nav: Option<OverviewNav> = None;
+
+    // Count active Firewall/DNS/YARA threats (excluding OS Posture Audit)
+    let fw_threats = data
+        .connections
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map(|conns| {
+            if !state.settings.abuse_ch_feed_enabled {
+                return 0usize;
+            }
+            conns
+                .iter()
+                .filter(|c| {
+                    let ip = c.remote.map(|r| r.ip().to_string());
+                    let ip_hit = ip
+                        .as_deref()
+                        .and_then(|s| state.threat_feed.check_ip(s))
+                        .is_some();
+                    let dom_hit = ip
+                        .as_deref()
+                        .and_then(|s| state.dns_snapshot.ip_to_domain.get(s))
+                        .and_then(|d| state.threat_feed.check_domain(d))
+                        .is_some();
+                    ip_hit || dom_hit
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let dns_threats = if state.settings.abuse_ch_feed_enabled {
+        state
+            .dns_snapshot
+            .domains
+            .iter()
+            .filter(|d| state.threat_feed.check_domain(d).is_some())
+            .count()
+    } else {
+        0
+    };
+
+    let mut risks: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if !state.pending_holds.is_empty() {
+        risks.push(format!(
+            "{} halted behavioral threat(s) awaiting your decision",
+            state.pending_holds.len()
+        ));
+    }
+    if fw_threats > 0 {
+        risks.push(format!(
+            "{fw_threats} active network connection(s) matched threat intelligence"
+        ));
+    }
+    if dns_threats > 0 {
+        risks.push(format!(
+            "{dns_threats} malicious domain(s) detected in DNS activity"
+        ));
+    }
+    if !state.fw_yara_blocked.is_empty() {
+        risks.push(format!(
+            "{} outbound app(s) blocked by YARA-X Firewall guard",
+            state.fw_yara_blocked.len()
+        ));
+    }
+    if !state.self_defense.init_error.is_empty() {
+        risks.push(format!(
+            "Self-Defense initialization error: {}",
+            state.self_defense.init_error
+        ));
+    }
+    if !state.sd_main_running {
+        risks.push("TaskCat elevated security service is not running".into());
+    }
+
+    if let Some(until) = state.protection_paused_until {
+        let mins = until
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .div_ceil(60)
+            .max(1);
+        warnings.push(format!("All protection modules paused ({mins}m remaining)"));
+    }
+    if !state.self_defense.enabled {
+        warnings.push("Self-Defense (Anti-Tamper) is disabled".into());
+    }
+    if !state.sd_watchdog_running {
+        warnings.push("Mutual Watchdog service is not running".into());
+    }
+    if !state.settings.realtime_file_shield || !state.settings.execution_blocker {
+        warnings.push("Real-time Anti-Virus shield or execution blocker is disabled".into());
+    }
+    if !state.settings.yara_enabled && !state.settings.clamav_enabled {
+        warnings.push("Both YARA-X and Housecat Security Engine are turned off".into());
+    }
+
+    let (level, color, headline, subtitle) = if !risks.is_empty() {
+        (
+            2u8,
+            BAD,
+            "At Risk",
+            "Active security items require your attention.",
+        )
+    } else if !warnings.is_empty() {
+        (
+            1u8,
+            WARN,
+            "Warnings",
+            "Some protection modules are paused or need review.",
+        )
+    } else {
+        (
+            0u8,
+            GOOD,
+            "All Good",
+            "Real-time Anti-Virus, Firewall & DNS protection, Threat Heuristics, and Self-Defense are active.",
+        )
+    };
 
     egui::ScrollArea::vertical()
         .id_salt("security_overview_scroll")
+        .show(ui, |ui| {
+            service_privilege_banner(ui, data, cmds);
+            ui.add_space(10.0);
+
+            if let Some((c, msg)) = &state.status_notice {
+                ui.colored_label(crate::theme::text_color(ui, *c), msg);
+                ui.add_space(6.0);
+            }
+
+            // Large dynamic-color interactive Security Status Hero Card
+            egui::Frame::group(ui.style())
+                .fill(color.gamma_multiply(0.13))
+                .stroke(egui::Stroke::new(1.5, color.gamma_multiply(0.55)))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        paint_status_icon(ui, level, color);
+                        ui.add_space(16.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(headline)
+                                    .size(28.0)
+                                    .strong()
+                                    .color(crate::theme::text_color(ui, color)),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(subtitle).size(14.0));
+                            ui.add_space(10.0);
+
+                            // Live status pills
+                            ui.horizontal_wrapped(|ui| {
+                                let av_ok = state.protection_paused_until.is_none()
+                                    && state.settings.realtime_file_shield
+                                    && (state.settings.yara_enabled || state.settings.clamav_enabled);
+                                status_badge(
+                                    ui,
+                                    if av_ok {
+                                        "Anti-Virus: Active"
+                                    } else if state.protection_paused_until.is_some() {
+                                        "Anti-Virus: Paused"
+                                    } else {
+                                        "Anti-Virus: Warning"
+                                    },
+                                    if av_ok { GOOD } else { WARN },
+                                );
+                                let fw_ok =
+                                    fw_threats == 0 && dns_threats == 0 && state.fw_yara_blocked.is_empty();
+                                status_badge(
+                                    ui,
+                                    if fw_ok {
+                                        "Firewall & DNS: Safe"
+                                    } else {
+                                        "Firewall & DNS: Alert"
+                                    },
+                                    if fw_ok { GOOD } else { BAD },
+                                );
+                                let sd_ok = state.self_defense.is_actively_enforcing()
+                                    && state.sd_main_running;
+                                status_badge(
+                                    ui,
+                                    if sd_ok {
+                                        "Self-Defense: Active"
+                                    } else if state.protection_paused_until.is_some() {
+                                        "Self-Defense: Paused"
+                                    } else {
+                                        "Self-Defense: Check"
+                                    },
+                                    if sd_ok { GOOD } else { WARN },
+                                );
+                                if state.coexistence.has_third_party_av() {
+                                    status_badge(
+                                        ui,
+                                        &format!(
+                                            "Coexistence: {} (Low-Memory Mode)",
+                                            state.coexistence.av_summary()
+                                        ),
+                                        ACCENT,
+                                    );
+                                }
+                            });
+
+                            if !risks.is_empty() || !warnings.is_empty() {
+                                ui.add_space(10.0);
+                                for r in &risks {
+                                    ui.colored_label(
+                                        crate::theme::text_color(ui, BAD),
+                                        format!("• {r}"),
+                                    );
+                                }
+                                for w in &warnings {
+                                    ui.colored_label(
+                                        crate::theme::text_color(ui, WARN),
+                                        format!("• {w}"),
+                                    );
+                                }
+                            }
+
+                            ui.add_space(14.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if !state.pending_holds.is_empty()
+                                    && ui
+                                        .button(
+                                            RichText::new("Review halted threats")
+                                                .strong()
+                                                .color(crate::theme::text_color(ui, BAD)),
+                                        )
+                                        .clicked()
+                                {
+                                    nav = Some(OverviewNav::ThreatHeuristics);
+                                }
+                                if ui.button("Open Anti-Virus").clicked() {
+                                    nav = Some(OverviewNav::AntiVirus);
+                                }
+                                if ui.button("Open Firewall").clicked() {
+                                    nav = Some(OverviewNav::Firewall);
+                                }
+                                if ui.button("Security Settings").clicked() {
+                                    nav = Some(OverviewNav::SecuritySettings);
+                                }
+                                if state.protection_paused_until.is_some() {
+                                    if ui
+                                        .button(
+                                            RichText::new("Resume protection")
+                                                .strong()
+                                                .color(crate::theme::text_color(ui, GOOD)),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.resume_all_protection();
+                                    }
+                                } else if ui.button("Pause protection (1h)").clicked() {
+                                    state.pause_all_protection(Duration::from_secs(3600));
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+
+    nav
+}
+
+/// Dedicated Security Settings page containing Self-Defense, Active Security
+/// Engines, Quiet Notifications, and optional VirusTotal Integration.
+pub fn show_security_settings(
+    ui: &mut Ui,
+    data: &Data,
+    state: &mut SecurityCenterState,
+    cmds: &mut Vec<UiCommand>,
+) {
+    state.poll_background(ui.ctx());
+
+    egui::ScrollArea::vertical()
+        .id_salt("security_settings_scroll")
         .show(ui, |ui| {
             service_privilege_banner(ui, data, cmds);
             ui.add_space(6.0);
@@ -1131,7 +1481,7 @@ pub fn show_overview(
 
             ui.add_space(6.0);
 
-            // Protection Engines Overview
+            // Active Security Engines
             crate::theme::card(ui, "Active Security Engines", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
@@ -1212,66 +1562,13 @@ pub fn show_overview(
 
             ui.add_space(6.0);
 
-            // OS Security Posture Audit
-            let score = state.posture.as_ref().map_or(0, |p| p.score_percent);
-            let passed = state.posture.as_ref().map_or(0, |p| p.passed);
-            let total = state.posture.as_ref().map_or(0, |p| p.total);
-            let score_color = if score >= 85 {
-                GOOD
-            } else if score >= 60 {
-                WARN
-            } else {
-                BAD
-            };
-            let score_badge = format!("{score}% ({passed}/{total} checks passed)");
-            crate::theme::card_with(
-                ui,
-                "OS Security Posture Audit",
-                &[(&score_badge, score_color)],
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.weak("Read-only Windows 11 / 10 platform security baseline.");
-                        if ui.small_button("Re-run audit").clicked() {
-                            state.posture = Some(wtm_core::security::audit_posture());
-                        }
-                    });
-                    ui.add_space(4.0);
-                    if let Some(report) = &state.posture {
-                        egui::Grid::new("security_posture_grid")
-                            .num_columns(3)
-                            .striped(true)
-                            .spacing([12.0, 6.0])
-                            .show(ui, |ui| {
-                                ui.strong("Control");
-                                ui.strong("Status");
-                                ui.strong("Details");
-                                ui.end_row();
-                                for check in &report.checks {
-                                    ui.label(&check.name);
-                                    let c = match check.status {
-                                        PostureStatus::Pass => GOOD,
-                                        PostureStatus::Warn => WARN,
-                                        PostureStatus::Fail => BAD,
-                                        PostureStatus::Unknown => Color32::GRAY,
-                                    };
-                                    status_badge(ui, check.status.label(), c);
-                                    ui.weak(&check.detail);
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                },
-            );
-
-            ui.add_space(6.0);
-
-            // Quiet Windows 11 Notification Center Settings
+            // Quiet Windows 11 Notification Settings
             crate::theme::card(ui, "Quiet Windows 11 Notifications", |ui| {
                 let mut changed = false;
                 changed |= ui
                     .checkbox(
                         &mut state.settings.quiet_notifications,
-                        "Deliver security alerts silently to Windows 11 Notification Center (respects Focus Assist)",
+                        "Deliver security alerts silently as live banners (respects Focus Assist)",
                     )
                     .changed();
                 ui.horizontal(|ui| {
@@ -2155,6 +2452,7 @@ pub fn show_virus_scanner(
     cmds: &mut Vec<UiCommand>,
 ) {
     state.ensure_realtime_started(ui.ctx());
+    state.ensure_posture();
     state.poll_background(ui.ctx());
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
@@ -2816,6 +3114,59 @@ pub fn show_virus_scanner(
                         });
                 }
             });
+
+            ui.add_space(6.0);
+
+            // 6. OS Security Posture Audit (informational; excluded from overall Security status)
+            let score = state.posture.as_ref().map_or(0, |p| p.score_percent);
+            let passed = state.posture.as_ref().map_or(0, |p| p.passed);
+            let total = state.posture.as_ref().map_or(0, |p| p.total);
+            let score_color = if score >= 85 {
+                GOOD
+            } else if score >= 60 {
+                WARN
+            } else {
+                BAD
+            };
+            let score_badge = format!("{score}% ({passed}/{total} checks passed)");
+            crate::theme::card_with(
+                ui,
+                "OS Security Posture Audit",
+                &[(&score_badge, score_color)],
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("Informational Windows 11 / 10 security baseline (excluded from overall Security overview status).");
+                        if ui.small_button("Re-run audit").clicked() {
+                            state.posture = Some(wtm_core::security::audit_posture());
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if let Some(report) = &state.posture {
+                        egui::Grid::new("security_posture_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.strong("Control");
+                                ui.strong("Status");
+                                ui.strong("Details");
+                                ui.end_row();
+                                for check in &report.checks {
+                                    ui.label(&check.name);
+                                    let c = match check.status {
+                                        PostureStatus::Pass => GOOD,
+                                        PostureStatus::Warn => WARN,
+                                        PostureStatus::Fail => BAD,
+                                        PostureStatus::Unknown => Color32::GRAY,
+                                    };
+                                    status_badge(ui, check.status.label(), c);
+                                    ui.weak(&check.detail);
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                },
+            );
         });
 }
 
