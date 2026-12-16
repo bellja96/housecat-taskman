@@ -6,7 +6,8 @@
 
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
-    INetFwPolicy2, INetFwRule, INetFwRules, NET_FW_ACTION_BLOCK, NET_FW_PROFILE2_ALL,
+    INetFwPolicy2, INetFwRule, INetFwRules, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK,
+    NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC,
     NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT, NET_FW_RULE_DIRECTION, NetFwPolicy2, NetFwRule,
 };
 use windows::Win32::System::Com::{
@@ -70,6 +71,153 @@ pub fn unblock_all() -> Result<usize> {
         unsafe { rules.0.Remove(&BSTR::from(name.as_str()))? };
     }
     Ok(names.len())
+}
+
+/// Summary of a Windows Firewall rule.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FirewallRuleInfo {
+    pub name: String,
+    pub program: String,
+    pub remote_addresses: String,
+    pub direction: String,
+    pub action: String,
+    pub enabled: bool,
+    pub owned: bool,
+}
+
+/// Returns whether Windows Firewall is enabled on `(Domain, Private, Public)` profiles.
+pub fn profiles_enabled() -> Result<(bool, bool, bool)> {
+    let _com = ComScope::enter();
+    // SAFETY: COM is initialised by `_com`.
+    let policy: INetFwPolicy2 =
+        unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)? };
+    // SAFETY: plain COM getters on a live interface.
+    unsafe {
+        let domain = policy.get_FirewallEnabled(NET_FW_PROFILE2_DOMAIN)?.as_bool();
+        let private = policy.get_FirewallEnabled(NET_FW_PROFILE2_PRIVATE)?.as_bool();
+        let public = policy.get_FirewallEnabled(NET_FW_PROFILE2_PUBLIC)?.as_bool();
+        Ok((domain, private, public))
+    }
+}
+
+/// Lists Windows Firewall rules. When `owned_only` is true, returns only rules
+/// in TaskCat's `HousecatTaskMan` rule group; otherwise includes active Windows
+/// Firewall rules (capped to 400 for UI responsiveness).
+pub fn list_rules(owned_only: bool) -> Result<Vec<FirewallRuleInfo>> {
+    let _com = ComScope::enter();
+    let rules = firewall_rules()?;
+    // SAFETY: plain COM calls on live interfaces.
+    let items: IEnumVARIANT = unsafe { rules.0._NewEnum()? }.cast()?;
+    let mut out = Vec::new();
+    loop {
+        let mut slot = [VARIANT::default()];
+        let mut fetched = 0u32;
+        // SAFETY: one writable slot and a writable count.
+        let hr = unsafe { items.Next(&mut slot, &mut fetched) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Ok(dispatch) = IDispatch::try_from(&slot[0]) else {
+            continue;
+        };
+        let Ok(rule) = dispatch.cast::<INetFwRule>() else {
+            continue;
+        };
+        // SAFETY: plain COM getters on a live interface.
+        let info = unsafe {
+            let group = rule.Grouping().ok().map(|b| b.to_string()).unwrap_or_default();
+            let owned = group.eq_ignore_ascii_case(GROUP);
+            if owned_only && !owned {
+                continue;
+            }
+            let enabled = rule.Enabled().ok().is_some_and(|v| v.as_bool());
+            if !owned && !enabled {
+                continue;
+            }
+            let name = rule.Name().ok().map(|b| b.to_string()).unwrap_or_default();
+            let program = rule
+                .ApplicationName()
+                .ok()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let remote_addresses = rule
+                .RemoteAddresses()
+                .ok()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let dir = rule.Direction().ok();
+            let direction = if dir == Some(NET_FW_RULE_DIR_IN) {
+                "Inbound".to_owned()
+            } else {
+                "Outbound".to_owned()
+            };
+            let act = rule.Action().ok();
+            let action = if act == Some(NET_FW_ACTION_ALLOW) {
+                "Allow".to_owned()
+            } else {
+                "Block".to_owned()
+            };
+            FirewallRuleInfo {
+                name,
+                program,
+                remote_addresses,
+                direction,
+                action,
+                enabled,
+                owned,
+            }
+        };
+        out.push(info);
+        if !owned_only && out.len() >= 400 {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.owned.cmp(&a.owned).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+/// Blocks a remote IP address in both directions under TaskCat's rule group.
+pub fn block_ip(ip: &str, reason: &str) -> Result<()> {
+    let ip = ip.trim();
+    if ip.is_empty() {
+        return Ok(());
+    }
+    let _com = ComScope::enter();
+    let rules = firewall_rules()?;
+    for direction in [NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT] {
+        let way = if direction == NET_FW_RULE_DIR_IN {
+            "inbound"
+        } else {
+            "outbound"
+        };
+        let name = format!("{GROUP}: block {way} IP {ip}");
+        // SAFETY: COM is initialised; remove any existing duplicate before adding.
+        unsafe {
+            let _ = rules.0.Remove(&BSTR::from(name.as_str()));
+            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
+            rule.SetName(&BSTR::from(name.as_str()))?;
+            rule.SetDescription(&BSTR::from(
+                format!("Blocked by TaskCat Firewall: {reason}").as_str(),
+            ))?;
+            rule.SetRemoteAddresses(&BSTR::from(ip))?;
+            rule.SetDirection(direction)?;
+            rule.SetAction(NET_FW_ACTION_BLOCK)?;
+            rule.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
+            rule.SetGrouping(&BSTR::from(GROUP))?;
+            rule.SetEnabled(VARIANT_TRUE)?;
+            rules.0.Add(&rule)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes a Windows Firewall rule by exact name.
+pub fn remove_rule(name: &str) -> Result<()> {
+    let _com = ComScope::enter();
+    let rules = firewall_rules()?;
+    // SAFETY: plain COM call on a live interface.
+    unsafe { rules.0.Remove(&BSTR::from(name))? };
+    Ok(())
 }
 
 /// Programs Housecat TaskMan has blocked: the paths of the rules in its group.

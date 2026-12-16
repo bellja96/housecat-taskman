@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod cpu_info;
 pub mod disk;
 pub mod disktrace;
+pub mod dns_cache;
 pub mod dpapi;
 pub mod ending;
 pub mod environment;

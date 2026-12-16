@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 pub mod av;
+pub mod av_coexistence;
 pub mod cleanup;
 pub mod control;
 pub mod devices;
 pub mod diskscan;
+pub mod dns_monitor;
 pub mod docker;
 pub mod find;
 pub use wtm_sys::cpu;

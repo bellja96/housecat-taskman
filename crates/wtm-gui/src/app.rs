@@ -60,6 +60,7 @@ impl Tab {
                 | Self::Sensors
                 | Self::Hardware
                 | Self::SecurityOverview
+                | Self::PacketTrace
                 | Self::VirusScanner
                 | Self::Startup
                 | Self::Services
@@ -91,7 +92,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 28] = {
         (Tab::History, I::History, "App history"),
         (Tab::Containers, I::Containers, "Containers"),
         (Tab::SecurityOverview, I::Shield, "Security overview"),
-        (Tab::PacketTrace, I::Network, "Network activity"),
+        (Tab::PacketTrace, I::Network, "Firewall"),
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security updates"),
@@ -1756,6 +1757,7 @@ impl eframe::App for App {
                 state.security_center.ensure_realtime_started(ui.ctx());
                 state.security_center.poll_background(ui.ctx());
                 state.security_center.poll_heuristics(&data, ui.ctx());
+                state.security_center.poll_firewall_guard(&data, ui.ctx());
                 if !matches!(state.tab, Tab::Hardware | Tab::InstalledApps) {
                     stale_banner(ui, &data, now);
                 }

@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-16
+
+### Security
+
+- **Two-Way Firewall with DNS Analysis**: Renamed **Network activity** to **Firewall** (available in both Basic and Advanced modes), backed natively by Windows Firewall (`INetFwPolicy2`) with zero third-party kernel drivers.
+- **Per-App Firewall Control & DNS Matching**: Groups active connections by **App** with individual **Block / Allow** controls, resolves domains from Windows' live DNS cache to match **abuse.ch URLhaus malicious domains** alongside **Feodo Tracker C2 IPs**, and lets you inspect and manage Inbound/Outbound Windows Firewall rules.
+- **Quiet YARA-X Outbound Protection**: Clean apps connect without prompts; outbound connections from executables matching YARA-X threat rules or `abuse.ch` C2 IPs are automatically blocked in Windows Firewall with a single live alert.
+- **Automatic Third-Party AV & Firewall Coexistence**: On every launch (unless manually overridden), TaskCat checks for running third-party security suites (Kaspersky, Norton, Bitdefender, ESET, Malwarebytes, Avast, AVG, McAfee, etc. — excluding Windows Defender) and automatically enables **Low-Memory Mode** so persistent ClamAV doesn't compete with your existing AV.
+
 ## [1.2.6] - 2026-12-15
 
 ### Added

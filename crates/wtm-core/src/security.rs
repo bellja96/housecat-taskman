@@ -327,6 +327,9 @@ pub struct SecuritySettings {
     /// the full Housecat Security Engine on-demand instead of keeping the
     /// resident daemon in memory.
     pub low_memory_mode: bool,
+    /// When true, the user explicitly chose `low_memory_mode`, so automatic
+    /// third-party AV coexistence detection will not override it on launch.
+    pub low_memory_user_override: bool,
     /// Optional additional folders or drive roots (e.g. `C:\`) watched by the
     /// Real-Time File Shield alongside the default Smart Protection folders.
     pub extra_watched_paths: Vec<String>,
@@ -346,6 +349,7 @@ impl Default for SecuritySettings {
             execution_blocker: true,
             auto_quarantine: true,
             low_memory_mode: false,
+            low_memory_user_override: false,
             extra_watched_paths: Vec::new(),
         }
     }

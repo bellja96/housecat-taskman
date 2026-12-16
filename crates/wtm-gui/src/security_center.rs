@@ -35,6 +35,14 @@ pub enum HeuristicDecision {
     Block,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirewallTab {
+    #[default]
+    Apps,
+    Connections,
+    Rules,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingHeuristicHold {
     pub id: String,
@@ -56,20 +64,46 @@ enum WorkerEvent {
         key: String,
         result: Result<VtVerdict, String>,
     },
+    DnsUpdated(wtm_core::dns_monitor::DnsSnapshot),
+    FwRulesUpdated {
+        rules: Vec<wtm_core::firewall::FirewallRuleInfo>,
+        profiles: Option<(bool, bool, bool)>,
+    },
+    FwYaraVerdict {
+        path: String,
+        name: String,
+        match_name: Option<String>,
+    },
 }
 
 pub struct SecurityCenterState {
     pub settings: SecuritySettings,
+    pub coexistence: wtm_core::av_coexistence::CoexistenceReport,
     pub posture: Option<PostureReport>,
     pub vt_key_input: String,
     pub status_notice: Option<(Color32, String)>,
 
-    // Packet Trace & abuse.ch feed
+    // Firewall, DNS analysis & abuse.ch feed
+    pub firewall_tab: FirewallTab,
     pub packet_filter: String,
     pub threats_only: bool,
     pub threat_feed: ThreatIntelFeed,
     pub feed_busy: bool,
     last_feed_sync: Option<Instant>,
+    pub dns_snapshot: wtm_core::dns_monitor::DnsSnapshot,
+    dns_busy: bool,
+    last_dns_sync: Option<Instant>,
+    pub fw_rules: Vec<wtm_core::firewall::FirewallRuleInfo>,
+    pub fw_rules_all: bool,
+    pub fw_profiles: Option<(bool, bool, bool)>,
+    fw_busy: bool,
+    last_fw_sync: Option<Instant>,
+    pub fw_expanded_apps: HashSet<String>,
+    pub fw_custom_ip: String,
+    fw_yara_rules: Option<Arc<Vec<wtm_core::av::SimpleYaraRule>>>,
+    fw_yara_scanned: HashSet<String>,
+    pub fw_yara_blocked: HashMap<String, String>,
+    fw_auto_blocked_ips: HashSet<String>,
 
     // Anti-Virus (Real-Time Shield, Execution Blocker, Quarantine, On-Demand Scanner)
     pub scan_path: String,
@@ -112,7 +146,18 @@ pub struct SecurityCenterState {
 impl Default for SecurityCenterState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        let settings = SecuritySettings::load();
+        let mut settings = SecuritySettings::load();
+        // Re-check for running third-party AV/Firewall products (excluding
+        // Windows Defender) on every launch unless the user manually overrode
+        // Low-Memory Mode.
+        let coexistence = wtm_core::av_coexistence::detect_running();
+        if !settings.low_memory_user_override {
+            let want_low_mem = coexistence.has_third_party_av();
+            if settings.low_memory_mode != want_low_mem {
+                settings.low_memory_mode = want_low_mem;
+                let _ = settings.save();
+            }
+        }
         let threat_feed = ThreatIntelFeed::load_cached();
         let sig_status = wtm_core::av::current_signature_status();
         let quarantine_items = QuarantineVault::open_default()
@@ -121,14 +166,30 @@ impl Default for SecurityCenterState {
         let exclusions = Exclusions::load();
         Self {
             settings,
+            coexistence,
             posture: None,
             vt_key_input: String::new(),
             status_notice: None,
+            firewall_tab: FirewallTab::Apps,
             packet_filter: String::new(),
             threats_only: false,
             threat_feed,
             feed_busy: false,
             last_feed_sync: None,
+            dns_snapshot: wtm_core::dns_monitor::DnsSnapshot::default(),
+            dns_busy: false,
+            last_dns_sync: None,
+            fw_rules: Vec::new(),
+            fw_rules_all: false,
+            fw_profiles: None,
+            fw_busy: false,
+            last_fw_sync: None,
+            fw_expanded_apps: HashSet::new(),
+            fw_custom_ip: String::new(),
+            fw_yara_rules: None,
+            fw_yara_scanned: HashSet::new(),
+            fw_yara_blocked: HashMap::new(),
+            fw_auto_blocked_ips: HashSet::new(),
             scan_path: std::env::var("USERPROFILE")
                 .map(|u| format!(r"{u}\Downloads"))
                 .unwrap_or_default(),
@@ -349,6 +410,7 @@ impl SecurityCenterState {
                         self.status_notice = Some((GOOD, status.last_message.clone()));
                     }
                     self.sig_status = status;
+                    self.fw_yara_rules = None;
                     if let Some(rt) = &self.realtime {
                         rt.reload_rules();
                     }
@@ -390,6 +452,51 @@ impl SecurityCenterState {
                     self.vt_pending.remove(&key);
                     self.vt_results.insert(key, result);
                 }
+                WorkerEvent::DnsUpdated(snap) => {
+                    self.dns_busy = false;
+                    self.dns_snapshot = snap;
+                }
+                WorkerEvent::FwRulesUpdated { rules, profiles } => {
+                    self.fw_busy = false;
+                    self.fw_rules = rules;
+                    self.fw_profiles = profiles;
+                }
+                WorkerEvent::FwYaraVerdict {
+                    path,
+                    name,
+                    match_name,
+                } => {
+                    if let Some(rule) = match_name {
+                        let key = path.to_ascii_lowercase();
+                        if !self.fw_yara_blocked.contains_key(&key) {
+                            self.fw_yara_blocked.insert(key, rule.clone());
+                            let p = path.clone();
+                            std::thread::spawn(move || {
+                                let _ = wtm_core::firewall::block(&p);
+                            });
+                            if self.settings.notification_severity != AlertSeverity::Off {
+                                crate::backend::register_app_id();
+                                let title = format!("Firewall Blocked Malicious App: {name}");
+                                let body = format!(
+                                    "Outbound connection from {name} matched YARA-X rule '{rule}' and was blocked in Windows Firewall."
+                                );
+                                crate::backend::show_ephemeral(
+                                    crate::backend::security_notification(
+                                        &title,
+                                        &body,
+                                        self.settings.quiet_notifications,
+                                    ),
+                                );
+                            }
+                            self.status_notice = Some((
+                                BAD,
+                                format!(
+                                    "Firewall blocked {name} (YARA-X match: {rule})."
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
         }
@@ -428,6 +535,156 @@ impl SecurityCenterState {
             let _ = tx.send(WorkerEvent::FeedUpdated(res));
             ctx.request_repaint();
         });
+    }
+
+    pub fn start_dns_refresh(&mut self, ctx: &egui::Context) {
+        if self.dns_busy {
+            return;
+        }
+        self.dns_busy = true;
+        self.last_dns_sync = Some(Instant::now());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let snap = wtm_core::dns_monitor::capture_snapshot();
+            let _ = tx.send(WorkerEvent::DnsUpdated(snap));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn start_fw_rules_refresh(&mut self, ctx: &egui::Context) {
+        if self.fw_busy {
+            return;
+        }
+        self.fw_busy = true;
+        self.last_fw_sync = Some(Instant::now());
+        let owned_only = !self.fw_rules_all;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let rules = wtm_core::firewall::list_rules(owned_only).unwrap_or_default();
+            let profiles = wtm_core::firewall::profiles_enabled().ok();
+            let _ = tx.send(WorkerEvent::FwRulesUpdated { rules, profiles });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Quiet autonomous Firewall protection:
+    /// 1. Auto-blocks active connections to known `abuse.ch` C2 IPs.
+    /// 2. Scans unknown outbound app binaries once with YARA-X in the background;
+    ///    ONLY blocks and notifies if the executable matches a YARA-X threat rule.
+    pub fn poll_firewall_guard(&mut self, data: &Data, ctx: &egui::Context) {
+        if self.protection_paused_until.is_some() {
+            return;
+        }
+        let Some(Ok(conns)) = &data.connections else {
+            return;
+        };
+        let Some(snap) = &data.snapshot else {
+            return;
+        };
+
+        // 1. Auto-block active abuse.ch C2 IP matches quietly
+        if self.settings.abuse_ch_feed_enabled {
+            for c in conns {
+                if let Some(remote) = c.remote {
+                    let ip = remote.ip().to_string();
+                    if let Some(t) = self.threat_feed.check_ip(&ip)
+                        && self.fw_auto_blocked_ips.insert(ip.clone())
+                    {
+                        let ip_bg = ip.clone();
+                        let reason = format!("{} ({})", t.category, t.source);
+                        let reason_bg = reason.clone();
+                        std::thread::spawn(move || {
+                            let _ = wtm_core::firewall::block_ip(&ip_bg, &reason_bg);
+                        });
+                        if self.settings.notification_severity != AlertSeverity::Off {
+                            crate::backend::register_app_id();
+                            let title = format!("Firewall Blocked Malicious IP: {ip}");
+                            let body = format!(
+                                "Connection to {ip} matched {reason} and was blocked in Windows Firewall."
+                            );
+                            crate::backend::show_ephemeral(
+                                crate::backend::security_notification(
+                                    &title,
+                                    &body,
+                                    self.settings.quiet_notifications,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Quiet YARA-X outbound app scan (at most 2 new binaries per tick)
+        if !self.settings.yara_enabled {
+            return;
+        }
+        let rules = self
+            .fw_yara_rules
+            .get_or_insert_with(|| Arc::new(wtm_core::av::load_yara_rules()))
+            .clone();
+        if rules.is_empty() {
+            return;
+        }
+
+        let mut pid_paths: HashMap<u32, (&str, &str)> = HashMap::new();
+        for p in &snap.processes {
+            if let Some(path) = data.image_paths.get(&(p.pid, p.create_time)) {
+                pid_paths.insert(p.pid, (p.name.as_str(), path.as_str()));
+            }
+        }
+
+        let mut launched = 0usize;
+        for c in conns {
+            if c.remote.is_none() {
+                continue;
+            }
+            let Some(&(name, path)) = pid_paths.get(&c.pid) else {
+                continue;
+            };
+            let key = path.to_ascii_lowercase();
+            let is_taskcat_self = key.contains("housecat taskman")
+                || key.contains("housecattaskman")
+                || key.ends_with("\\housecat-taskman.exe")
+                || key.ends_with("\\hck-service.exe")
+                || key.ends_with("\\hck-updater.exe")
+                || key.ends_with("\\hck.exe")
+                || key.ends_with("\\wtm-hardware.exe")
+                || key.ends_with("\\clamd.exe")
+                || key.ends_with("\\freshclam.exe")
+                || key.ends_with("\\clamscan.exe");
+            if self.fw_yara_scanned.contains(&key)
+                || is_taskcat_self
+                || self.exclusions.is_excluded(std::path::Path::new(path), None)
+            {
+                continue;
+            }
+            self.fw_yara_scanned.insert(key);
+            let path_owned = path.to_owned();
+            let name_owned = name.to_owned();
+            let rules_bg = rules.clone();
+            let tx = self.tx.clone();
+            let ctx_bg = ctx.clone();
+            std::thread::spawn(move || {
+                let match_name = wtm_core::av::scan_single_file_yara(
+                    std::path::Path::new(&path_owned),
+                    &rules_bg,
+                )
+                .map(|d| d.rule);
+                let _ = tx.send(WorkerEvent::FwYaraVerdict {
+                    path: path_owned,
+                    name: name_owned,
+                    match_name,
+                });
+                ctx_bg.request_repaint();
+            });
+            launched += 1;
+            if launched >= 2 {
+                break;
+            }
+        }
     }
 
     pub fn start_signature_update(&mut self, ctx: &egui::Context) {
@@ -1109,60 +1366,105 @@ pub fn show_packet_trace(
     {
         state.start_feed_update(ui.ctx());
     }
+    if state
+        .last_dns_sync
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+    {
+        state.start_dns_refresh(ui.ctx());
+    }
+    if state
+        .last_fw_sync
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+    {
+        state.start_fw_rules_refresh(ui.ctx());
+    }
+    state.poll_firewall_guard(data, ui.ctx());
 
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
 
-    // Dynamic color status bar summarizing active connection security
+    // Build set of currently blocked executable paths (case-insensitive)
+    let blocked_paths: HashSet<String> = data
+        .firewall
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map(|list| list.iter().map(|p| p.to_ascii_lowercase()).collect())
+        .unwrap_or_default();
+
+    // Check cached DNS domains against abuse.ch URLhaus
+    let malicious_dns_domains: Vec<String> = if state.settings.abuse_ch_feed_enabled {
+        state
+            .dns_snapshot
+            .domains
+            .iter()
+            .filter(|d| state.threat_feed.check_domain(d).is_some())
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Dynamic color status bar summarizing active connection, DNS, and YARA firewall security
     {
         let (bar_color, glyph, headline, detail, threat_count) = match &data.connections {
             None => (
                 GOOD,
                 "✔",
-                "Network activity: Scanning active connections…",
-                "Checking live TCP/UDP connections against threat intelligence.".to_owned(),
+                "Firewall: Scanning active connections…",
+                "Checking live TCP/UDP connections and DNS lookups against threat intelligence."
+                    .to_owned(),
                 0usize,
             ),
             Some(Err(e)) => (
                 BAD,
                 "!",
-                "Network activity: Attention required",
+                "Firewall: Attention required",
                 format!("Unable to inspect live connections ({e})."),
                 0usize,
             ),
             Some(Ok(conns)) => {
                 let total = conns.len();
-                let threats = if state.settings.abuse_ch_feed_enabled {
+                let conn_threats = if state.settings.abuse_ch_feed_enabled {
                     conns
                         .iter()
                         .filter(|c| {
-                            c.remote
-                                .map(|r| r.ip().to_string())
+                            let ip = c.remote.map(|r| r.ip().to_string());
+                            let ip_hit = ip
                                 .as_deref()
-                                .and_then(|ip| state.threat_feed.check_ip(ip))
-                                .is_some()
+                                .and_then(|s| state.threat_feed.check_ip(s))
+                                .is_some();
+                            let dom_hit = ip
+                                .as_deref()
+                                .and_then(|s| state.dns_snapshot.ip_to_domain.get(s))
+                                .and_then(|d| state.threat_feed.check_domain(d))
+                                .is_some();
+                            ip_hit || dom_hit
                         })
                         .count()
                 } else {
                     0
                 };
-                if threats > 0 {
+                let dns_hits = malicious_dns_domains.len();
+                let yara_hits = state.fw_yara_blocked.len();
+                let total_alerts = conn_threats + dns_hits + yara_hits;
+                if total_alerts > 0 {
                     (
                         BAD,
                         "!",
-                        "Network activity: Attention required",
+                        "Firewall: Attention required",
                         format!(
-                            "{threats} of {total} active connection(s) matched threat intelligence indicators — review and block below."
+                            "{conn_threats} flagged connection(s) · {dns_hits} malicious DNS domain(s) · {yara_hits} YARA-blocked app(s)"
                         ),
-                        threats,
+                        total_alerts,
                     )
                 } else {
+                    let dom_count = state.dns_snapshot.domains.len();
                     (
                         GOOD,
                         "✔",
-                        "Network activity: All connections safe",
+                        "Firewall: All connections safe",
                         format!(
-                            "{total} active connections checked — all recognised and clear of known threat indicators."
+                            "{total} active connections · {dom_count} cached DNS domains checked — clear of known threats."
                         ),
                         0,
                     )
@@ -1209,29 +1511,77 @@ pub fn show_packet_trace(
     }
     ui.add_space(6.0);
 
-    crate::theme::card(ui, "Network Activity — Live Connections & Threat Intel", |ui| {
+    // Coexistence / Windows Firewall profile strip
+    if state.coexistence.has_third_party_firewall() || !malicious_dns_domains.is_empty() {
         ui.horizontal_wrapped(|ui| {
+            if state.coexistence.has_third_party_firewall() {
+                status_badge(
+                    ui,
+                    &format!(
+                        "Coexistence: {} firewall active (passive DNS/IP monitoring + Windows Firewall rules)",
+                        state.coexistence.firewall_summary()
+                    ),
+                    ACCENT,
+                );
+            }
+            if !malicious_dns_domains.is_empty() {
+                let sample: Vec<&str> = malicious_dns_domains
+                    .iter()
+                    .take(3)
+                    .map(String::as_str)
+                    .collect();
+                status_badge(
+                    ui,
+                    &format!("Malicious DNS cached: {}", sample.join(", ")),
+                    BAD,
+                );
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    crate::theme::card(ui, "Two-Way Firewall — Apps, DNS & Windows Firewall Rules", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (FirewallTab::Apps, "Apps"),
+                (FirewallTab::Connections, "All connections"),
+                (FirewallTab::Rules, "Firewall rules"),
+            ] {
+                if ui
+                    .selectable_label(state.firewall_tab == tab, label)
+                    .clicked()
+                {
+                    state.firewall_tab = tab;
+                    if tab == FirewallTab::Rules {
+                        state.start_fw_rules_refresh(ui.ctx());
+                    }
+                }
+            }
+            ui.separator();
             ui.add(
                 egui::TextEdit::singleline(&mut state.packet_filter)
-                    .hint_text("Filter by process, IP, port, or state…")
-                    .desired_width(260.0),
+                    .hint_text("Filter by app, domain, IP, or port…")
+                    .desired_width(220.0),
             );
-            ui.checkbox(&mut state.threats_only, "Threats only");
+            if state.firewall_tab != FirewallTab::Rules {
+                ui.checkbox(&mut state.threats_only, "Threats only");
+            }
             if ui
                 .add_enabled(
                     !state.feed_busy,
                     egui::Button::new(if state.feed_busy {
                         "Updating abuse.ch…"
                     } else {
-                        "Refresh abuse.ch feed"
+                        "Refresh threat feed"
                     }),
                 )
                 .clicked()
             {
                 state.start_feed_update(ui.ctx());
+                state.start_dns_refresh(ui.ctx());
             }
             let feed_label = format!(
-                "abuse.ch: {} C2 IPs · {} malicious domains",
+                "abuse.ch: {} IPs · {} domains",
                 state.threat_feed.malicious_ips.len(),
                 state.threat_feed.malicious_domains.len()
             );
@@ -1244,7 +1594,22 @@ pub fn show_packet_trace(
                     GOOD
                 },
             );
+            if let Some((dom, priv_p, pub_p)) = state.fw_profiles {
+                let any_on = dom || priv_p || pub_p;
+                status_badge(
+                    ui,
+                    if any_on {
+                        "Windows Firewall: Active"
+                    } else {
+                        "Windows Firewall: Off"
+                    },
+                    if any_on { GOOD } else { WARN },
+                );
+            }
         });
+        ui.weak(
+            "Quiet protection: clean apps connect without prompts; outbound apps matching YARA-X rules or abuse.ch C2 IPs are blocked automatically.",
+        );
         ui.add_space(6.0);
 
         let proc_map: HashMap<u32, (&str, f64, f64, Option<&str>)> = data
@@ -1266,102 +1631,520 @@ pub fn show_packet_trace(
 
         let filter = state.packet_filter.trim().to_ascii_lowercase();
 
-        egui::ScrollArea::vertical()
-            .id_salt("packet_trace_table_scroll")
-            .show(ui, |ui| match &data.connections {
-                None => {
-                    ui.weak("Loading live TCP/UDP connections…");
-                }
-                Some(Err(e)) => {
-                    ui.colored_label(crate::theme::text_color(ui, BAD), format!("Trace error: {e}"));
-                }
-                Some(Ok(conns)) => {
-                    let mut shown = 0usize;
-                    egui::Grid::new("packet_trace_grid")
-                        .num_columns(7)
-                        .striped(true)
-                        .spacing([10.0, 4.0])
-                        .show(ui, |ui| {
-                            for h in [
-                                "Process",
-                                "Proto",
-                                "Local",
-                                "Remote",
-                                "Traffic (In / Out)",
-                                "Threat Intel",
-                                "Action",
-                            ] {
-                                ui.strong(h);
+        match state.firewall_tab {
+            FirewallTab::Apps => {
+                egui::ScrollArea::vertical()
+                    .id_salt("firewall_apps_scroll")
+                    .show(ui, |ui| match &data.connections {
+                        None => {
+                            ui.weak("Loading live TCP/UDP connections…");
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(
+                                crate::theme::text_color(ui, BAD),
+                                format!("Firewall trace error: {e}"),
+                            );
+                        }
+                        Some(Ok(conns)) => {
+                            struct AppGroup<'a> {
+                                key: String,
+                                name: &'a str,
+                                path: Option<&'a str>,
+                                pids: HashSet<u32>,
+                                rx_rate: f64,
+                                tx_rate: f64,
+                                conn_count: usize,
+                                domains: Vec<String>,
+                                threats: Vec<String>,
+                                endpoints: Vec<(String, String, Option<String>)>,
                             }
-                            ui.end_row();
-
-                            for c in conns.iter().take(400) {
-                                let (pname, rx_rate, tx_rate, path) = proc_map
+                            let mut groups: HashMap<String, AppGroup<'_>> = HashMap::new();
+                            for c in conns {
+                                let (pname, rx, tx, path) = proc_map
                                     .get(&c.pid)
                                     .copied()
                                     .unwrap_or(("<exited>", 0.0, 0.0, None));
+                                let key = path
+                                    .map(|p| p.to_ascii_lowercase())
+                                    .unwrap_or_else(|| pname.to_ascii_lowercase());
+                                let entry = groups.entry(key.clone()).or_insert_with(|| AppGroup {
+                                    key,
+                                    name: pname,
+                                    path,
+                                    pids: HashSet::new(),
+                                    rx_rate: 0.0,
+                                    tx_rate: 0.0,
+                                    conn_count: 0,
+                                    domains: Vec::new(),
+                                    threats: Vec::new(),
+                                    endpoints: Vec::new(),
+                                });
+                                if entry.pids.insert(c.pid) {
+                                    entry.rx_rate += rx;
+                                    entry.tx_rate += tx;
+                                }
+                                entry.conn_count += 1;
                                 let remote_ip = c.remote.map(|r| r.ip().to_string());
                                 let remote_str = c
                                     .remote
                                     .map_or_else(|| "*:*".into(), |r| r.to_string());
-                                let threat = if state.settings.abuse_ch_feed_enabled {
-                                    remote_ip
+                                let domain = remote_ip
+                                    .as_deref()
+                                    .and_then(|ip| state.dns_snapshot.ip_to_domain.get(ip))
+                                    .cloned();
+                                if let Some(d) = &domain
+                                    && !entry.domains.contains(d)
+                                {
+                                    entry.domains.push(d.clone());
+                                }
+                                if state.settings.abuse_ch_feed_enabled {
+                                    if let Some(t) = remote_ip
                                         .as_deref()
                                         .and_then(|ip| state.threat_feed.check_ip(ip))
-                                } else {
-                                    None
-                                };
-                                if state.threats_only && threat.is_none() {
+                                    {
+                                        let label = format!("{} ({})", t.category, t.source);
+                                        if !entry.threats.contains(&label) {
+                                            entry.threats.push(label);
+                                        }
+                                    }
+                                    if let Some(t) = domain
+                                        .as_deref()
+                                        .and_then(|d| state.threat_feed.check_domain(d))
+                                    {
+                                        let label = format!("DNS {} ({})", t.category, t.source);
+                                        if !entry.threats.contains(&label) {
+                                            entry.threats.push(label);
+                                        }
+                                    }
+                                }
+                                if entry.endpoints.len() < 16 {
+                                    entry.endpoints.push((
+                                        format!("{:?}", c.protocol),
+                                        remote_str,
+                                        domain,
+                                    ));
+                                }
+                            }
+
+                            // Also include any YARA-blocked apps even if their sockets closed
+                            let mut rows: Vec<AppGroup<'_>> = groups.into_values().collect();
+                            for r in &mut rows {
+                                if let Some(rule) = state.fw_yara_blocked.get(&r.key) {
+                                    let label = format!("YARA-X: {rule}");
+                                    if !r.threats.contains(&label) {
+                                        r.threats.push(label);
+                                    }
+                                }
+                            }
+                            rows.sort_by(|a, b| {
+                                b.threats
+                                    .is_empty()
+                                    .cmp(&a.threats.is_empty())
+                                    .then_with(|| b.conn_count.cmp(&a.conn_count))
+                                    .then_with(|| {
+                                        a.name
+                                            .to_ascii_lowercase()
+                                            .cmp(&b.name.to_ascii_lowercase())
+                                    })
+                            });
+
+                            let mut shown = 0usize;
+                            for app in rows {
+                                if state.threats_only && app.threats.is_empty() {
                                     continue;
                                 }
-                                let proto = format!("{:?}", c.protocol);
-                                let local_str = c.local.to_string();
-                                if !filter.is_empty()
-                                    && !pname.to_ascii_lowercase().contains(&filter)
-                                    && !remote_str.to_ascii_lowercase().contains(&filter)
-                                    && !local_str.to_ascii_lowercase().contains(&filter)
-                                    && !proto.to_ascii_lowercase().contains(&filter)
-                                {
-                                    continue;
+                                if !filter.is_empty() {
+                                    let name_hit = app.name.to_ascii_lowercase().contains(&filter);
+                                    let path_hit = app
+                                        .path
+                                        .is_some_and(|p| p.to_ascii_lowercase().contains(&filter));
+                                    let dom_hit = app
+                                        .domains
+                                        .iter()
+                                        .any(|d| d.to_ascii_lowercase().contains(&filter));
+                                    let ep_hit = app
+                                        .endpoints
+                                        .iter()
+                                        .any(|(_, r, _)| r.to_ascii_lowercase().contains(&filter));
+                                    if !name_hit && !path_hit && !dom_hit && !ep_hit {
+                                        continue;
+                                    }
                                 }
                                 shown += 1;
-                                ui.label(format!("{pname} ({})", c.pid));
-                                ui.weak(proto);
-                                ui.monospace(local_str);
-                                ui.monospace(remote_str);
-                                ui.weak(format!(
-                                    "{}/s · {}/s",
-                                    format_bytes(rx_rate),
-                                    format_bytes(tx_rate)
-                                ));
-                                if let Some(t) = threat {
-                                    status_badge(ui, &format!("{} ({})", t.category, t.source), BAD);
-                                } else {
-                                    ui.weak("Clean");
-                                }
-                                if let Some(exe_path) = path {
-                                    if ui.small_button("Block").clicked() {
-                                        cmds.push(UiCommand::Firewall {
-                                            path: exe_path.to_owned(),
-                                            block: true,
-                                        });
+                                let is_blocked = app
+                                    .path
+                                    .is_some_and(|p| blocked_paths.contains(&p.to_ascii_lowercase()));
+                                let expanded = state.fw_expanded_apps.contains(&app.key);
+
+                                crate::theme::panel(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let arrow = if expanded { "▾" } else { "▸" };
+                                        if ui
+                                            .small_button(arrow)
+                                            .on_hover_text("Show active connections & domains")
+                                            .clicked()
+                                        {
+                                            if expanded {
+                                                state.fw_expanded_apps.remove(&app.key);
+                                            } else {
+                                                state.fw_expanded_apps.insert(app.key.clone());
+                                            }
+                                        }
+                                        ui.strong(app.name);
+                                        ui.weak(format!(
+                                            "{} conn · {} PID · ↓{}/s ↑{}/s",
+                                            app.conn_count,
+                                            app.pids.len(),
+                                            format_bytes(app.rx_rate),
+                                            format_bytes(app.tx_rate),
+                                        ));
+                                        if !app.domains.is_empty() {
+                                            let preview: Vec<&str> = app
+                                                .domains
+                                                .iter()
+                                                .take(2)
+                                                .map(String::as_str)
+                                                .collect();
+                                            let extra = if app.domains.len() > 2 {
+                                                format!(" +{}", app.domains.len() - 2)
+                                            } else {
+                                                String::new()
+                                            };
+                                            ui.weak(format!("DNS: {}{extra}", preview.join(", ")));
+                                        }
+                                        if !app.threats.is_empty() {
+                                            status_badge(ui, &app.threats.join(" · "), BAD);
+                                        } else if is_blocked {
+                                            status_badge(ui, "Blocked", WARN);
+                                        } else {
+                                            status_badge(ui, "Allowed", GOOD);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if let Some(exe_path) = app.path {
+                                                    if is_blocked {
+                                                        if ui
+                                                            .button(
+                                                                RichText::new("Allow").color(
+                                                                    crate::theme::text_color(
+                                                                        ui, GOOD,
+                                                                    ),
+                                                                ),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            cmds.push(UiCommand::Firewall {
+                                                                path: exe_path.to_owned(),
+                                                                block: false,
+                                                            });
+                                                            state.start_fw_rules_refresh(ui.ctx());
+                                                        }
+                                                    } else if ui
+                                                        .button(
+                                                            RichText::new("Block").color(
+                                                                crate::theme::text_color(ui, BAD),
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        cmds.push(UiCommand::Firewall {
+                                                            path: exe_path.to_owned(),
+                                                            block: true,
+                                                        });
+                                                        state.start_fw_rules_refresh(ui.ctx());
+                                                    }
+                                                } else {
+                                                    ui.weak("System / exited");
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if expanded {
+                                        ui.add_space(4.0);
+                                        if let Some(exe_path) = app.path {
+                                            ui.weak(exe_path);
+                                        }
+                                        for (proto, remote, dom) in &app.endpoints {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(20.0);
+                                                ui.weak(proto);
+                                                ui.monospace(remote);
+                                                if let Some(d) = dom {
+                                                    ui.label(
+                                                        RichText::new(d).color(
+                                                            crate::theme::text_color(ui, ACCENT),
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                        }
                                     }
+                                });
+                                ui.add_space(3.0);
+                            }
+
+                            if shown == 0 {
+                                ui.add_space(6.0);
+                                ui.weak(if state.threats_only {
+                                    "No apps match threat intelligence or YARA-X alerts."
                                 } else {
-                                    ui.weak("—");
+                                    "No apps match the current filter."
+                                });
+                            }
+                        }
+                    });
+            }
+            FirewallTab::Connections => {
+                egui::ScrollArea::vertical()
+                    .id_salt("packet_trace_table_scroll")
+                    .show(ui, |ui| match &data.connections {
+                        None => {
+                            ui.weak("Loading live TCP/UDP connections…");
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(
+                                crate::theme::text_color(ui, BAD),
+                                format!("Trace error: {e}"),
+                            );
+                        }
+                        Some(Ok(conns)) => {
+                            let mut shown = 0usize;
+                            egui::Grid::new("packet_trace_grid")
+                                .num_columns(7)
+                                .striped(true)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "Process",
+                                        "Proto",
+                                        "Local",
+                                        "Remote / Domain",
+                                        "Traffic (In / Out)",
+                                        "Threat Intel",
+                                        "Action",
+                                    ] {
+                                        ui.strong(h);
+                                    }
+                                    ui.end_row();
+
+                                    for c in conns.iter().take(400) {
+                                        let (pname, rx_rate, tx_rate, path) = proc_map
+                                            .get(&c.pid)
+                                            .copied()
+                                            .unwrap_or(("<exited>", 0.0, 0.0, None));
+                                        let remote_ip = c.remote.map(|r| r.ip().to_string());
+                                        let remote_str = c
+                                            .remote
+                                            .map_or_else(|| "*:*".into(), |r| r.to_string());
+                                        let domain = remote_ip
+                                            .as_deref()
+                                            .and_then(|ip| state.dns_snapshot.ip_to_domain.get(ip))
+                                            .map(String::as_str);
+                                        let threat = if state.settings.abuse_ch_feed_enabled {
+                                            remote_ip
+                                                .as_deref()
+                                                .and_then(|ip| state.threat_feed.check_ip(ip))
+                                                .or_else(|| {
+                                                    domain.and_then(|d| {
+                                                        state.threat_feed.check_domain(d)
+                                                    })
+                                                })
+                                        } else {
+                                            None
+                                        };
+                                        if state.threats_only && threat.is_none() {
+                                            continue;
+                                        }
+                                        let proto = format!("{:?}", c.protocol);
+                                        let local_str = c.local.to_string();
+                                        if !filter.is_empty()
+                                            && !pname.to_ascii_lowercase().contains(&filter)
+                                            && !remote_str.to_ascii_lowercase().contains(&filter)
+                                            && !local_str.to_ascii_lowercase().contains(&filter)
+                                            && !proto.to_ascii_lowercase().contains(&filter)
+                                            && !domain.is_some_and(|d| {
+                                                d.to_ascii_lowercase().contains(&filter)
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        ui.label(format!("{pname} ({})", c.pid));
+                                        ui.weak(proto);
+                                        ui.monospace(local_str);
+                                        if let Some(d) = domain {
+                                            ui.horizontal(|ui| {
+                                                ui.monospace(&remote_str);
+                                                ui.weak(format!("({d})"));
+                                            });
+                                        } else {
+                                            ui.monospace(&remote_str);
+                                        }
+                                        ui.weak(format!(
+                                            "{}/s · {}/s",
+                                            format_bytes(rx_rate),
+                                            format_bytes(tx_rate)
+                                        ));
+                                        if let Some(t) = threat {
+                                            status_badge(
+                                                ui,
+                                                &format!("{} ({})", t.category, t.source),
+                                                BAD,
+                                            );
+                                        } else {
+                                            ui.weak("Clean");
+                                        }
+                                        if let Some(exe_path) = path {
+                                            let is_blocked = blocked_paths
+                                                .contains(&exe_path.to_ascii_lowercase());
+                                            if is_blocked {
+                                                if ui.small_button("Allow").clicked() {
+                                                    cmds.push(UiCommand::Firewall {
+                                                        path: exe_path.to_owned(),
+                                                        block: false,
+                                                    });
+                                                }
+                                            } else if ui.small_button("Block").clicked() {
+                                                cmds.push(UiCommand::Firewall {
+                                                    path: exe_path.to_owned(),
+                                                    block: true,
+                                                });
+                                            }
+                                        } else {
+                                            ui.weak("—");
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            if shown == 0 {
+                                ui.add_space(6.0);
+                                ui.weak(if state.threats_only {
+                                    "No connections match abuse.ch threat intelligence indicators."
+                                } else {
+                                    "No connections match the current filter."
+                                });
+                            }
+                        }
+                    });
+            }
+            FirewallTab::Rules => {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut state.fw_rules_all,
+                            "Include all Windows Firewall rules",
+                        )
+                        .changed()
+                    {
+                        state.start_fw_rules_refresh(ui.ctx());
+                    }
+                    if ui
+                        .add_enabled(!state.fw_busy, egui::Button::new("Refresh rules"))
+                        .clicked()
+                    {
+                        state.start_fw_rules_refresh(ui.ctx());
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.fw_custom_ip)
+                            .hint_text("Block IP address (e.g. 203.0.113.5)…")
+                            .desired_width(210.0),
+                    );
+                    if ui.button("Block IP").clicked() {
+                        let ip = state.fw_custom_ip.trim().to_owned();
+                        if !ip.is_empty() {
+                            state.fw_custom_ip.clear();
+                            let ip_bg = ip.clone();
+                            std::thread::spawn(move || {
+                                let _ = wtm_core::firewall::block_ip(
+                                    &ip_bg,
+                                    "Manual block from TaskCat Firewall",
+                                );
+                            });
+                            state.status_notice =
+                                Some((WARN, format!("Blocked IP {ip} in Windows Firewall.")));
+                            state.start_fw_rules_refresh(ui.ctx());
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+
+                let mut remove_name: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("firewall_rules_scroll")
+                    .show(ui, |ui| {
+                        let filtered: Vec<&wtm_core::firewall::FirewallRuleInfo> = state
+                            .fw_rules
+                            .iter()
+                            .filter(|r| {
+                                filter.is_empty()
+                                    || r.name.to_ascii_lowercase().contains(&filter)
+                                    || r.program.to_ascii_lowercase().contains(&filter)
+                                    || r.remote_addresses.to_ascii_lowercase().contains(&filter)
+                            })
+                            .collect();
+                        if filtered.is_empty() {
+                            ui.weak(if state.fw_rules_all {
+                                "No Windows Firewall rules match the current filter."
+                            } else {
+                                "No TaskCat Firewall rules yet. Block an app from the Apps tab or add an IP above."
+                            });
+                            return;
+                        }
+                        egui::Grid::new("firewall_rules_grid")
+                            .num_columns(6)
+                            .striped(true)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    "Rule",
+                                    "Direction",
+                                    "Action",
+                                    "App / Remote IP",
+                                    "Source",
+                                    "Manage",
+                                ] {
+                                    ui.strong(h);
                                 }
                                 ui.end_row();
-                            }
-                        });
-                    if shown == 0 {
-                        ui.add_space(6.0);
-                        ui.weak(if state.threats_only {
-                            "No connections match abuse.ch threat intelligence indicators."
-                        } else {
-                            "No connections match the current filter."
-                        });
-                    }
+                                for r in filtered.into_iter().take(250) {
+                                    ui.label(&r.name);
+                                    ui.weak(&r.direction);
+                                    status_badge(
+                                        ui,
+                                        &r.action,
+                                        if r.action == "Block" { BAD } else { GOOD },
+                                    );
+                                    let target = if !r.program.is_empty() {
+                                        r.program.as_str()
+                                    } else if !r.remote_addresses.is_empty() {
+                                        r.remote_addresses.as_str()
+                                    } else {
+                                        "Any"
+                                    };
+                                    ui.weak(target);
+                                    ui.weak(if r.owned { "TaskCat" } else { "Windows" });
+                                    if r.owned {
+                                        if ui.small_button("Remove").clicked() {
+                                            remove_name = Some(r.name.clone());
+                                        }
+                                    } else {
+                                        ui.weak("—");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if let Some(name) = remove_name {
+                    let name_bg = name.clone();
+                    std::thread::spawn(move || {
+                        let _ = wtm_core::firewall::remove_rule(&name_bg);
+                    });
+                    state.fw_rules.retain(|r| r.name != name);
                 }
-            });
+            }
+        }
     });
 }
 
@@ -1456,12 +2239,38 @@ pub fn show_virus_scanner(
                         .changed();
                 });
                 ui.horizontal_wrapped(|ui| {
-                    changed |= ui
-                        .checkbox(
-                            &mut state.settings.low_memory_mode,
-                            "Low-Memory Mode (YARA-X only in real-time; full engine on-demand)",
-                        )
-                        .changed();
+                    let lm_resp = ui.checkbox(
+                        &mut state.settings.low_memory_mode,
+                        "Low-Memory Mode (YARA-X only in real-time; full engine on-demand)",
+                    );
+                    if lm_resp.changed() {
+                        state.settings.low_memory_user_override = true;
+                        changed = true;
+                    }
+                    if state.coexistence.has_third_party_av()
+                        && !state.settings.low_memory_user_override
+                    {
+                        status_badge(
+                            ui,
+                            &format!(
+                                "Auto-enabled: {} detected",
+                                state.coexistence.av_summary()
+                            ),
+                            ACCENT,
+                        );
+                    } else if state.settings.low_memory_user_override {
+                        if ui
+                            .small_button("Reset to automatic")
+                            .on_hover_text(
+                                "Re-enable automatic Low-Memory Mode detection on launch when another AV is running",
+                            )
+                            .clicked()
+                        {
+                            state.settings.low_memory_user_override = false;
+                            state.settings.low_memory_mode = state.coexistence.has_third_party_av();
+                            changed = true;
+                        }
+                    }
                 });
                 if changed {
                     state.persist_settings();
@@ -2238,7 +3047,7 @@ pub fn show_security_updates(
                     }
                 });
                 ui.add_space(4.0);
-                ui.weak("Combines Feodo Tracker botnet C2 IPs and URLhaus malicious domains for local Network activity matching.");
+                ui.weak("Combines Feodo Tracker botnet C2 IPs and URLhaus malicious domains for local Firewall matching.");
             });
         });
 }
