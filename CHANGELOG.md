@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-17
+
+### Added
+
+- **Modern UI Overhaul**: Replaced legacy checkboxes across Security settings with smooth **iPhone-style animated pill toggle switches** and plain-English descriptions, added subtle **140ms page-transition animations**, and unified cards under the Dark Gray & Orange theme.
+- **3 Clear Sidebar Pillars (`Monitor` · `Secure` · `Optimize`) + `Housecat`**: Streamlined navigation across Basic and Advanced modes, moved **Services** into **Monitor**, renamed **Sensors & cooling** to **Temps** at the bottom of **Monitor**, and kept **Settings** and **About** always accessible.
+- **Live Real-Time Protection in Action (Anti-Virus)**: Moved **Real-Time Protection Modules** into **Security settings** and added a live activity card to **Anti-Virus** displaying the last automatically scanned file and process with real-time verdicts.
+- **Firewall Reverse-DNS, App Icons & Listening Ports**: Added cached background reverse-DNS (`getnameinfo`) so active remote IPs resolve to domain names even behind DNS-over-HTTPS, added 16×16 app icons beside processes, and integrated **Listening ports** into **Firewall** (removing the redundant Network and Ports sidebar pages).
+- **Unified Toolkit & PC Optimizer**: Consolidated **Startup apps**, **Installed apps**, **Users**, and a conditional **Intel** tab (Intel BD-PROCHOT control, shown only on Intel CPUs) into **Toolkit & Optimizer** alongside Cleanup, RAM Cleaner, Win11 Tweaks, Scheduled Tasks, and System Repair.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added

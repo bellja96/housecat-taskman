@@ -58,21 +58,32 @@ impl Tab {
                 | Self::Processes
                 | Self::Performance
                 | Self::Disks
-                | Self::Sensors
                 | Self::Hardware
+                | Self::Services
+                | Self::Sensors
                 | Self::SecurityOverview
                 | Self::PacketTrace
                 | Self::VirusScanner
                 | Self::SecuritySettings
-                | Self::Startup
-                | Self::Services
+                | Self::Toolkit
                 | Self::Settings
                 | Self::About
         )
     }
 }
 
-/// Basic mode trims the sidebar and Overview page to essential monitoring and security.
+/// Sub-sections inside Toolkit & PC Optimizer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ToolkitSection {
+    #[default]
+    Optimizer,
+    Startup,
+    InstalledApps,
+    Users,
+    Intel,
+}
+
+/// Basic mode trims the sidebar and Overview page to essential monitoring, security, and optimization.
 /// Advanced mode exposes all pages and full Overview cards.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UiMode {
@@ -81,37 +92,32 @@ pub enum UiMode {
     Advanced,
 }
 
-/// Navigation follows the task: observe, security, protect, inspect the system, configure.
-const NAV: [(Tab, crate::navigation::Icon, &str); 29] = {
+/// Navigation follows the 3 pillars: Monitor, Secure, Optimize (+ Housecat).
+const NAV: [(Tab, crate::navigation::Icon, &str); 24] = {
     use crate::navigation::Icon as I;
     [
         (Tab::Overview, I::Overview, "Overview"),
         (Tab::Processes, I::Processes, "Processes"),
         (Tab::Performance, I::Performance, "Performance"),
         (Tab::Disks, I::Disk, "Disks"),
-        (Tab::Sensors, I::Sensors, "Sensors & cooling"),
         (Tab::Hardware, I::Cpu, "Hardware specifications"),
+        (Tab::Services, I::Services, "Services"),
         (Tab::History, I::History, "App history"),
         (Tab::Containers, I::Containers, "Containers"),
+        (Tab::Sensors, I::Sensors, "Temps"),
         (Tab::SecurityOverview, I::Shield, "Security overview"),
         (Tab::PacketTrace, I::Network, "Firewall"),
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security updates"),
         (Tab::SecuritySettings, I::Settings, "Security settings"),
+        (Tab::Toolkit, I::Toolkit, "Toolkit & Optimizer"),
         (Tab::Governor, I::Shield, "Governor"),
         (Tab::Limits, I::Limits, "Limits"),
         (Tab::Cores, I::Cpu, "Cores"),
         (Tab::AppPower, I::Power, "App power"),
         (Tab::KillList, I::Stop, "Kill list"),
         (Tab::Events, I::Events, "Events"),
-        (Tab::InstalledApps, I::Containers, "Installed apps"),
-        (Tab::Startup, I::Startup, "Startup apps"),
-        (Tab::Services, I::Services, "Services"),
-        (Tab::Users, I::Users, "Users"),
-        (Tab::Network, I::Network, "Network"),
-        (Tab::Ports, I::Ports, "Ports"),
-        (Tab::Toolkit, I::Toolkit, "Toolkit"),
         (Tab::Settings, I::Settings, "Settings"),
         (Tab::About, I::About, "About"),
     ]
@@ -900,11 +906,9 @@ fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
             continue;
         }
         let group = match tab {
-            Tab::Overview => Some(crate::i18n::tr("MONITOR")),
-            Tab::SecurityOverview => Some("SECURITY"),
-            Tab::Governor => Some(crate::i18n::tr("PROTECT")),
-            Tab::InstalledApps if !basic => Some(crate::i18n::tr("SYSTEM")),
-            Tab::Startup if basic => Some(crate::i18n::tr("SYSTEM")),
+            Tab::Overview => Some("MONITOR"),
+            Tab::SecurityOverview => Some("SECURE"),
+            Tab::Toolkit => Some("OPTIMIZE"),
             Tab::Settings => Some("HOUSECAT"),
             _ => None,
         };
@@ -1052,6 +1056,10 @@ struct UiState {
     theme_dark_orange_v140: bool,
     /// Basic vs Advanced UI view mode.
     ui_mode: UiMode,
+    /// Active section inside Toolkit & PC Optimizer.
+    toolkit_section: ToolkitSection,
+    /// Tracks the last tab switch for smooth page-transition animations.
+    tab_anim: (Tab, Instant),
     tray_on_close: bool,
     #[cfg(test)]
     tray_available_for_test: bool,
@@ -1506,6 +1514,8 @@ impl Default for UiState {
             overview_default_v126: true,
             theme_dark_orange_v140: true,
             ui_mode: UiMode::Basic,
+            toolkit_section: ToolkitSection::Optimizer,
+            tab_anim: (Tab::Overview, Instant::now()),
             tray_on_close: true,
             #[cfg(test)]
             tray_available_for_test: false,
@@ -2141,6 +2151,17 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 let now = Instant::now();
+                if state.tab_anim.0 != state.tab {
+                    state.tab_anim = (state.tab, now);
+                }
+                let anim_t = (now.saturating_duration_since(state.tab_anim.1).as_secs_f32() / 0.14)
+                    .clamp(0.0, 1.0);
+                if anim_t < 1.0 {
+                    let eased = 1.0 - (1.0 - anim_t).powi(3);
+                    ui.add_space((1.0 - eased) * 7.0);
+                    ui.multiply_opacity(0.35 + 0.65 * eased);
+                    ui.ctx().request_repaint();
+                }
                 state.security_center.ensure_realtime_started(ui.ctx());
                 state.security_center.poll_background(ui.ctx());
                 state.security_center.poll_heuristics(&data, ui.ctx());
@@ -2481,12 +2502,104 @@ impl eframe::App for App {
                         );
                     }
                     Tab::Toolkit => {
-                        let procs = data
-                            .snapshot
+                        let is_intel = data
+                            .hardware
+                            .bd_prochot
                             .as_ref()
-                            .map(|s| s.processes.as_slice())
-                            .unwrap_or(&[]);
-                        state.toolkit.show(ui, procs);
+                            .is_some_and(|b| b.intel_cpu);
+                        if !is_intel && state.toolkit_section == ToolkitSection::Intel {
+                            state.toolkit_section = ToolkitSection::Optimizer;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let mut tabs = vec![
+                                (ToolkitSection::Optimizer, "Optimizer & Cleanup"),
+                                (ToolkitSection::Startup, "Startup apps"),
+                                (ToolkitSection::InstalledApps, "Installed apps"),
+                                (ToolkitSection::Users, "Users"),
+                            ];
+                            if is_intel {
+                                tabs.push((ToolkitSection::Intel, "Intel"));
+                            }
+                            for (sec, label) in tabs {
+                                crate::theme::choice(ui, &mut state.toolkit_section, sec, label);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        match state.toolkit_section {
+                            ToolkitSection::Optimizer => {
+                                let procs = data
+                                    .snapshot
+                                    .as_ref()
+                                    .map(|s| s.processes.as_slice())
+                                    .unwrap_or(&[]);
+                                state.toolkit.show(ui, procs);
+                            }
+                            ToolkitSection::Startup => {
+                                if let Some(cmd) = views::startup(
+                                    ui,
+                                    &data,
+                                    &mut state.selected_startup,
+                                    &mut state.startup_filter,
+                                ) {
+                                    service_cmds.push(cmd);
+                                }
+                            }
+                            ToolkitSection::InstalledApps => {
+                                ui.horizontal_wrapped(|ui| {
+                                    crate::theme::choice(
+                                        ui,
+                                        &mut state.applications_page,
+                                        0,
+                                        crate::i18n::tr("Desktop apps"),
+                                    );
+                                    crate::theme::choice(
+                                        ui,
+                                        &mut state.applications_page,
+                                        1,
+                                        crate::i18n::tr("Store apps"),
+                                    );
+                                    crate::theme::choice(
+                                        ui,
+                                        &mut state.applications_page,
+                                        2,
+                                        crate::i18n::tr("Package updates"),
+                                    );
+                                });
+                                let settings = if state.applications_page == 0 {
+                                    state.installed_apps.show(ui)
+                                } else {
+                                    state.packages.show(ui, state.applications_page == 1)
+                                };
+                                if settings {
+                                    service_cmds.push(UiCommand::Run {
+                                        line: "ms-settings:appsfeatures".into(),
+                                        elevated: false,
+                                    });
+                                }
+                            }
+                            ToolkitSection::Users => {
+                                if let Some((id, user, op)) = views::users(ui, &data) {
+                                    if op == crate::backend::SessionOp::Message {
+                                        let me = std::env::var("USERNAME").unwrap_or_default();
+                                        let title =
+                                            crate::i18n::format("Message from {0}", &[me]);
+                                        state.compose_message =
+                                            Some((id, user, title, String::new()));
+                                    } else {
+                                        state.confirm_session = Some((id, user, op));
+                                    }
+                                }
+                            }
+                            ToolkitSection::Intel => {
+                                if let Some(bd) =
+                                    data.hardware.bd_prochot.as_ref().filter(|b| b.intel_cpu)
+                                {
+                                    crate::sensors::bd_prochot_card(ui, &data, bd);
+                                } else {
+                                    ui.weak("Waiting for Intel CPU hardware telemetry…");
+                                }
+                            }
+                        }
                     }
                     Tab::About => {
                         let ctx = ui.ctx().clone();
@@ -3115,6 +3228,12 @@ impl eframe::App for App {
         let due = match state.tab {
             Tab::Sensors => Some((Panel::Sensors, Duration::from_secs(2))),
             Tab::Users => Some((Panel::Users, Duration::from_secs(5))),
+            Tab::Toolkit => match state.toolkit_section {
+                ToolkitSection::Startup => Some((Panel::Startup, Duration::from_secs(10))),
+                ToolkitSection::Users => Some((Panel::Users, Duration::from_secs(5))),
+                ToolkitSection::Intel => Some((Panel::Sensors, Duration::from_secs(2))),
+                _ => Some((Panel::Sensors, Duration::from_secs(15))),
+            },
             Tab::Network | Tab::Ports | Tab::PacketTrace => {
                 Some((Panel::Network, Duration::from_secs(2)))
             }

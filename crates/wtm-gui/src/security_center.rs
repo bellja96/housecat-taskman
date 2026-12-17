@@ -40,6 +40,7 @@ pub enum FirewallTab {
     #[default]
     Apps,
     Connections,
+    Ports,
     Rules,
 }
 
@@ -537,7 +538,7 @@ impl SecurityCenterState {
         });
     }
 
-    pub fn start_dns_refresh(&mut self, ctx: &egui::Context) {
+    pub fn start_dns_refresh(&mut self, active_ips: Vec<String>, ctx: &egui::Context) {
         if self.dns_busy {
             return;
         }
@@ -546,7 +547,7 @@ impl SecurityCenterState {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let snap = wtm_core::dns_monitor::capture_snapshot();
+            let snap = wtm_core::dns_monitor::capture_snapshot(&active_ips);
             let _ = tx.send(WorkerEvent::DnsUpdated(snap));
             ctx.request_repaint();
         });
@@ -1362,290 +1363,363 @@ pub fn show_overview(
     nav
 }
 
-/// Dedicated Security Settings page containing Self-Defense, Active Security
-/// Engines, Quiet Notifications, and optional VirusTotal Integration.
+fn draw_app_icon(ui: &mut Ui, data: &Data, exe_path: Option<&str>) {
+    let Some(path) = exe_path else {
+        return;
+    };
+    let Some(Some(icon)) = data.icons.get(path) else {
+        return;
+    };
+    let tex_id = egui::Id::new(("fw-app-icon", path));
+    let tex = ui
+        .data(|d| d.get_temp::<egui::TextureHandle>(tex_id))
+        .unwrap_or_else(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.size as usize, icon.size as usize],
+                &icon.rgba,
+            );
+            let handle = ui
+                .ctx()
+                .load_texture(format!("fw-icon-{path}"), image, egui::TextureOptions::LINEAR);
+            ui.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+            handle
+        });
+    ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(16.0, 16.0)));
+}
+
+fn format_ago(unix_secs: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let diff = now.saturating_sub(unix_secs);
+    if diff < 5 {
+        "just now".into()
+    } else if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else {
+        format!("{}h ago", diff / 3600)
+    }
+}
+
+/// Dedicated Security Settings page with modern iPhone-style animated pill
+/// toggles for Real-Time Protection Modules, Self-Defense, Active Security
+/// Engines, Quiet Alerts, and VirusTotal Integration.
 pub fn show_security_settings(
     ui: &mut Ui,
     data: &Data,
     state: &mut SecurityCenterState,
     cmds: &mut Vec<UiCommand>,
 ) {
+    state.ensure_realtime_started(ui.ctx());
     state.poll_background(ui.ctx());
 
     egui::ScrollArea::vertical()
         .id_salt("security_settings_scroll")
         .show(ui, |ui| {
             service_privilege_banner(ui, data, cmds);
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             if let Some((color, msg)) = &state.status_notice {
                 ui.colored_label(crate::theme::text_color(ui, *color), msg);
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
 
-            // Self-Defense (Anti-Tamper) Module
-            crate::theme::card(ui, "Self-Defense (Anti-Tamper)", |ui| {
-                let sd_active = state.self_defense.is_actively_enforcing();
-                let main_running = state.sd_main_running;
-                let wd_running = state.sd_watchdog_running;
+            let mut changed = false;
 
-                ui.horizontal_wrapped(|ui| {
-                    let paused_mins = state.self_defense.remaining_pause_mins();
-                    let (label, color) = if !state.self_defense.init_error.is_empty() {
-                        ("Self-Defense: Init Error".to_owned(), BAD)
-                    } else if sd_active {
-                        ("Self-Defense: Active".to_owned(), GOOD)
-                    } else if state.self_defense.updater_active {
-                        ("Self-Defense: Paused (Updater)".to_owned(), ACCENT)
-                    } else if let Some(mins) = paused_mins {
-                        (format!("Self-Defense: Paused ({mins}m)"), WARN)
-                    } else if state.protection_paused_until.is_some() {
-                        ("Self-Defense: Paused (1h)".to_owned(), WARN)
+            // 1. Real-Time Protection Modules (moved here from Anti-Virus)
+            crate::theme::modern_section_card(
+                ui,
+                "Real-Time Protection Modules",
+                Some(("Live layers", GOOD)),
+                |ui| {
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "Real-Time File & Download Shield",
+                        "Monitors Downloads, Desktop, and Temp folders on-write and automatically isolates malicious files.",
+                        GOOD,
+                        None,
+                        &mut state.settings.realtime_file_shield,
+                    );
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "Proactive Execution Blocker",
+                        "Suspends unknown executables at launch, verifies them against YARA-X & signatures, and blocks threats before they run.",
+                        GOOD,
+                        None,
+                        &mut state.settings.execution_blocker,
+                    );
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "Automatic Quarantine Vault",
+                        "Moves detected threats into an encrypted, non-executable vault so you can safely review or restore them.",
+                        GOOD,
+                        None,
+                        &mut state.settings.auto_quarantine,
+                    );
+                    let coex_badge = if state.coexistence.has_third_party_av()
+                        && !state.settings.low_memory_user_override
+                    {
+                        Some((
+                            format!("Auto: {} detected", state.coexistence.av_summary()),
+                            ACCENT,
+                        ))
                     } else {
-                        ("Self-Defense: Disabled".to_owned(), WARN)
+                        None
                     };
-                    status_badge(ui, &label, color);
-                    status_badge(
+                    if crate::theme::ios_toggle_row(
                         ui,
-                        if main_running {
-                            "Governor Service: Running"
-                        } else {
-                            "Governor Service: Stopped"
-                        },
-                        if main_running { GOOD } else { BAD },
-                    );
-                    status_badge(
-                        ui,
-                        if wd_running {
-                            "Mutual Watchdog: Running"
-                        } else {
-                            "Mutual Watchdog: Stopped"
-                        },
-                        if wd_running { GOOD } else { WARN },
-                    );
-                    if state.self_defense.tamper_events > 0 {
-                        status_badge(
-                            ui,
-                            &format!("Tamper attempts blocked: {}", state.self_defense.tamper_events),
-                            BAD,
-                        );
-                        if ui.small_button("Clear").clicked()
-                            && let Ok(cleared) =
-                                wtm_core::self_defense::SelfDefenseState::clear_tamper_log()
-                        {
-                            state.self_defense = cleared;
-                        }
+                        "Low-Memory Coexistence Mode",
+                        "Uses lightweight YARA-X in real-time and runs the full Housecat Security Engine on-demand to save RAM.",
+                        ACCENT,
+                        coex_badge.as_ref().map(|(s, c)| (s.as_str(), *c)),
+                        &mut state.settings.low_memory_mode,
+                    ) {
+                        state.settings.low_memory_user_override = true;
+                        changed = true;
                     }
-                });
-                ui.add_space(6.0);
-                let mut sd_enabled = state.self_defense.enabled;
-                if ui
-                    .checkbox(
-                        &mut sd_enabled,
-                        "Enable Self-Defense (hardens process & service DACLs, runs mutual watchdog services, and blocks external tamper commands)",
-                    )
-                    .changed()
-                {
-                    match wtm_core::self_defense::SelfDefenseState::set_enabled(sd_enabled) {
-                        Ok(updated) => {
-                            state.self_defense = updated;
-                            state.status_notice = Some((
-                                GOOD,
-                                if sd_enabled {
-                                    "Self-Defense enabled.".into()
-                                } else {
-                                    "Self-Defense disabled.".into()
-                                },
-                            ));
-                        }
-                        Err(e) => {
-                            state.status_notice =
-                                Some((BAD, format!("Could not update Self-Defense: {e}")));
-                        }
-                    }
-                }
-                ui.weak("Automatically pauses when you click 'Pause all protection (1h)' and while TaskCat Updater is installing an update.");
-                if !state.self_defense.init_error.is_empty() {
-                    ui.colored_label(
-                        crate::theme::text_color(ui, BAD),
-                        format!("Initialization issue: {}", state.self_defense.init_error),
-                    );
-                }
-                if !state.self_defense.last_tamper_message.is_empty() {
-                    ui.colored_label(
-                        crate::theme::text_color(ui, WARN),
-                        format!("Last remediation: {}", state.self_defense.last_tamper_message),
-                    );
-                }
-            });
-
-            ui.add_space(6.0);
-
-            // Active Security Engines
-            crate::theme::card(ui, "Active Security Engines", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    status_badge(
-                        ui,
-                        if state.settings.yara_enabled {
-                            "YARA-X: On"
-                        } else {
-                            "YARA-X: Off"
-                        },
-                        if state.settings.yara_enabled { GOOD } else { WARN },
-                    );
-                    status_badge(
-                        ui,
-                        if state.settings.clamav_enabled {
-                            "Housecat Security Engine: On"
-                        } else {
-                            "Housecat Security Engine: Off"
-                        },
-                        if state.settings.clamav_enabled { GOOD } else { WARN },
-                    );
-                    status_badge(
-                        ui,
-                        if state.settings.abuse_ch_feed_enabled {
-                            "abuse.ch Threat Feed: On"
-                        } else {
-                            "abuse.ch Threat Feed: Off"
-                        },
-                        if state.settings.abuse_ch_feed_enabled {
-                            GOOD
-                        } else {
-                            WARN
-                        },
-                    );
-                    status_badge(
-                        ui,
-                        if state.settings.virustotal_enabled() {
-                            "VirusTotal: Ready"
-                        } else {
-                            "VirusTotal: Disabled (no API key)"
-                        },
-                        if state.settings.virustotal_enabled() {
-                            GOOD
-                        } else {
-                            Color32::GRAY
-                        },
-                    );
-                });
-                ui.add_space(6.0);
-                let mut changed = false;
-                changed |= ui
-                    .checkbox(
-                        &mut state.settings.yara_enabled,
-                        "Enable lightweight YARA-X real-time process & drop-folder scanning",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut state.settings.clamav_enabled,
-                        "Enable Housecat Security Engine antivirus scanner (on by default; disable to save RAM)",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut state.settings.auto_update_signatures_hourly,
-                        "Automatically update Housecat Security Engine & YARA-X signatures every hour",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut state.settings.abuse_ch_feed_enabled,
-                        "Enable free abuse.ch Threat-Intel IP/Domain blocklist feed",
-                    )
-                    .changed();
-                if changed {
-                    state.persist_settings();
-                }
-            });
-
-            ui.add_space(6.0);
-
-            // Quiet Windows 11 Notification Settings
-            crate::theme::card(ui, "Quiet Windows 11 Notifications", |ui| {
-                let mut changed = false;
-                changed |= ui
-                    .checkbox(
-                        &mut state.settings.quiet_notifications,
-                        "Deliver security alerts silently as live banners (respects Focus Assist)",
-                    )
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label("Alert threshold:");
-                    egui::ComboBox::from_id_salt("security_alert_severity")
-                        .selected_text(state.settings.notification_severity.label())
-                        .show_ui(ui, |ui| {
-                            for sev in AlertSeverity::ALL {
+                    if state.settings.low_memory_user_override {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(14, 6))
+                            .show(ui, |ui| {
                                 if ui
-                                    .selectable_value(
-                                        &mut state.settings.notification_severity,
-                                        sev,
-                                        sev.label(),
-                                    )
-                                    .changed()
+                                    .small_button("Reset Low-Memory Mode to automatic coexistence detection")
+                                    .clicked()
                                 {
+                                    state.settings.low_memory_user_override = false;
+                                    state.settings.low_memory_mode =
+                                        state.coexistence.has_third_party_av();
                                     changed = true;
                                 }
-                            }
-                        });
-                    if ui.small_button("Send test notification").clicked() {
-                        cmds.push(UiCommand::TestSecurityNotification {
-                            quiet: state.settings.quiet_notifications,
-                        });
+                            });
                     }
-                });
-                if changed {
-                    state.persist_settings();
-                }
-            });
+                },
+            );
 
-            ui.add_space(6.0);
+            ui.add_space(10.0);
 
-            // Optional VirusTotal Integration
-            crate::theme::card(ui, "VirusTotal Integration (Optional)", |ui| {
-                if state.settings.virustotal_enabled() {
-                    ui.horizontal_wrapped(|ui| {
-                        status_badge(ui, "API Key Stored (DPAPI Encrypted)", GOOD);
-                        ui.weak("Hash-only lookups enabled (files are never uploaded automatically).");
-                        if ui.small_button("Remove API key").clicked() {
-                            if let Err(e) = state.settings.set_virustotal_key(None) {
-                                state.status_notice = Some((BAD, e));
+            // 2. Self-Defense & Active Security Engines
+            let sd_active = state.self_defense.is_actively_enforcing();
+            let sd_note = if !state.self_defense.init_error.is_empty() {
+                ("Init error", BAD)
+            } else if sd_active {
+                ("Watchdog active", GOOD)
+            } else if state.self_defense.updater_active {
+                ("Paused (Updater)", ACCENT)
+            } else if state.protection_paused_until.is_some() {
+                ("Paused (1h)", WARN)
+            } else {
+                ("Disabled", WARN)
+            };
+            crate::theme::modern_section_card(
+                ui,
+                "Self-Defense & Security Engines",
+                Some(sd_note),
+                |ui| {
+                    let mut sd_enabled = state.self_defense.enabled;
+                    if crate::theme::ios_toggle_row(
+                        ui,
+                        "Self-Defense (Anti-Tamper)",
+                        "Hardens process & service DACLs and runs the mutual HousecatWatchdog service so malware cannot disable TaskCat.",
+                        GOOD,
+                        Some((
+                            if state.sd_main_running && state.sd_watchdog_running {
+                                "Both services running"
                             } else {
-                                state.vt_key_input.clear();
-                                state.persist_settings();
+                                "Check service status"
+                            },
+                            if state.sd_main_running && state.sd_watchdog_running {
+                                GOOD
+                            } else {
+                                WARN
+                            },
+                        )),
+                        &mut sd_enabled,
+                    ) {
+                        match wtm_core::self_defense::SelfDefenseState::set_enabled(sd_enabled) {
+                            Ok(updated) => {
+                                state.self_defense = updated;
+                                state.status_notice = Some((
+                                    GOOD,
+                                    if sd_enabled {
+                                        "Self-Defense enabled.".into()
+                                    } else {
+                                        "Self-Defense disabled.".into()
+                                    },
+                                ));
+                            }
+                            Err(e) => {
+                                state.status_notice =
+                                    Some((BAD, format!("Could not update Self-Defense: {e}")));
                             }
                         }
-                    });
-                } else {
-                    ui.weak(
-                        "VirusTotal lookups are disabled until you enter an API key. Keys are encrypted per-user with Windows DPAPI.",
+                    }
+                    if state.self_defense.tamper_events > 0
+                        || !state.self_defense.init_error.is_empty()
+                        || !state.self_defense.last_tamper_message.is_empty()
+                    {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(14, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if state.self_defense.tamper_events > 0 {
+                                        status_badge(
+                                            ui,
+                                            &format!(
+                                                "Tamper attempts blocked: {}",
+                                                state.self_defense.tamper_events
+                                            ),
+                                            BAD,
+                                        );
+                                        if ui.small_button("Clear").clicked()
+                                            && let Ok(cleared) = wtm_core::self_defense::SelfDefenseState::clear_tamper_log()
+                                        {
+                                            state.self_defense = cleared;
+                                        }
+                                    }
+                                    if !state.self_defense.init_error.is_empty() {
+                                        ui.colored_label(
+                                            crate::theme::text_color(ui, BAD),
+                                            format!("Init error: {}", state.self_defense.init_error),
+                                        );
+                                    }
+                                    if !state.self_defense.last_tamper_message.is_empty() {
+                                        ui.colored_label(
+                                            crate::theme::text_color(ui, WARN),
+                                            format!(
+                                                "Last remediation: {}",
+                                                state.self_defense.last_tamper_message
+                                            ),
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "YARA-X Rule Engine",
+                        "Fast signature matching for real-time process launches, downloads, and Firewall outbound app checks.",
+                        ACCENT,
+                        None,
+                        &mut state.settings.yara_enabled,
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.vt_key_input)
-                                .password(true)
-                                .hint_text("Paste VirusTotal v3 API key…")
-                                .desired_width(300.0),
-                        );
-                        let can_save = !state.vt_key_input.trim().is_empty();
-                        if ui
-                            .add_enabled(can_save, egui::Button::new("Save API key"))
-                            .clicked()
-                        {
-                            let key = state.vt_key_input.trim().to_owned();
-                            match state.settings.set_virustotal_key(Some(&key)) {
-                                Ok(()) => {
-                                    state.vt_key_input.clear();
-                                    state.persist_settings();
-                                }
-                                Err(e) => state.status_notice = Some((BAD, e)),
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "Housecat Security Engine",
+                        "Deep signature scanner for on-demand and real-time malware detection.",
+                        ACCENT,
+                        None,
+                        &mut state.settings.clamav_enabled,
+                    );
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "Automatic Hourly Signature Updates",
+                        "Keeps YARA-X feeds, engine definitions, and abuse.ch blocklists fresh silently in the background.",
+                        ACCENT,
+                        None,
+                        &mut state.settings.auto_update_signatures_hourly,
+                    );
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "abuse.ch Threat-Intel Feed",
+                        "Blocks known Feodo Tracker botnet C2 IPs and flags URLhaus malicious domains in Firewall.",
+                        ACCENT,
+                        None,
+                        &mut state.settings.abuse_ch_feed_enabled,
+                    );
+                },
+            );
+
+            ui.add_space(10.0);
+
+            // 3. Alerts & Cloud Lookup
+            crate::theme::modern_section_card(ui, "Alerts & VirusTotal Integration", None, |ui| {
+                changed |= crate::theme::ios_toggle_row(
+                    ui,
+                    "Quiet Ephemeral Security Alerts",
+                    "Shows live banners for actionable security events without cluttering Windows Notification Center.",
+                    ACCENT,
+                    None,
+                    &mut state.settings.quiet_notifications,
+                );
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Alert threshold:");
+                            egui::ComboBox::from_id_salt("security_alert_severity")
+                                .selected_text(state.settings.notification_severity.label())
+                                .show_ui(ui, |ui| {
+                                    for sev in AlertSeverity::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut state.settings.notification_severity,
+                                                sev,
+                                                sev.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            if ui.small_button("Send test alert").clicked() {
+                                cmds.push(UiCommand::TestSecurityNotification {
+                                    quiet: state.settings.quiet_notifications,
+                                });
                             }
+                        });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        if state.settings.virustotal_enabled() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong("VirusTotal v3");
+                                status_badge(ui, "API Key Stored (DPAPI Encrypted)", GOOD);
+                                ui.weak("Hash-only lookups enabled (files are never uploaded).");
+                                if ui.small_button("Remove API key").clicked() {
+                                    if let Err(e) = state.settings.set_virustotal_key(None) {
+                                        state.status_notice = Some((BAD, e));
+                                    } else {
+                                        state.vt_key_input.clear();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        } else {
+                            ui.strong("VirusTotal v3 Integration (Optional)");
+                            ui.weak("Hash-only lookups encrypted per-user with Windows DPAPI.");
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.vt_key_input)
+                                        .password(true)
+                                        .hint_text("Paste VirusTotal v3 API key…")
+                                        .desired_width(300.0),
+                                );
+                                let can_save = !state.vt_key_input.trim().is_empty();
+                                if ui
+                                    .add_enabled(can_save, egui::Button::new("Save API key"))
+                                    .clicked()
+                                {
+                                    let key = state.vt_key_input.trim().to_owned();
+                                    match state.settings.set_virustotal_key(Some(&key)) {
+                                        Ok(()) => {
+                                            state.vt_key_input.clear();
+                                            changed = true;
+                                        }
+                                        Err(e) => state.status_notice = Some((BAD, e)),
+                                    }
+                                }
+                            });
                         }
                     });
-                }
             });
+
+            if changed {
+                state.persist_settings();
+            }
         });
 }
 
@@ -1663,11 +1737,25 @@ pub fn show_packet_trace(
     {
         state.start_feed_update(ui.ctx());
     }
+    let active_remote_ips: Vec<String> = data
+        .connections
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map(|conns| {
+            let mut ips: Vec<String> = conns
+                .iter()
+                .filter_map(|c| c.remote.map(|r| r.ip().to_string()))
+                .collect();
+            ips.sort();
+            ips.dedup();
+            ips
+        })
+        .unwrap_or_default();
     if state
         .last_dns_sync
-        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
     {
-        state.start_dns_refresh(ui.ctx());
+        state.start_dns_refresh(active_remote_ips.clone(), ui.ctx());
     }
     if state
         .last_fw_sync
@@ -1842,6 +1930,7 @@ pub fn show_packet_trace(
             for (tab, label) in [
                 (FirewallTab::Apps, "Apps"),
                 (FirewallTab::Connections, "All connections"),
+                (FirewallTab::Ports, "Listening ports"),
                 (FirewallTab::Rules, "Firewall rules"),
             ] {
                 if ui
@@ -1875,7 +1964,7 @@ pub fn show_packet_trace(
                 .clicked()
             {
                 state.start_feed_update(ui.ctx());
-                state.start_dns_refresh(ui.ctx());
+                state.start_dns_refresh(active_remote_ips.clone(), ui.ctx());
             }
             let feed_label = format!(
                 "abuse.ch: {} IPs · {} domains",
@@ -2087,6 +2176,7 @@ pub fn show_packet_trace(
                                                 state.fw_expanded_apps.insert(app.key.clone());
                                             }
                                         }
+                                        draw_app_icon(ui, data, app.path);
                                         ui.strong(app.name);
                                         ui.weak(format!(
                                             "{} conn · {} PID · ↓{}/s ↑{}/s",
@@ -2267,7 +2357,10 @@ pub fn show_packet_trace(
                                             continue;
                                         }
                                         shown += 1;
-                                        ui.label(format!("{pname} ({})", c.pid));
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon(ui, data, path);
+                                            ui.label(format!("{pname} ({})", c.pid));
+                                        });
                                         ui.weak(proto);
                                         ui.monospace(local_str);
                                         if let Some(d) = domain {
@@ -2321,6 +2414,88 @@ pub fn show_packet_trace(
                                 } else {
                                     "No connections match the current filter."
                                 });
+                            }
+                        }
+                    });
+            }
+            FirewallTab::Ports => {
+                egui::ScrollArea::vertical()
+                    .id_salt("firewall_ports_scroll")
+                    .show(ui, |ui| match &data.connections {
+                        None => {
+                            ui.weak("Loading listening ports…");
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(
+                                crate::theme::text_color(ui, BAD),
+                                format!("Port trace error: {e}"),
+                            );
+                        }
+                        Some(Ok(conns)) => {
+                            let mut listeners: Vec<_> = conns
+                                .iter()
+                                .filter(|c| c.remote.is_none())
+                                .collect();
+                            listeners.sort_by_key(|c| c.local.port());
+                            let mut shown = 0usize;
+                            egui::Grid::new("firewall_ports_grid")
+                                .num_columns(5)
+                                .striped(true)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    for h in ["Port", "Proto", "Bind Address", "Process", "Action"] {
+                                        ui.strong(h);
+                                    }
+                                    ui.end_row();
+                                    for c in listeners.into_iter().take(400) {
+                                        let (pname, _, _, path) = proc_map
+                                            .get(&c.pid)
+                                            .copied()
+                                            .unwrap_or(("<exited>", 0.0, 0.0, None));
+                                        let port_str = c.local.port().to_string();
+                                        let proto = format!("{:?}", c.protocol);
+                                        let addr_str = c.local.to_string();
+                                        if !filter.is_empty()
+                                            && !port_str.contains(&filter)
+                                            && !pname.to_ascii_lowercase().contains(&filter)
+                                            && !addr_str.to_ascii_lowercase().contains(&filter)
+                                            && !proto.to_ascii_lowercase().contains(&filter)
+                                        {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        ui.strong(&port_str);
+                                        ui.weak(&proto);
+                                        ui.monospace(&addr_str);
+                                        ui.horizontal(|ui| {
+                                            draw_app_icon(ui, data, path);
+                                            ui.label(format!("{pname} ({})", c.pid));
+                                        });
+                                        if let Some(exe_path) = path {
+                                            let is_blocked = blocked_paths
+                                                .contains(&exe_path.to_ascii_lowercase());
+                                            if is_blocked {
+                                                if ui.small_button("Allow").clicked() {
+                                                    cmds.push(UiCommand::Firewall {
+                                                        path: exe_path.to_owned(),
+                                                        block: false,
+                                                    });
+                                                }
+                                            } else if ui.small_button("Block").clicked() {
+                                                cmds.push(UiCommand::Firewall {
+                                                    path: exe_path.to_owned(),
+                                                    block: true,
+                                                });
+                                            }
+                                        } else {
+                                            ui.weak("—");
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            if shown == 0 {
+                                ui.add_space(6.0);
+                                ui.weak("No listening ports match the current filter.");
                             }
                         }
                     });
@@ -2515,64 +2690,51 @@ pub fn show_virus_scanner(
                 });
 
                 ui.add_space(8.0);
-                let mut changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    changed |= ui
-                        .checkbox(
-                            &mut state.settings.realtime_file_shield,
-                            "Real-Time File Shield (on-write & downloads)",
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut state.settings.execution_blocker,
-                            "Proactive Execution Blocker (suspend-scan-block)",
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut state.settings.auto_quarantine,
-                            "Auto-Quarantine detected threats",
-                        )
-                        .changed();
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let lm_resp = ui.checkbox(
-                        &mut state.settings.low_memory_mode,
-                        "Low-Memory Mode (YARA-X only in real-time; full engine on-demand)",
-                    );
-                    if lm_resp.changed() {
-                        state.settings.low_memory_user_override = true;
-                        changed = true;
-                    }
-                    if state.coexistence.has_third_party_av()
-                        && !state.settings.low_memory_user_override
-                    {
-                        status_badge(
-                            ui,
-                            &format!(
-                                "Auto-enabled: {} detected",
-                                state.coexistence.av_summary()
-                            ),
-                            ACCENT,
+                // Live "Real-Time Protection in Action" activity strip
+                ui.columns(2, |cols| {
+                    crate::theme::panel(&mut cols[0], |ui| {
+                        ui.label(
+                            RichText::new("LAST AUTOMATICALLY SCANNED FILE")
+                                .size(10.5)
+                                .strong()
+                                .color(crate::theme::text_color(ui, ACCENT)),
                         );
-                    } else if state.settings.low_memory_user_override {
-                        if ui
-                            .small_button("Reset to automatic")
-                            .on_hover_text(
-                                "Re-enable automatic Low-Memory Mode detection on launch when another AV is running",
-                            )
-                            .clicked()
-                        {
-                            state.settings.low_memory_user_override = false;
-                            state.settings.low_memory_mode = state.coexistence.has_third_party_av();
-                            changed = true;
+                        ui.add_space(3.0);
+                        if let Some(last) = &rt_stats.last_scanned_file {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&last.name);
+                                let col = if last.verdict == "Clean" { GOOD } else { BAD };
+                                status_badge(ui, &last.verdict, col);
+                                ui.weak(format_ago(last.unix_secs));
+                            });
+                            ui.add(egui::Label::new(RichText::new(&last.path).small().weak()).truncate());
+                        } else {
+                            ui.weak("Watching Downloads, Desktop, Documents & Temp — waiting for file activity…");
                         }
-                    }
+                    });
+                    crate::theme::panel(&mut cols[1], |ui| {
+                        ui.label(
+                            RichText::new("LAST AUTOMATICALLY SCANNED PROCESS")
+                                .size(10.5)
+                                .strong()
+                                .color(crate::theme::text_color(ui, ACCENT)),
+                        );
+                        ui.add_space(3.0);
+                        if let Some(last) = &rt_stats.last_scanned_process {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&last.name);
+                                let col = if last.verdict == "Clean" { GOOD } else { BAD };
+                                status_badge(ui, &last.verdict, col);
+                                ui.weak(format_ago(last.unix_secs));
+                            });
+                            ui.add(egui::Label::new(RichText::new(&last.path).small().weak()).truncate());
+                        } else {
+                            ui.weak("Monitoring new process launches in real time…");
+                        }
+                    });
                 });
-                if changed {
-                    state.persist_settings();
-                }
+                ui.add_space(4.0);
+                ui.weak("Configure real-time protection toggles and Low-Memory Mode in Security settings.");
 
                 if let Some((color, msg)) = &state.status_notice {
                     ui.add_space(4.0);

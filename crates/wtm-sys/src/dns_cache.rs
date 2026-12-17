@@ -72,3 +72,79 @@ pub fn cached_domains() -> Vec<String> {
     domains.dedup();
     domains
 }
+
+/// Performs a reverse DNS (PTR) lookup for `ip` using WinSock `getnameinfo`
+/// (`NI_NAMEREQD`). Returns `None` if no hostname/PTR record exists.
+pub fn reverse_lookup(ip: std::net::IpAddr) -> Option<String> {
+    use std::net::IpAddr;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN_ADDR, IN6_ADDR, NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+        WSADATA, WSAStartup, getnameinfo, socklen_t,
+    };
+
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+
+    static WSA_INIT: std::sync::Once = std::sync::Once::new();
+    WSA_INIT.call_once(|| {
+        let mut data = WSADATA::default();
+        // SAFETY: `WSAStartup` initializes WinSock for this process once.
+        let _ = unsafe { WSAStartup(0x0202, &mut data) };
+    });
+
+    let mut host = [0u8; 256];
+    let rc = match ip {
+        IpAddr::V4(v4) => {
+            let mut sa = SOCKADDR_IN::default();
+            sa.sin_family = AF_INET;
+            sa.sin_addr = IN_ADDR {
+                S_un: windows::Win32::Networking::WinSock::IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(v4.octets()),
+                },
+            };
+            // SAFETY: `sa` is a valid `SOCKADDR_IN`, `host` is a writable 256-byte buffer.
+            unsafe {
+                getnameinfo(
+                    (&sa as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                    socklen_t(size_of::<SOCKADDR_IN>() as i32),
+                    Some(&mut host),
+                    None,
+                    NI_NAMEREQD as i32,
+                )
+            }
+        }
+        IpAddr::V6(v6) => {
+            let mut sa = SOCKADDR_IN6::default();
+            sa.sin6_family = AF_INET6;
+            sa.sin6_addr = IN6_ADDR {
+                u: windows::Win32::Networking::WinSock::IN6_ADDR_0 {
+                    Byte: v6.octets(),
+                },
+            };
+            // SAFETY: `sa` is a valid `SOCKADDR_IN6`, `host` is a writable 256-byte buffer.
+            unsafe {
+                getnameinfo(
+                    (&sa as *const SOCKADDR_IN6).cast::<SOCKADDR>(),
+                    socklen_t(size_of::<SOCKADDR_IN6>() as i32),
+                    Some(&mut host),
+                    None,
+                    NI_NAMEREQD as i32,
+                )
+            }
+        }
+    };
+    if rc != 0 {
+        return None;
+    }
+    let nul = host.iter().position(|&b| b == 0).unwrap_or(host.len());
+    let name = String::from_utf8_lossy(&host[..nul])
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if name.is_empty() || name.parse::<IpAddr>().is_ok() {
+        None
+    } else {
+        Some(name)
+    }
+}

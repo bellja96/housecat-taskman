@@ -194,12 +194,6 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
         }
     });
     ui.add_space(0.0);
-    if (view.filter.is_none() || view.filter == Some(SensorKind::Temperature))
-        && let Some(bd) = report.bd_prochot.as_ref().filter(|b| b.intel_cpu)
-    {
-        bd_prochot_card(ui, data, bd);
-        ui.add_space(6.0);
-    }
     let query = view.search.trim().to_lowercase();
     let mut devices: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for sensor in &report.sensors {
@@ -588,7 +582,7 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
     commands
 }
 
-fn bd_prochot_card(
+pub fn bd_prochot_card(
     ui: &mut Ui,
     data: &Data,
     bd: &wtm_core::hardware::BdProchotStatus,

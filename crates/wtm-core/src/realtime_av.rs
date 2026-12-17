@@ -66,6 +66,14 @@ pub struct ProtectionEvent {
     pub motw: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct LastScanned {
+    pub name: String,
+    pub path: String,
+    pub verdict: String,
+    pub unix_secs: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RealtimeStats {
     pub file_shield_active: bool,
@@ -76,6 +84,8 @@ pub struct RealtimeStats {
     pub processes_inspected: u64,
     pub threats_blocked: u64,
     pub recent_events: Vec<ProtectionEvent>,
+    pub last_scanned_file: Option<LastScanned>,
+    pub last_scanned_process: Option<LastScanned>,
 }
 
 /// Returns the default Smart Protection watched directories for the current user.
@@ -199,6 +209,8 @@ struct SharedState {
     clean_cache: Mutex<HashMap<String, FileFingerprint>>,
     threat_hashes: Mutex<HashMap<String, String>>,
     recent_events: Mutex<VecDeque<ProtectionEvent>>,
+    last_scanned_file: Mutex<Option<LastScanned>>,
+    last_scanned_process: Mutex<Option<LastScanned>>,
     files_scanned: AtomicU64,
     processes_inspected: AtomicU64,
     threats_blocked: AtomicU64,
@@ -306,6 +318,8 @@ impl RealtimeAvEngine {
             clean_cache: Mutex::new(HashMap::new()),
             threat_hashes: Mutex::new(HashMap::new()),
             recent_events: Mutex::new(VecDeque::new()),
+            last_scanned_file: Mutex::new(None),
+            last_scanned_process: Mutex::new(None),
             files_scanned: AtomicU64::new(0),
             processes_inspected: AtomicU64::new(0),
             threats_blocked: AtomicU64::new(0),
@@ -406,6 +420,18 @@ impl RealtimeAvEngine {
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
 
+        let last_scanned_file = self
+            .shared
+            .last_scanned_file
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let last_scanned_process = self
+            .shared
+            .last_scanned_process
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         RealtimeStats {
             file_shield_active: cfg.file_shield,
             execution_blocker_active: cfg.execution_blocker,
@@ -415,6 +441,8 @@ impl RealtimeAvEngine {
             processes_inspected: self.shared.processes_inspected.load(Ordering::Relaxed),
             threats_blocked: self.shared.threats_blocked.load(Ordering::Relaxed),
             recent_events,
+            last_scanned_file,
+            last_scanned_process,
         }
     }
 }
@@ -573,8 +601,24 @@ fn inspect_disk_file(shared: &SharedState, path: &Path, cfg: &RealtimeConfig) {
 
     shared.files_scanned.fetch_add(1, Ordering::Relaxed);
     let motw = has_mark_of_the_web(path);
+    let file_display = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_owned();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
 
     if let Some(hit) = shared.scan_file_now(path, cfg) {
+        if let Ok(mut g) = shared.last_scanned_file.lock() {
+            *g = Some(LastScanned {
+                name: file_display,
+                path: path.display().to_string(),
+                verdict: format!("Threat: {}", hit.rule),
+                unix_secs: now_s,
+            });
+        }
         let sha256 = file_sha256_hex(path).unwrap_or_default();
         if !sha256.is_empty()
             && let Ok(mut th) = shared.threat_hashes.lock()
@@ -607,6 +651,14 @@ fn inspect_disk_file(shared: &SharedState, path: &Path, cfg: &RealtimeConfig) {
             motw,
         });
     } else {
+        if let Ok(mut g) = shared.last_scanned_file.lock() {
+            *g = Some(LastScanned {
+                name: file_display,
+                path: path.display().to_string(),
+                verdict: "Clean".into(),
+                unix_secs: now_s,
+            });
+        }
         shared.mark_cached_clean(path, fp);
     }
 }
@@ -694,6 +746,22 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
             }
 
             shared.processes_inspected.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut g) = shared.last_scanned_process.lock() {
+                let pname = image_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("process")
+                    .to_owned();
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                *g = Some(LastScanned {
+                    name: format!("{pname} (PID {pid})"),
+                    path: image_path.display().to_string(),
+                    verdict: "Clean".into(),
+                    unix_secs: now_s,
+                });
+            }
 
             // Suspend-Scan-Resume/Terminate
             let handle = ProcessHandle::open(

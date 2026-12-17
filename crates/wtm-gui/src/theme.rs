@@ -1654,6 +1654,202 @@ pub fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> egui::Response {
     response.on_hover_text(label)
 }
 
+/// iPhone-style pill toggle switch with smooth animated sliding thumb and
+/// configurable active color (`GOOD` green or `ACCENT` orange).
+pub fn ios_switch(
+    ui: &mut Ui,
+    value: &mut bool,
+    label: &str,
+    active_color: Color32,
+) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(42.0, 22.0), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
+    });
+    let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.16);
+    let dark = ui.visuals().dark_mode;
+    let enabled = ui.is_enabled();
+    let radius = CornerRadius::same(11);
+    let off_fill = if dark {
+        Color32::from_rgb(54, 54, 62)
+    } else {
+        Color32::from_rgb(206, 210, 218)
+    };
+    let on_fill = if enabled {
+        active_color
+    } else {
+        active_color.gamma_multiply(0.45)
+    };
+    let track_fill = Color32::from_rgb(
+        egui::lerp(f32::from(off_fill.r())..=f32::from(on_fill.r()), t) as u8,
+        egui::lerp(f32::from(off_fill.g())..=f32::from(on_fill.g()), t) as u8,
+        egui::lerp(f32::from(off_fill.b())..=f32::from(on_fill.b()), t) as u8,
+    );
+    let track_border = if *value {
+        on_fill.gamma_multiply(1.15)
+    } else if dark {
+        Color32::from_rgb(72, 72, 82)
+    } else {
+        Color32::from_rgb(184, 188, 198)
+    };
+    ui.painter().rect(
+        rect,
+        radius,
+        track_fill,
+        Stroke::new(1.0, track_border),
+        egui::StrokeKind::Inside,
+    );
+    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+    let center = egui::pos2(x, rect.center().y);
+    ui.painter().circle_filled(
+        center + egui::vec2(0.0, 1.0),
+        8.2,
+        Color32::from_black_alpha(75),
+    );
+    ui.painter().circle_filled(center, 8.0, Color32::WHITE);
+    response
+}
+
+/// A sleek iOS-style grouped setting row: bold title, optional pill badge,
+/// plain-English subtitle on the left, and an animated pill toggle on the right.
+pub fn ios_toggle_row(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    active_color: Color32,
+    badge: Option<(&str, Color32)>,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    let dark = ui.visuals().dark_mode;
+    let row_bg = if dark {
+        Color32::from_rgb(32, 32, 37)
+    } else {
+        Color32::WHITE
+    };
+    let divider = if dark {
+        Color32::from_rgb(44, 44, 52)
+    } else {
+        Color32::from_rgb(230, 233, 240)
+    };
+    egui::Frame::new()
+        .fill(row_bg)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 56.0).max(120.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(title).size(13.5).strong());
+                        if let Some((b_text, b_color)) = badge {
+                            egui::Frame::new()
+                                .fill(b_color.gamma_multiply(0.18))
+                                .corner_radius(9.0)
+                                .inner_margin(Margin::symmetric(7, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(b_text)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(text_color(ui, b_color)),
+                                    );
+                                });
+                        }
+                    });
+                    if !description.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(description).size(12.0).weak()).wrap());
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ios_switch(ui, value, title, active_color).changed() {
+                        changed = true;
+                    }
+                });
+            });
+        });
+    let r = ui.min_rect();
+    ui.painter().line_segment(
+        [egui::pos2(r.left() + 14.0, r.bottom()), egui::pos2(r.right() - 14.0, r.bottom())],
+        Stroke::new(1.0, divider),
+    );
+    changed
+}
+
+/// Modern Dark Gray & Orange grouped card container with a sleek header bar
+/// (used across Anti-Virus, Security Settings, Firewall, and Toolkit).
+pub fn modern_section_card(
+    ui: &mut Ui,
+    kicker: &str,
+    right_note: Option<(&str, Color32)>,
+    body: impl FnOnce(&mut Ui),
+) {
+    let dark = ui.visuals().dark_mode;
+    let card_bg = if dark {
+        Color32::from_rgb(32, 32, 37)
+    } else {
+        Color32::WHITE
+    };
+    let head_bg = if dark {
+        Color32::from_rgb(37, 37, 43)
+    } else {
+        Color32::from_rgb(246, 247, 250)
+    };
+    let border = if dark {
+        Color32::from_rgb(50, 50, 58)
+    } else {
+        Color32::from_rgb(220, 224, 232)
+    };
+    egui::Frame::new()
+        .fill(card_bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Frame::new()
+                .fill(head_bg)
+                .corner_radius(CornerRadius {
+                    nw: 10,
+                    ne: 10,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(kicker.to_uppercase())
+                                .size(11.0)
+                                .strong()
+                                .color(text_color(ui, ACCENT)),
+                        );
+                        if let Some((note, col)) = right_note {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(note)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(text_color(ui, col)),
+                                );
+                            });
+                        }
+                    });
+                });
+            let hr = ui.min_rect();
+            ui.painter().line_segment(
+                [hr.left_bottom(), hr.right_bottom()],
+                Stroke::new(1.0, border),
+            );
+            body(ui);
+        });
+}
+
 /// A heading above a group of option rows.
 pub fn option_group(ui: &mut Ui, title: &str) {
     ui.add_space(6.0);
