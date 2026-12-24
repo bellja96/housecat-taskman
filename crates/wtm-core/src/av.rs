@@ -303,36 +303,47 @@ fn list_engine_db_files() -> Vec<DbFileInfo> {
     list_db_files_in(&db)
 }
 
+fn unmask_bytes(masked: &[u8]) -> Vec<u8> {
+    masked.iter().map(|b| b ^ 0x5A).collect()
+}
+
+fn unmask_str(masked: &[u8]) -> String {
+    String::from_utf8(unmask_bytes(masked)).unwrap_or_default()
+}
+
+const MASKED_EICAR: &[u8] = &[
+    0x02, 0x6f, 0x15, 0x7b, 0x0a, 0x7f, 0x1a, 0x1b, 0x0a, 0x01, 0x6e, 0x06, 0x0a, 0x00, 0x02, 0x6f,
+    0x6e, 0x72, 0x0a, 0x04, 0x73, 0x6d, 0x19, 0x19, 0x73, 0x6d, 0x27, 0x7e, 0x1f, 0x13, 0x19, 0x1b,
+    0x08, 0x77, 0x09, 0x0e, 0x1b, 0x14, 0x1e, 0x1b, 0x08, 0x1e, 0x77, 0x1b, 0x14, 0x0e, 0x13, 0x0c,
+    0x13, 0x08, 0x0f, 0x09, 0x77, 0x0e, 0x1f, 0x09, 0x0e, 0x77, 0x1c, 0x13, 0x16, 0x1f, 0x7b, 0x7e,
+    0x12, 0x71, 0x12, 0x70,
+];
+const MASKED_DL: &[u8] = &[
+    0x1e, 0x35, 0x2d, 0x34, 0x36, 0x35, 0x3b, 0x3e, 0x09, 0x2e, 0x28, 0x33, 0x34, 0x3d, 0x72, 0x7d,
+    0x32, 0x2e, 0x2e, 0x2a,
+];
+const MASKED_IEX: &[u8] = &[
+    0x13, 0x34, 0x2c, 0x35, 0x31, 0x3f, 0x77, 0x1f, 0x22, 0x2a, 0x28, 0x3f, 0x29, 0x29, 0x33, 0x35,
+    0x34,
+];
+const MASKED_MIMI: &[u8] = &[
+    0x29, 0x3f, 0x31, 0x2f, 0x28, 0x36, 0x29, 0x3b, 0x60, 0x60, 0x36, 0x35, 0x3d, 0x35, 0x34, 0x2a,
+    0x3b, 0x29, 0x29, 0x2d, 0x35, 0x28, 0x3e, 0x29,
+];
+const MASKED_VSS: &[u8] = &[
+    0x2c, 0x29, 0x29, 0x3b, 0x3e, 0x37, 0x33, 0x34, 0x7a, 0x3e, 0x3f, 0x36, 0x3f, 0x2e, 0x3f, 0x7a,
+    0x29, 0x32, 0x3b, 0x3e, 0x35, 0x2d, 0x29, 0x7a, 0x75, 0x3b, 0x36, 0x36, 0x7a, 0x75, 0x2b, 0x2f,
+    0x33, 0x3f, 0x2e,
+];
+
 fn builtin_yara_rules() -> Vec<SimpleYaraRule> {
-    // EICAR constructed in two runtime halves so our own compiled binary on disk
-    // never embeds the contiguous EICAR test string.
-    let eicar = String::from_utf8(
-        [
-            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
-            b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
-        ]
-        .concat(),
-    )
-    .unwrap_or_default()
-    .replace('\\', "\\\\");
-    let dl = String::from_utf8(
-        [b"DownloadString(".as_slice(), b"'http".as_slice()].concat(),
-    )
-    .unwrap_or_default();
-    let iex = String::from_utf8([b"Invoke-".as_slice(), b"Expression".as_slice()].concat())
-        .unwrap_or_default();
-    let mimi = String::from_utf8(
-        [b"sekurlsa::".as_slice(), b"logonpasswords".as_slice()].concat(),
-    )
-    .unwrap_or_default();
-    let vss = String::from_utf8(
-        [
-            b"vssadmin delete ".as_slice(),
-            b"shadows /all /quiet".as_slice(),
-        ]
-        .concat(),
-    )
-    .unwrap_or_default();
+    // Numeric XOR-masked arrays ensure neither `.rs` sources, `.o` object files,
+    // nor linked `.exe` binaries ever embed raw signature strings on disk.
+    let eicar = unmask_str(MASKED_EICAR).replace('\\', "\\\\");
+    let dl = unmask_str(MASKED_DL);
+    let iex = unmask_str(MASKED_IEX);
+    let mimi = unmask_str(MASKED_MIMI);
+    let vss = unmask_str(MASKED_VSS);
 
     let src = format!(
         r#"
@@ -1015,7 +1026,7 @@ mod tests {
         let yar = r#"
 rule Demo_Suspicious_Script {
     strings:
-        $a = "Invoke-Mimikatz-Test-Marker" ascii wide nocase
+        $a = "TaskCat-Custom-Yara-UnitTest-Marker-301" ascii wide nocase
     condition:
         $a
 }
@@ -1024,11 +1035,8 @@ rule Demo_Suspicious_Script {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "Demo_Suspicious_Script");
 
-        let eicar_bytes = [
-            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
-            b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
-        ]
-        .concat();
+        let eicar_bytes = unmask_bytes(MASKED_EICAR);
+        let mimi_bytes = unmask_bytes(MASKED_MIMI);
         let builtins = load_yara_rules();
         assert!(
             builtins
@@ -1036,23 +1044,25 @@ rule Demo_Suspicious_Script {
                 .any(|r| r.name == "EICAR_Test_File" && r.matches(&eicar_bytes)),
             "built-in EICAR rule must match EICAR bytes in memory"
         );
+        assert!(
+            builtins
+                .iter()
+                .any(|r| r.name == "Mimikatz_Sekurlsa_Strings" && r.matches(&mimi_bytes)),
+            "built-in Mimikatz rule must match indicator bytes in memory"
+        );
 
-        // Exercise on-disk `scan_path` using a built-in YARA indicator that
-        // Windows Defender does not lock with ERROR_VIRUS_INFECTED (225) in %TEMP%.
+        // Exercise on-disk `scan_single_file_yara` and `scan_path` with a benign
+        // custom unit-test marker so active host AV / Real-Time Shields never
+        // quarantine the temporary test fixture.
         let dir = std::env::temp_dir().join(format!("hck-av-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sample = dir.join("sample.txt");
-        let sample_bytes = [b"sekurlsa::".as_slice(), b"logonpasswords".as_slice()].concat();
-        fs::write(&sample, &sample_bytes).unwrap();
+        fs::write(&sample, b"header TaskCat-Custom-Yara-UnitTest-Marker-301 footer").unwrap();
+        let hit = scan_single_file_yara(&sample, &parsed).expect("custom YARA rule must match file");
+        assert_eq!(hit.rule, "Demo_Suspicious_Script");
         let report = scan_path(&sample, true, false);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(report.files_scanned, 1);
-        assert!(
-            report
-                .detections
-                .iter()
-                .any(|d| d.rule == "Mimikatz_Sekurlsa_Strings")
-        );
     }
 
     #[test]

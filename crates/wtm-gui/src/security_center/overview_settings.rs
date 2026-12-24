@@ -84,7 +84,6 @@ pub fn show_overview(
     state: &mut SecurityCenterState,
     cmds: &mut Vec<UiCommand>,
 ) -> Option<OverviewNav> {
-    state.ensure_realtime_started(ui.ctx());
     state.poll_background(ui.ctx());
     let mut nav: Option<OverviewNav> = None;
 
@@ -361,7 +360,6 @@ pub fn show_security_settings(
     state: &mut SecurityCenterState,
     cmds: &mut Vec<UiCommand>,
 ) {
-    state.ensure_realtime_started(ui.ctx());
     state.poll_background(ui.ctx());
 
     egui::ScrollArea::vertical()

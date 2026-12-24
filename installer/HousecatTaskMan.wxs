@@ -98,11 +98,11 @@
                           ErrorControl="normal"
                           Account="LocalSystem"
                           Arguments="service">
-            <!-- Restart on failure in 1s; reset the failure count after a day. -->
+            <!-- Immediate 0s restart on failure; reset the failure count after a day. -->
             <util:ServiceConfig FirstFailureActionType="restart"
                                 SecondFailureActionType="restart"
                                 ThirdFailureActionType="restart"
-                                RestartServiceDelayInSeconds="1"
+                                RestartServiceDelayInSeconds="0"
                                 ResetPeriodInDays="1" />
           </ServiceInstall>
           <!-- Stopping the service rolls back every limit it applied. -->
@@ -119,7 +119,7 @@
             <util:ServiceConfig FirstFailureActionType="restart"
                                 SecondFailureActionType="restart"
                                 ThirdFailureActionType="restart"
-                                RestartServiceDelayInSeconds="1"
+                                RestartServiceDelayInSeconds="0"
                                 ResetPeriodInDays="1" />
           </ServiceInstall>
           <ServiceControl Id="HousecatWatchdogServiceControl" Name="HousecatWatchdog" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
@@ -189,6 +189,17 @@
                   Impersonate="yes"
                   Return="asyncNoWait" />
 
+    <!-- Before Windows Installer runs StopServices during an uninstall or
+         major upgrade removal, have hck-service.exe (running as LocalSystem)
+         enter maintenance mode so both services re-advertise SERVICE_ACCEPT_STOP
+         and unlock their SCM/registry DACLs cleanly. -->
+    <CustomAction Id="HousecatTaskManPrepareMaintenance"
+                  FileRef="ServiceExe"
+                  ExeCommand="prepare-maintenance"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <!-- On a full uninstall (not an upgrade), remove the blocked-program
          entries and firewall rules Housecat TaskMan made: the entries would keep
          sending blocked programs to a deleted housecat-taskman.exe. Runs as SYSTEM
@@ -202,6 +213,9 @@
                   Impersonate="no"
                   Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="HousecatTaskManPrepareMaintenance"
+              Before="StopServices"
+              Condition="REMOVE~=&quot;ALL&quot;" />
       <Custom Action="override Wix4CloseApplications_$(sys.BUILDARCHSHORT)"
               Before="HousecatTaskManCleanup"
               Condition="VersionNT &gt; 400" />

@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -52,6 +52,22 @@ pub struct PendingHeuristicHold {
 }
 
 enum WorkerEvent {
+    #[cfg_attr(test, expect(dead_code))]
+    StartupHydrated {
+        coexistence: wtm_core::av_coexistence::CoexistenceReport,
+        sig_status: SignatureStatus,
+        quarantine_items: Vec<QuarantineItem>,
+        self_defense: wtm_core::self_defense::SelfDefenseState,
+        main_ok: bool,
+        wd_ok: bool,
+    },
+    SelfDefensePolled {
+        state: Option<wtm_core::self_defense::SelfDefenseState>,
+        main_ok: bool,
+        wd_ok: bool,
+    },
+    PostureUpdated(PostureReport),
+    QuarantineUpdated(Vec<QuarantineItem>),
     FeedUpdated(Result<ThreatIntelFeed, String>),
     SignaturesUpdated(SignatureStatus),
     ScanProgress(ScanProgress),
@@ -81,6 +97,7 @@ pub struct SecurityCenterState {
     pub settings: SecuritySettings,
     pub coexistence: wtm_core::av_coexistence::CoexistenceReport,
     pub posture: Option<PostureReport>,
+    posture_busy: bool,
     pub vt_key_input: String,
     pub status_notice: Option<(Color32, String)>,
 
@@ -101,10 +118,11 @@ pub struct SecurityCenterState {
     last_fw_sync: Option<Instant>,
     pub fw_expanded_apps: HashSet<String>,
     pub fw_custom_ip: String,
-    fw_yara_rules: Option<Arc<Vec<wtm_core::av::SimpleYaraRule>>>,
+    fw_yara_rules: Arc<OnceLock<Vec<wtm_core::av::SimpleYaraRule>>>,
     fw_yara_scanned: HashSet<String>,
     pub fw_yara_blocked: HashMap<String, String>,
     fw_auto_blocked_ips: HashSet<String>,
+    last_fw_conns_sig: (usize, usize),
 
     // Anti-Virus (Real-Time Shield, Execution Blocker, Quarantine, On-Demand Scanner)
     pub scan_path: String,
@@ -116,7 +134,9 @@ pub struct SecurityCenterState {
     pub sig_busy: bool,
     last_sig_sync: Option<Instant>,
     realtime: Option<RealtimeAvEngine>,
+    realtime_starting: bool,
     pub quarantine_items: Vec<QuarantineItem>,
+    quarantine_busy: bool,
     pub exclusions: Exclusions,
     pub new_watch_input: String,
     pub new_excl_input: String,
@@ -128,6 +148,9 @@ pub struct SecurityCenterState {
     notified_alerts: HashSet<String>,
     pub heuristic_log: HeuristicLog,
     pub heuristic_exceptions: HeuristicExceptions,
+    exceptions_gen: usize,
+    cached_heuristics_key: Option<(u64, usize)>,
+    cached_findings: Vec<HeuristicFinding>,
     pub pending_holds: Vec<PendingHeuristicHold>,
     allowed_once: HashSet<String>,
     last_heuristics_poll: Option<Instant>,
@@ -138,8 +161,10 @@ pub struct SecurityCenterState {
     pub self_defense: wtm_core::self_defense::SelfDefenseState,
     pub sd_main_running: bool,
     pub sd_watchdog_running: bool,
+    sd_poll_busy: bool,
     last_sd_poll: Option<Instant>,
     service_report: Option<wtm_ipc::ServiceSecurityReport>,
+    synced_service_rev: u64,
     service_admin: bool,
     pending_ipc_actions: Vec<wtm_ipc::SecurityAction>,
     toasted_service_holds: HashSet<String>,
@@ -151,28 +176,40 @@ pub struct SecurityCenterState {
 impl Default for SecurityCenterState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        let mut settings = SecuritySettings::load();
-        // Re-check for running third-party AV/Firewall products (excluding
-        // Windows Defender) on every launch unless the user manually overrode
-        // Low-Memory Mode.
-        let coexistence = wtm_core::av_coexistence::detect_running();
-        if !settings.low_memory_user_override {
-            let want_low_mem = coexistence.has_third_party_av();
-            if settings.low_memory_mode != want_low_mem {
-                settings.low_memory_mode = want_low_mem;
-                let _ = settings.save();
-            }
-        }
+        let settings = SecuritySettings::load();
         let threat_feed = ThreatIntelFeed::load_cached();
-        let sig_status = wtm_core::av::current_signature_status();
-        let quarantine_items = QuarantineVault::open_default()
-            .map(|v| v.list())
-            .unwrap_or_default();
         let exclusions = Exclusions::load();
+        let self_defense = wtm_core::self_defense::SelfDefenseState::load();
+
+        #[cfg(not(test))]
+        {
+            let tx_init = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("hck-sec-init".into())
+                .spawn(move || {
+                    let sd = wtm_core::self_defense::SelfDefenseState::ensure_active_on_startup();
+                    let (main_ok, wd_ok) = wtm_core::self_defense::service_health();
+                    let coexistence = wtm_core::av_coexistence::detect_running();
+                    let sig_status = wtm_core::av::current_signature_status();
+                    let quarantine_items = QuarantineVault::open_default()
+                        .map(|v| v.list())
+                        .unwrap_or_default();
+                    let _ = tx_init.send(WorkerEvent::StartupHydrated {
+                        coexistence,
+                        sig_status,
+                        quarantine_items,
+                        self_defense: sd,
+                        main_ok,
+                        wd_ok,
+                    });
+                });
+        }
+
         Self {
             settings,
-            coexistence,
+            coexistence: wtm_core::av_coexistence::CoexistenceReport::default(),
             posture: None,
+            posture_busy: false,
             vt_key_input: String::new(),
             status_notice: None,
             firewall_tab: FirewallTab::Apps,
@@ -191,10 +228,11 @@ impl Default for SecurityCenterState {
             last_fw_sync: None,
             fw_expanded_apps: HashSet::new(),
             fw_custom_ip: String::new(),
-            fw_yara_rules: None,
+            fw_yara_rules: Arc::new(OnceLock::new()),
             fw_yara_scanned: HashSet::new(),
             fw_yara_blocked: HashMap::new(),
             fw_auto_blocked_ips: HashSet::new(),
+            last_fw_conns_sig: (0, 0),
             scan_path: std::env::var("USERPROFILE")
                 .map(|u| format!(r"{u}\Downloads"))
                 .unwrap_or_default(),
@@ -202,11 +240,13 @@ impl Default for SecurityCenterState {
             scan_progress: None,
             scan_cancel: None,
             scan_report: None,
-            sig_status,
+            sig_status: SignatureStatus::default(),
             sig_busy: false,
             last_sig_sync: None,
             realtime: None,
-            quarantine_items,
+            realtime_starting: false,
+            quarantine_items: Vec::new(),
+            quarantine_busy: false,
             exclusions,
             new_watch_input: String::new(),
             new_excl_input: String::new(),
@@ -216,16 +256,21 @@ impl Default for SecurityCenterState {
             notified_alerts: HashSet::new(),
             heuristic_log: HeuristicLog::load(),
             heuristic_exceptions: HeuristicExceptions::load(),
+            exceptions_gen: 0,
+            cached_heuristics_key: None,
+            cached_findings: Vec::new(),
             pending_holds: Vec::new(),
             allowed_once: HashSet::new(),
             last_heuristics_poll: None,
             protection_paused_until: None,
             paused_saved_flags: None,
-            self_defense: wtm_core::self_defense::SelfDefenseState::ensure_active_on_startup(),
+            self_defense,
             sd_main_running: true,
             sd_watchdog_running: true,
-            last_sd_poll: None,
+            sd_poll_busy: false,
+            last_sd_poll: Some(Instant::now()),
             service_report: None,
+            synced_service_rev: 0,
             service_admin: false,
             pending_ipc_actions: Vec::new(),
             toasted_service_holds: HashSet::new(),
@@ -252,16 +297,24 @@ impl SecurityCenterState {
 
     /// Synchronizes GUI Security Center state with the 24/7 `LocalSystem`
     /// `SecurityHub` in `wtm-service` when connected, or runs the local GUI
-    /// fallback engine when `wtm-service` is unavailable.
+    /// fallback engine only when `wtm-service` is confirmed unavailable.
     pub fn sync_with_service(&mut self, data: &Data, ctx: &egui::Context) {
         self.service_admin = matches!(data.mode, Mode::Service { admin: true, .. });
         if let Some(rep) = &data.service_security
             && rep.active_in_service
         {
-            // Stop any duplicate user-session engine so `wtm-service` is the sole owner.
-            if self.realtime.is_some() {
-                self.realtime = None;
+            // Stop any duplicate user-session engine off the UI thread so
+            // `wtm-service` is the sole owner and joining worker threads never stalls rendering.
+            if let Some(rt) = self.realtime.take() {
+                std::thread::spawn(move || drop(rt));
             }
+            if self.service_report.is_some()
+                && data.service_security_rev != 0
+                && self.synced_service_rev == data.service_security_rev
+            {
+                return;
+            }
+            self.synced_service_rev = data.service_security_rev;
             self.self_defense = rep.self_defense.clone();
             self.quarantine_items = rep.quarantine_items.clone();
             self.protection_paused_until = rep
@@ -320,27 +373,39 @@ impl SecurityCenterState {
             return;
         }
         self.service_report = None;
-        self.ensure_realtime_started(ctx);
-    }
-
-    pub fn ensure_posture(&mut self) {
-        if self.posture.is_none() {
-            self.posture = Some(wtm_core::security::audit_posture());
+        self.synced_service_rev = 0;
+        if matches!(data.mode, Mode::Local) {
+            self.ensure_realtime_started(ctx);
         }
     }
 
-    /// Starts the background Real-Time File Shield, Execution Blocker, and
-    /// resident Housecat Security Engine daemon once on app startup.
-    pub fn ensure_realtime_started(&mut self, ctx: &egui::Context) {
-        if self.realtime.is_some() || self.is_service_managed() {
+    pub fn ensure_posture(&mut self, ctx: &egui::Context) {
+        if self.posture.is_none() && !self.posture_busy {
+            self.start_posture_audit(ctx);
+        }
+    }
+
+    pub fn start_posture_audit(&mut self, ctx: &egui::Context) {
+        if self.posture_busy {
             return;
         }
-        // Ensure Anti-Tamper is active right after install/update and refresh service health.
-        self.self_defense = wtm_core::self_defense::SelfDefenseState::ensure_active_on_startup();
-        let (main_ok, wd_ok) = wtm_core::self_defense::service_health();
-        self.sd_main_running = main_ok;
-        self.sd_watchdog_running = wd_ok;
-        self.last_sd_poll = Some(Instant::now());
+        self.posture_busy = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = wtm_core::security::audit_posture();
+            let _ = tx.send(WorkerEvent::PostureUpdated(report));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts the local fallback Real-Time File Shield, Execution Blocker, and
+    /// resident Housecat Security Engine daemon when `wtm-service` is unavailable.
+    pub fn ensure_realtime_started(&mut self, ctx: &egui::Context) {
+        if self.realtime.is_some() || self.realtime_starting || self.is_service_managed() {
+            return;
+        }
+        self.realtime_starting = true;
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
         let quiet = self.settings.quiet_notifications;
@@ -365,12 +430,23 @@ impl SecurityCenterState {
             ctx_clone.request_repaint();
         });
         self.realtime = Some(engine);
+        self.realtime_starting = false;
     }
 
-    pub fn refresh_quarantine(&mut self) {
-        if let Ok(v) = QuarantineVault::open_default() {
-            self.quarantine_items = v.list();
+    pub fn refresh_quarantine(&mut self, ctx: &egui::Context) {
+        if self.quarantine_busy {
+            return;
         }
+        self.quarantine_busy = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let items = QuarantineVault::open_default()
+                .map(|v| v.list())
+                .unwrap_or_default();
+            let _ = tx.send(WorkerEvent::QuarantineUpdated(items));
+            ctx.request_repaint();
+        });
     }
 
     pub fn realtime_stats(&self) -> RealtimeStats {
@@ -490,24 +566,91 @@ impl SecurityCenterState {
             self.resume_all_protection();
             ctx.request_repaint();
         }
-        // Periodically refresh live Self-Defense service health (~3s) directly from SCM.
-        if self
-            .last_sd_poll
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        // Periodically refresh live Self-Defense service health (~3s) off the UI thread.
+        if !self.sd_poll_busy
+            && self
+                .last_sd_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
         {
+            self.sd_poll_busy = true;
             self.last_sd_poll = Some(Instant::now());
-            self.self_defense = wtm_core::self_defense::SelfDefenseState::load();
-            let (main_ok, wd_ok) = wtm_core::self_defense::service_health();
-            self.sd_main_running = main_ok;
-            self.sd_watchdog_running = wd_ok;
+            let load_disk_sd = !self.is_service_managed();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let state = load_disk_sd.then(wtm_core::self_defense::SelfDefenseState::load);
+                let (main_ok, wd_ok) = wtm_core::self_defense::service_health();
+                let _ = tx.send(WorkerEvent::SelfDefensePolled {
+                    state,
+                    main_ok,
+                    wd_ok,
+                });
+            });
         }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                WorkerEvent::StartupHydrated {
+                    coexistence,
+                    sig_status,
+                    quarantine_items,
+                    self_defense,
+                    main_ok,
+                    wd_ok,
+                } => {
+                    if !self.settings.low_memory_user_override {
+                        let want_low_mem = coexistence.has_third_party_av();
+                        if self.settings.low_memory_mode != want_low_mem {
+                            self.settings.low_memory_mode = want_low_mem;
+                            let _ = self.settings.save();
+                        }
+                    }
+                    self.coexistence = coexistence;
+                    if !self.sig_busy {
+                        self.sig_status = sig_status;
+                    }
+                    if !self.is_service_managed() {
+                        self.quarantine_items = quarantine_items;
+                        self.self_defense = self_defense;
+                    }
+                    self.sd_main_running = main_ok;
+                    self.sd_watchdog_running = wd_ok;
+                }
+                WorkerEvent::SelfDefensePolled {
+                    state,
+                    main_ok,
+                    wd_ok,
+                } => {
+                    self.sd_poll_busy = false;
+                    let changed =
+                        self.sd_main_running != main_ok || self.sd_watchdog_running != wd_ok;
+                    self.sd_main_running = main_ok;
+                    self.sd_watchdog_running = wd_ok;
+                    if let Some(sd) = state
+                        && !self.is_service_managed()
+                    {
+                        let sd_changed = self.self_defense != sd;
+                        self.self_defense = sd;
+                        if changed || sd_changed {
+                            ctx.request_repaint();
+                        }
+                    } else if changed {
+                        ctx.request_repaint();
+                    }
+                    continue;
+                }
+                WorkerEvent::PostureUpdated(report) => {
+                    self.posture_busy = false;
+                    self.posture = Some(report);
+                }
+                WorkerEvent::QuarantineUpdated(items) => {
+                    self.quarantine_busy = false;
+                    self.quarantine_items = items;
+                }
                 WorkerEvent::FeedUpdated(Ok(feed)) => {
                     self.feed_busy = false;
                     let ips = feed.malicious_ips.len();
                     let domains = feed.malicious_domains.len();
                     self.threat_feed = feed;
+                    self.last_fw_conns_sig = (0, 0);
                     self.status_notice = Some((
                         GOOD,
                         format!("abuse.ch threat feed updated ({ips} C2 IPs, {domains} malicious domains)."),
@@ -523,7 +666,8 @@ impl SecurityCenterState {
                         self.status_notice = Some((GOOD, status.last_message.clone()));
                     }
                     self.sig_status = status;
-                    self.fw_yara_rules = None;
+                    self.fw_yara_rules = Arc::new(OnceLock::new());
+                    self.last_fw_conns_sig = (0, 0);
                     if self.is_service_managed() && self.service_admin {
                         self.pending_ipc_actions
                             .push(wtm_ipc::SecurityAction::ReloadSignatures);
@@ -550,7 +694,7 @@ impl SecurityCenterState {
                     self.scan_report = Some(report);
                 }
                 WorkerEvent::RealtimeAlert(ev) => {
-                    self.refresh_quarantine();
+                    self.refresh_quarantine(ctx);
                     self.status_notice = Some((
                         BAD,
                         format!(
@@ -698,12 +842,16 @@ impl SecurityCenterState {
         let Some(Ok(conns)) = &data.connections else {
             return;
         };
+        let conns_sig = (conns.as_ptr() as usize, conns.len());
+        if conns_sig == self.last_fw_conns_sig {
+            return;
+        }
         let Some(snap) = &data.snapshot else {
             return;
         };
 
         // 1. Auto-block active abuse.ch C2 IP matches quietly
-        if self.settings.abuse_ch_feed_enabled {
+        if self.settings.abuse_ch_feed_enabled && !self.threat_feed.malicious_ips.is_empty() {
             for c in conns {
                 if let Some(remote) = c.remote {
                     let ip = remote.ip().to_string();
@@ -735,26 +883,23 @@ impl SecurityCenterState {
             }
         }
 
-        // 2. Quiet YARA-X outbound app scan (at most 2 new binaries per tick)
+        // 2. Quiet YARA-X outbound app scan (at most 2 new binaries per connection refresh)
         if !self.settings.yara_enabled {
-            return;
-        }
-        let rules = self
-            .fw_yara_rules
-            .get_or_insert_with(|| Arc::new(wtm_core::av::load_yara_rules()))
-            .clone();
-        if rules.is_empty() {
+            self.last_fw_conns_sig = conns_sig;
             return;
         }
 
         let mut pid_paths: HashMap<u32, (&str, &str)> = HashMap::new();
         for p in &snap.processes {
-            if let Some(path) = data.image_paths.get(&(p.pid, p.create_time)) {
+            if let Some(path) = data.image_paths.get(&(p.pid, p.create_time))
+                && !path.is_empty()
+            {
                 pid_paths.insert(p.pid, (p.name.as_str(), path.as_str()));
             }
         }
 
         let mut launched = 0usize;
+        let mut more_unscanned = false;
         for c in conns {
             if c.remote.is_none() {
                 continue;
@@ -763,27 +908,37 @@ impl SecurityCenterState {
                 continue;
             };
             let key = path.to_ascii_lowercase();
+            if self.fw_yara_scanned.contains(&key) {
+                continue;
+            }
             let path_ref = std::path::Path::new(path);
             let is_taskcat_self = wtm_core::self_defense::is_trusted_own_binary(path_ref)
                 || wtm_core::self_defense::is_trusted_internal_data_path(path_ref);
-            if self.fw_yara_scanned.contains(&key)
-                || is_taskcat_self
-                || self.exclusions.is_excluded(path_ref, None)
-            {
+            if is_taskcat_self || self.exclusions.is_excluded(path_ref, None) {
+                self.fw_yara_scanned.insert(key);
                 continue;
+            }
+            if launched >= 2 {
+                more_unscanned = true;
+                break;
             }
             self.fw_yara_scanned.insert(key);
             let path_owned = path.to_owned();
             let name_owned = name.to_owned();
-            let rules_bg = rules.clone();
+            let rules_cell = Arc::clone(&self.fw_yara_rules);
             let tx = self.tx.clone();
             let ctx_bg = ctx.clone();
             std::thread::spawn(move || {
-                let match_name = wtm_core::av::scan_single_file_yara(
-                    std::path::Path::new(&path_owned),
-                    &rules_bg,
-                )
-                .map(|d| d.rule);
+                let rules = rules_cell.get_or_init(wtm_core::av::load_yara_rules);
+                let match_name = if rules.is_empty() {
+                    None
+                } else {
+                    wtm_core::av::scan_single_file_yara(
+                        std::path::Path::new(&path_owned),
+                        rules,
+                    )
+                    .map(|d| d.rule)
+                };
                 let _ = tx.send(WorkerEvent::FwYaraVerdict {
                     path: path_owned,
                     name: name_owned,
@@ -792,9 +947,9 @@ impl SecurityCenterState {
                 ctx_bg.request_repaint();
             });
             launched += 1;
-            if launched >= 2 {
-                break;
-            }
+        }
+        if !more_unscanned {
+            self.last_fw_conns_sig = conns_sig;
         }
     }
 
@@ -872,6 +1027,33 @@ impl SecurityCenterState {
         });
     }
 
+    /// Returns cached behavioral findings for `data.revision`, recomputing only
+    /// when the process snapshot revision or user exception list changes.
+    pub fn active_heuristic_findings(&mut self, data: &Data) -> &[HeuristicFinding] {
+        let Some(snap) = data.snapshot.as_ref() else {
+            self.cached_findings.clear();
+            self.cached_heuristics_key = None;
+            return &self.cached_findings;
+        };
+        let key = (data.revision, self.exceptions_gen);
+        if self.cached_heuristics_key != Some(key) {
+            self.cached_findings = wtm_core::heuristics::analyze_processes(
+                &snap.processes,
+                &data.image_paths,
+                &data.command_lines,
+            )
+            .into_iter()
+            .filter(|f| !self.heuristic_exceptions.is_excepted(f))
+            .collect();
+            self.cached_heuristics_key = Some(key);
+        }
+        &self.cached_findings
+    }
+
+    pub fn remove_heuristic_exception(&mut self, rule_id: &str, target: &str) {
+        self.heuristic_exceptions.remove(rule_id, target);
+        self.exceptions_gen = self.exceptions_gen.wrapping_add(1);
+    }
     /// Continuously evaluates process heuristics (~1 Hz), logs all detections
     /// into the rolling 24-hour log, notifies the user, and halts HIGH/CRITICAL
     /// parent+child process trees in memory until the user chooses Allow/Block.
@@ -1058,6 +1240,7 @@ impl SecurityCenterState {
                     hold.finding.name.as_str()
                 };
                 self.heuristic_exceptions.add(&hold.finding.rule_id, target);
+                self.exceptions_gen = self.exceptions_gen.wrapping_add(1);
                 self.allowed_once.insert(key);
                 self.heuristic_log.update_status(
                     &hold.id,

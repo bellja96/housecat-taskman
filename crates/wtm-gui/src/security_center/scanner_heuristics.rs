@@ -8,8 +8,7 @@ pub fn show_virus_scanner(
     state: &mut SecurityCenterState,
     cmds: &mut Vec<UiCommand>,
 ) {
-    state.ensure_realtime_started(ui.ctx());
-    state.ensure_posture();
+    state.ensure_posture(ui.ctx());
     state.poll_background(ui.ctx());
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
@@ -346,7 +345,7 @@ pub fn show_virus_scanner(
                                 )
                             }) {
                                 Ok(_) => {
-                                    state.refresh_quarantine();
+                                    state.refresh_quarantine(ui.ctx());
                                     state.status_notice =
                                         Some((GOOD, format!("Quarantined {path}")));
                                 }
@@ -378,7 +377,7 @@ pub fn show_virus_scanner(
                         },
                     );
                     if ui.small_button("Refresh").clicked() {
-                        state.refresh_quarantine();
+                        state.refresh_quarantine(ui.ctx());
                     }
                     if !state.quarantine_items.is_empty()
                         && ui.small_button("Empty Quarantine").clicked()
@@ -393,7 +392,7 @@ pub fn show_virus_scanner(
                         } else {
                             match QuarantineVault::open_default().and_then(|v| v.empty()) {
                                 Ok(n) => {
-                                    state.refresh_quarantine();
+                                    state.refresh_quarantine(ui.ctx());
                                     state.status_notice = Some((
                                         GOOD,
                                         format!("Permanently deleted {n} quarantined item(s)."),
@@ -477,7 +476,7 @@ pub fn show_virus_scanner(
                             }
                             match QuarantineVault::open_default().and_then(|v| v.restore(&id)) {
                                 Ok(dest) => {
-                                    state.refresh_quarantine();
+                                    state.refresh_quarantine(ui.ctx());
                                     state.status_notice = Some((
                                         GOOD,
                                         format!(
@@ -507,7 +506,7 @@ pub fn show_virus_scanner(
                         } else {
                             match QuarantineVault::open_default().and_then(|v| v.delete(&id)) {
                                 Ok(()) => {
-                                    state.refresh_quarantine();
+                                    state.refresh_quarantine(ui.ctx());
                                     state.status_notice = Some((
                                         GOOD,
                                         "Quarantined item permanently deleted.".into(),
@@ -712,7 +711,7 @@ pub fn show_virus_scanner(
                     ui.horizontal_wrapped(|ui| {
                         ui.weak("Informational Windows 11 / 10 security baseline (excluded from overall Security overview status).");
                         if ui.small_button("Re-run audit").clicked() {
-                            state.posture = Some(wtm_core::security::audit_posture());
+                            state.start_posture_audit(ui.ctx());
                         }
                     });
                     ui.add_space(4.0);
@@ -989,20 +988,7 @@ pub fn show_threat_heuristics(
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
 
-    let findings: Vec<HeuristicFinding> = data
-        .snapshot
-        .as_ref()
-        .map(|snap| {
-            wtm_core::heuristics::analyze_processes(
-                &snap.processes,
-                &data.image_paths,
-                &data.command_lines,
-            )
-            .into_iter()
-            .filter(|f| !state.heuristic_exceptions.is_excepted(f))
-            .collect()
-        })
-        .unwrap_or_default();
+    let findings: Vec<HeuristicFinding> = state.active_heuristic_findings(data).to_vec();
 
     egui::ScrollArea::vertical()
         .id_salt("heuristics_page_scroll")
@@ -1251,7 +1237,7 @@ pub fn show_threat_heuristics(
                     });
                 });
                 if let Some((r, t)) = rm_exc {
-                    state.heuristic_exceptions.remove(&r, &t);
+                    state.remove_heuristic_exception(&r, &t);
                 }
             }
         });

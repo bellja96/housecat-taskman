@@ -1,6 +1,8 @@
 //! Service Control Manager integration.
 
 use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
@@ -44,12 +46,39 @@ pub fn dispatch_watchdog() -> anyhow::Result<()> {
         .context("not started by the Service Control Manager")
 }
 
+/// Windows `ERROR_INVALID_SERVICE_CONTROL` (1052), returned if a caller somehow
+/// delivers `SERVICE_CONTROL_STOP` while Self-Defense is actively enforcing.
+const ERROR_INVALID_SERVICE_CONTROL_CODE: u32 = 1052;
+
+/// Slice duration for kernel `SYNCHRONIZE` waits on the peer service PID.
+/// Terminations wake in `< 1 ms`; `self-defense.json` state changes (pause,
+/// disable, or updater maintenance) are observed within `250 ms`.
+const PEER_WAIT_SLICE_MS: u32 = 250;
+
+/// Re-asserts process, SCM, registry, and resident `clamd.exe` DACLs every
+/// 20 slices (~5 s) while enforcing so any external ACL drift is healed.
+const LOCK_REASSERT_SLICES: u32 = 20;
+
 fn watchdog_main(_args: Vec<OsString>) {
+    let initial_enforcing = wtm_core::self_defense::SelfDefenseState::load().is_actively_enforcing();
+    let enforcing_flag = Arc::new(AtomicBool::new(initial_enforcing));
+    let handler_flag = Arc::clone(&enforcing_flag);
     let (tx, rx) = mpsc::channel::<()>();
     let handler = move |control| match control {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
+        ServiceControl::Shutdown => {
             let _ = tx.send(());
             ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Stop => {
+            if handler_flag.load(Ordering::Acquire) {
+                wtm_core::self_defense::SelfDefenseState::record_tamper(
+                    "Blocked unauthorized SCM Stop control on HousecatWatchdog while Self-Defense is active",
+                );
+                ServiceControlHandlerResult::Other(ERROR_INVALID_SERVICE_CONTROL_CODE)
+            } else {
+                let _ = tx.send(());
+                ServiceControlHandlerResult::NoError
+            }
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
@@ -57,24 +86,53 @@ fn watchdog_main(_args: Vec<OsString>) {
     let Ok(handle) = service_control_handler::register(WATCHDOG_SERVICE_NAME, handler) else {
         return;
     };
-    let _ = handle.set_service_status(status(ServiceState::Running));
+    let _ = handle.set_service_status(status_with_defense(ServiceState::Running, initial_enforcing));
 
     let started_at = Instant::now();
     let mut last_enforcing: Option<bool> = None;
+    let mut slices_since_reassert: u32 = 0;
     loop {
-        if rx.recv_timeout(Duration::from_millis(1500)).is_ok() {
+        if rx.try_recv().is_ok() {
             break;
         }
         let sd = wtm_core::self_defense::SelfDefenseState::load();
         let enforcing = sd.is_actively_enforcing();
+        enforcing_flag.store(enforcing, Ordering::Release);
         if last_enforcing != Some(enforcing) {
+            let _ = handle.set_service_status(status_with_defense(ServiceState::Running, enforcing));
             wtm_core::self_defense::apply_process_dacl(enforcing);
             wtm_core::self_defense::apply_service_locks(enforcing);
             last_enforcing = Some(enforcing);
+            slices_since_reassert = 0;
+        } else if enforcing {
+            slices_since_reassert = slices_since_reassert.saturating_add(1);
+            if slices_since_reassert >= LOCK_REASSERT_SLICES {
+                wtm_core::self_defense::apply_process_dacl(true);
+                wtm_core::self_defense::apply_service_locks(true);
+                slices_since_reassert = 0;
+            }
         }
+
         if enforcing {
             let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
             guard_peer_service(SERVICE_NAME, record_tamper);
+            if rx.try_recv().is_ok() {
+                break;
+            }
+            if wtm_core::self_defense::wait_for_service_peer(SERVICE_NAME, PEER_WAIT_SLICE_MS)
+                == wtm_core::self_defense::PeerWait::StoppedOrExited
+            {
+                // Re-check policy immediately on `< 1 ms` peer exit before resurrecting,
+                // so an authorized maintenance shutdown that flipped `self-defense.json`
+                // during the wait slice is respected cleanly.
+                let latest = wtm_core::self_defense::SelfDefenseState::load();
+                if latest.is_actively_enforcing() {
+                    let record_now = started_at.elapsed() >= Duration::from_secs(10);
+                    guard_peer_service(SERVICE_NAME, record_now);
+                }
+            }
+        } else if rx.recv_timeout(Duration::from_millis(u64::from(PEER_WAIT_SLICE_MS))).is_ok() {
+            break;
         }
     }
 
@@ -121,7 +179,8 @@ fn service_main(_args: Vec<OsString>) {
     // register and say "starting" first, so the folder checks below (which
     // walk the whole data folder) do not run against that limit.
     let (tx, rx) = mpsc::channel();
-    let Ok(handle) = register(tx.clone()) else {
+    let enforcing_flag = Arc::new(AtomicBool::new(false));
+    let Ok(handle) = register_guarded(tx.clone(), Arc::clone(&enforcing_flag)) else {
         return;
     };
     let _ = handle.set_service_status(status(ServiceState::StartPending));
@@ -158,7 +217,7 @@ fn service_main(_args: Vec<OsString>) {
             "the data directory was not Housecat TaskMan's alone and was set aside; a new one was made"
         );
     }
-    if let Err(e) = run_service(&handle, &paths, tx, &rx) {
+    if let Err(e) = run_service(&handle, &paths, tx, &rx, enforcing_flag) {
         error!(error = %e, "service failed");
     }
 }
@@ -166,22 +225,43 @@ fn service_main(_args: Vec<OsString>) {
 /// Service-specific exit code: the data folder could not be made Housecat TaskMan's.
 const DATA_DIR_NOT_SECURED: u32 = 1;
 
-/// Registers the control handler; stop and shutdown are sent on `stop`.
+/// Registers the control handler; stop and shutdown are sent on `stop` when permitted.
 /// Fails outside the service dispatcher.
+#[cfg(test)]
 fn register(stop: Sender<EngineMsg>) -> anyhow::Result<ServiceStatusHandle> {
-    let handler = move |control| on_control(control, &stop);
+    register_guarded(stop, Arc::new(AtomicBool::new(false)))
+}
+
+fn register_guarded(
+    stop: Sender<EngineMsg>,
+    enforcing: Arc<AtomicBool>,
+) -> anyhow::Result<ServiceStatusHandle> {
+    let handler = move |control| on_control_guarded(control, &stop, enforcing.load(Ordering::Acquire));
     Ok(service_control_handler::register(SERVICE_NAME, handler)?)
 }
 
 fn status(state: ServiceState) -> ServiceStatus {
+    status_with_defense(state, false)
+}
+
+/// Builds the `ServiceStatus` advertised to the Windows Service Control Manager.
+/// When `enforcing` is `true`, `ServiceControlAccept::STOP` is withdrawn (leaving
+/// only `SHUTDOWN` for clean OS reboots), greying out Stop/Restart in native
+/// `Taskmgr.exe` and `services.msc` and causing SCM itself to reject stop requests.
+fn status_with_defense(state: ServiceState, enforcing: bool) -> ServiceStatus {
+    let controls_accepted = if state == ServiceState::Running {
+        if enforcing {
+            ServiceControlAccept::SHUTDOWN
+        } else {
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+        }
+    } else {
+        ServiceControlAccept::empty()
+    };
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
-        controls_accepted: if state == ServiceState::Running {
-            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
-        } else {
-            ServiceControlAccept::empty()
-        },
+        controls_accepted,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::from_secs(10),
@@ -189,12 +269,34 @@ fn status(state: ServiceState) -> ServiceStatus {
     }
 }
 
-/// Answers a request from the SCM; stop and shutdown stop the engine.
+/// Answers a request from the SCM when Self-Defense is not enforcing.
+#[cfg(test)]
 fn on_control(control: ServiceControl, stop: &Sender<EngineMsg>) -> ServiceControlHandlerResult {
+    on_control_guarded(control, stop, false)
+}
+
+/// Answers a request from the SCM; OS `Shutdown` always stops cleanly, whereas
+/// `Stop` is rejected with `ERROR_INVALID_SERVICE_CONTROL` while `enforcing` is active.
+fn on_control_guarded(
+    control: ServiceControl,
+    stop: &Sender<EngineMsg>,
+    enforcing: bool,
+) -> ServiceControlHandlerResult {
     match control {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
+        ServiceControl::Shutdown => {
             let _ = stop.send(EngineMsg::Stop);
             ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Stop => {
+            if enforcing {
+                wtm_core::self_defense::SelfDefenseState::record_tamper(
+                    "Blocked unauthorized SCM Stop control on HousecatTaskMan while Self-Defense is active",
+                );
+                ServiceControlHandlerResult::Other(ERROR_INVALID_SERVICE_CONTROL_CODE)
+            } else {
+                let _ = stop.send(EngineMsg::Stop);
+                ServiceControlHandlerResult::NoError
+            }
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
@@ -206,35 +308,65 @@ fn run_service(
     paths: &Paths,
     tx: Sender<EngineMsg>,
     rx: &mpsc::Receiver<EngineMsg>,
+    enforcing_flag: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    handle.set_service_status(status(ServiceState::Running))?;
+    let initial_enforcing = wtm_core::self_defense::SelfDefenseState::load().is_actively_enforcing();
+    enforcing_flag.store(initial_enforcing, Ordering::Release);
+    handle.set_service_status(status_with_defense(ServiceState::Running, initial_enforcing))?;
 
-    // Spawn a lightweight mutual-watchdog thread that enforces process/service
-    // DACLs and keeps the companion `HousecatWatchdog` service running.
-    let stop_guard = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let guard_flag = stop_guard.clone();
+    // Spawn an event-driven mutual-watchdog thread that enforces process, SCM,
+    // and registry DACLs, withdraws `SERVICE_ACCEPT_STOP` while Self-Defense is
+    // active, and wakes in `< 1 ms` on kernel `SYNCHRONIZE` handle exit if
+    // `HousecatWatchdog` is terminated.
+    let status_handle = *handle;
+    let stop_guard = Arc::new(AtomicBool::new(false));
+    let guard_flag = Arc::clone(&stop_guard);
     let guard_thread = std::thread::Builder::new()
         .name("hck-self-defense".into())
         .spawn(move || {
             let started_at = Instant::now();
             let mut last_enforcing: Option<bool> = None;
-            while !guard_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut slices_since_reassert: u32 = 0;
+            while !guard_flag.load(Ordering::Relaxed) {
                 let sd = wtm_core::self_defense::SelfDefenseState::load();
                 let enforcing = sd.is_actively_enforcing();
+                enforcing_flag.store(enforcing, Ordering::Release);
                 if last_enforcing != Some(enforcing) {
+                    let _ = status_handle
+                        .set_service_status(status_with_defense(ServiceState::Running, enforcing));
                     wtm_core::self_defense::apply_process_dacl(enforcing);
                     wtm_core::self_defense::apply_service_locks(enforcing);
                     last_enforcing = Some(enforcing);
+                    slices_since_reassert = 0;
+                } else if enforcing {
+                    slices_since_reassert = slices_since_reassert.saturating_add(1);
+                    if slices_since_reassert >= LOCK_REASSERT_SLICES {
+                        wtm_core::self_defense::apply_process_dacl(true);
+                        wtm_core::self_defense::apply_service_locks(true);
+                        slices_since_reassert = 0;
+                    }
                 }
+
                 if enforcing {
                     let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
                     guard_peer_service(WATCHDOG_SERVICE_NAME, record_tamper);
-                }
-                for _ in 0..20 {
-                    if guard_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    if guard_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    if wtm_core::self_defense::wait_for_service_peer(
+                        WATCHDOG_SERVICE_NAME,
+                        PEER_WAIT_SLICE_MS,
+                    ) == wtm_core::self_defense::PeerWait::StoppedOrExited
+                        && !guard_flag.load(Ordering::Relaxed)
+                    {
+                        let latest = wtm_core::self_defense::SelfDefenseState::load();
+                        if latest.is_actively_enforcing() {
+                            let record_now = started_at.elapsed() >= Duration::from_secs(10);
+                            guard_peer_service(WATCHDOG_SERVICE_NAME, record_now);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(u64::from(PEER_WAIT_SLICE_MS)));
                 }
             }
         })
@@ -242,7 +374,7 @@ fn run_service(
 
     let result = engine::run(paths, tx, rx);
 
-    stop_guard.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop_guard.store(true, Ordering::Relaxed);
     if let Some(t) = guard_thread {
         let _ = t.join();
     }
@@ -340,7 +472,7 @@ pub fn install() -> anyhow::Result<()> {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
             reboot_msg: None,
             command: None,
-            actions: Some(vec![restart(5), restart(30), restart(120)]),
+            actions: Some(vec![restart(0), restart(0), restart(0)]),
         })
         .context("setting recovery actions")?;
     println!("Installed service '{SERVICE_NAME}'. Start it with `wtm-service start`.");
@@ -379,7 +511,35 @@ pub fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ensure_self_defense_allows_stop() -> anyhow::Result<()> {
+    if std::env::var_os("HCK_SCM_TESTS").is_none()
+        && wtm_core::self_defense::SelfDefenseState::load().is_actively_enforcing()
+    {
+        anyhow::bail!(
+            "TaskCat Self-Defense is active; pause or disable Self-Defense in TaskCat Security Settings \
+             (or run `hck self-defense disable`) before stopping or removing the service."
+        );
+    }
+    Ok(())
+}
+
+/// Invoked exclusively as `LocalSystem` by Windows Installer (`Before="StopServices"`)
+/// during an MSI upgrade or uninstall so both services re-advertise
+/// `SERVICE_ACCEPT_STOP` and unlock their SCM/registry DACLs cleanly.
+pub fn prepare_maintenance() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        wtm_sys::self_defense::is_local_system().unwrap_or(false),
+        "`prepare-maintenance` may only be invoked by Windows Installer running as LocalSystem"
+    );
+    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
+    wtm_core::self_defense::apply_service_locks(false);
+    // Allow up to two 250 ms wait slices for both services to re-advertise STOP.
+    std::thread::sleep(Duration::from_millis(550));
+    Ok(())
+}
+
 pub fn stop() -> anyhow::Result<()> {
+    ensure_self_defense_allows_stop()?;
     let service = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
     if service.query_status()?.current_state != ServiceState::Stopped {
         service.stop()?;
@@ -390,6 +550,7 @@ pub fn stop() -> anyhow::Result<()> {
 }
 
 pub fn uninstall() -> anyhow::Result<()> {
+    ensure_self_defense_allows_stop()?;
     let service = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE)?;
     if service.query_status()?.current_state != ServiceState::Stopped {
         service.stop()?;
@@ -526,6 +687,43 @@ mod tests {
     #[test]
     fn dispatch_fails_outside_the_scm() {
         assert!(dispatch().is_err());
+    }
+
+    #[test]
+    fn status_withdraws_stop_while_self_defense_enforces() {
+        let unlocked = status_with_defense(ServiceState::Running, false);
+        assert!(unlocked.controls_accepted.contains(ServiceControlAccept::STOP));
+        assert!(unlocked.controls_accepted.contains(ServiceControlAccept::SHUTDOWN));
+
+        let locked = status_with_defense(ServiceState::Running, true);
+        assert!(
+            !locked.controls_accepted.contains(ServiceControlAccept::STOP),
+            "STOP must be withdrawn from SCM while Self-Defense is active"
+        );
+        assert!(
+            locked.controls_accepted.contains(ServiceControlAccept::SHUTDOWN),
+            "OS Shutdown must remain accepted while Self-Defense is active"
+        );
+    }
+
+    #[test]
+    fn guarded_control_handler_rejects_stop_when_enforcing_but_allows_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let denied = on_control_guarded(ServiceControl::Stop, &tx, true);
+        assert!(matches!(
+            denied,
+            ServiceControlHandlerResult::Other(ERROR_INVALID_SERVICE_CONTROL_CODE)
+        ));
+        assert!(rx.try_recv().is_err(), "enforced Stop must not stop the engine");
+
+        let shutdown = on_control_guarded(ServiceControl::Shutdown, &tx, true);
+        assert!(matches!(shutdown, ServiceControlHandlerResult::NoError));
+        assert!(matches!(rx.try_recv(), Ok(EngineMsg::Stop)));
+    }
+
+    #[test]
+    fn prepare_maintenance_refuses_non_system_callers() {
+        assert!(prepare_maintenance().is_err());
     }
 
     #[test]

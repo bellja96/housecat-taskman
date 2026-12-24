@@ -385,8 +385,9 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
         }
     }
 
-    // Pause Self-Defense & unlock both service DACLs only AFTER the locked MSI is verified.
-    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
+    // Signal Self-Defense maintenance in ProgramData only AFTER the locked MSI is verified;
+    // `wtm-service` (LocalSystem) observes this within 250 ms and unlocks SCM controls.
+    wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(true);
 
     // 4. Give the previous TaskCat GUI a brief moment to close cleanly
     set_state(
@@ -411,7 +412,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     {
         Ok(c) => c,
         Err(e) => {
-            wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
+            wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(false);
             set_error(&state, &ctx, format!("Could not start Windows Installer: {e}"));
             return;
         }
@@ -423,7 +424,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
             Ok(Some(status)) => {
                 let code = status.code().unwrap_or(-1);
                 if code != 0 && code != 3010 {
-                    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
+                    wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(false);
                     set_error(
                         &state,
                         &ctx,
@@ -446,7 +447,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
                 std::thread::sleep(Duration::from_millis(80));
             }
             Err(e) => {
-                wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
+                wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(false);
                 set_error(&state, &ctx, format!("Installer wait error: {e}"));
                 return;
             }
@@ -497,7 +498,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     }
 
     // Re-engage Self-Defense once services are verified & operational
-    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
+    wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(false);
 
     // 7. Clean up the downloaded MSI and relaunch ONLY the verified installed GUI
     set_state(

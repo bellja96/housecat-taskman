@@ -188,7 +188,20 @@ fn is_temp_download_in_progress(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "crdownload" | "part" | "opdownload" | "tmp" | "download"
+        "crdownload"
+            | "part"
+            | "opdownload"
+            | "tmp"
+            | "download"
+            | "pdb"
+            | "ilk"
+            | "ipdb"
+            | "iobj"
+            | "rmeta"
+            | "rlib"
+            | "o"
+            | "obj"
+            | "d"
     )
 }
 
@@ -555,6 +568,11 @@ fn file_shield_loop(shared: Arc<SharedState>) {
         for path in ready {
             pending.remove(&path);
             if !cfg.file_shield {
+                continue;
+            }
+            // If a writer (such as `link.exe` or a browser finishing a file write)
+            // still holds an active write handle, defer scanning until closed.
+            if path.is_file() && wtm_sys::crypto::open_read_locked(&path).is_err() {
                 continue;
             }
             inspect_disk_file(&shared, &path, &cfg);

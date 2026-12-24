@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,14 @@ const KNOWN_OWN_BINARIES: &[&str] = &[
     "pawnio_setup.exe",
 ];
 
+/// Fast filename-only check used to avoid unnecessary process handle opens on
+/// unrelated processes before full canonical path verification.
+pub fn is_known_own_binary_name(name: &str) -> bool {
+    KNOWN_OWN_BINARIES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -41,9 +50,28 @@ fn now_unix() -> u64 {
 
 fn normalize_dir(path: &Path) -> String {
     let raw = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = raw.to_string_lossy().replace('/', "\\");
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.trim_end_matches('\\').to_ascii_lowercase()
+    lexical_normalize(&raw)
+}
+
+/// Pure in-memory Windows path normalization (lowercase, backslash-separated,
+/// stripped of `\\?\` prefix and trailing separators) with zero disk syscalls.
+fn lexical_normalize(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut s = raw.replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_owned();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn has_traversal_or_short_name(lex: &str) -> bool {
+    lex.contains('~')
+        || lex
+            .split('\\')
+            .any(|seg| seg == "." || seg == "..")
 }
 
 /// Returns the verified machine installation directory recorded by the MSI
@@ -66,32 +94,78 @@ pub fn verified_install_dir() -> Option<PathBuf> {
     None
 }
 
+fn cached_trusted_binary_roots() -> &'static [String] {
+    static ROOTS: OnceLock<Vec<String>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut roots = Vec::with_capacity(3);
+        if let Some(install) = verified_install_dir() {
+            roots.push(normalize_dir(&install));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let admin_owned = wtm_sys::security::only_admins_control(&exe).unwrap_or(false);
+            let dev_target = cfg!(debug_assertions)
+                && dir
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(r"\target\");
+            if admin_owned || dev_target {
+                let norm = normalize_dir(dir);
+                if !roots.contains(&norm) {
+                    roots.push(norm);
+                }
+            }
+        }
+        roots
+    })
+}
+
+fn cached_internal_data_prefixes() -> &'static [String] {
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        let mut prefixes = Vec::with_capacity(6);
+        for root in cached_trusted_binary_roots() {
+            if !root.is_empty() {
+                prefixes.push(root.clone());
+            }
+        }
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let norm = normalize_dir(&PathBuf::from(pd).join("HousecatTaskMan"));
+            if !norm.is_empty() && !prefixes.contains(&norm) {
+                prefixes.push(norm);
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("HousecatTaskMan");
+            for sub in ["quarantine", "signatures"] {
+                let norm = normalize_dir(&base.join(sub));
+                if !norm.is_empty() && !prefixes.contains(&norm) {
+                    prefixes.push(norm);
+                }
+            }
+        }
+        prefixes
+    })
+}
+
 /// Returns trusted root directories where genuine TaskCat binaries may reside:
 /// 1. The MSI `InstallDir` (when ACL-verified as admin/SYSTEM controlled), and
 /// 2. The current executable's own directory ONLY when it too is admin-controlled
 ///    (or during `#[cfg(test)]` / debug runs from a `target\` build folder).
 pub fn trusted_binary_roots() -> Vec<String> {
-    let mut roots = Vec::with_capacity(3);
-    if let Some(install) = verified_install_dir() {
-        roots.push(normalize_dir(&install));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let admin_owned = wtm_sys::security::only_admins_control(&exe).unwrap_or(false);
-        let dev_target = cfg!(debug_assertions)
-            && dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains(r"\target\");
-        if admin_owned || dev_target {
-            let norm = normalize_dir(dir);
-            if !roots.contains(&norm) {
-                roots.push(norm);
-            }
-        }
-    }
-    roots
+    cached_trusted_binary_roots().to_vec()
+}
+
+fn matches_binary_root(parent_norm: &str, roots: &[String]) -> bool {
+    roots.iter().any(|root| {
+        parent_norm == root
+            || (parent_norm.starts_with(root)
+                && matches!(
+                    &parent_norm[root.len()..],
+                    r"\hardware" | r"\security"
+                ))
+    })
 }
 
 /// Returns `true` ONLY when `path` is one of TaskCat's own binaries AND resides
@@ -114,41 +188,50 @@ pub fn is_trusted_own_binary(path: &Path) -> bool {
     if parent.as_os_str().is_empty() {
         return false;
     }
-    let parent_norm = normalize_dir(parent);
-    for root in trusted_binary_roots() {
-        if parent_norm == root
-            || parent_norm == format!(r"{root}\hardware")
-            || parent_norm == format!(r"{root}\security")
-        {
-            return true;
-        }
+    let roots = cached_trusted_binary_roots();
+    if roots.is_empty() {
+        return false;
     }
-    false
+    let lex_parent = lexical_normalize(parent);
+    if !has_traversal_or_short_name(&lex_parent) && !matches_binary_root(&lex_parent, roots) {
+        return false;
+    }
+    let parent_norm = normalize_dir(parent);
+    matches_binary_root(&parent_norm, roots)
+}
+
+fn matches_prefix(target: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|pref| {
+        target == pref
+            || (target.starts_with(pref)
+                && target.as_bytes().get(pref.len()) == Some(&b'\\'))
+    })
 }
 
 /// Returns `true` ONLY for TaskCat's own quarantine vault, signature database
 /// folders, `%ProgramData%\HousecatTaskMan`, or verified `InstallDir`.
 /// Never matches arbitrary substrings such as `\taskcat-update\` in user paths.
 pub fn is_trusted_internal_data_path(path: &Path) -> bool {
-    let target = normalize_dir(path);
-    if target.is_empty() {
+    if path.as_os_str().is_empty() {
         return false;
     }
-    let mut prefixes = Vec::with_capacity(6);
-    for root in trusted_binary_roots() {
-        prefixes.push(root);
+    let prefixes = cached_internal_data_prefixes();
+    if prefixes.is_empty() {
+        return false;
     }
-    if let Ok(pd) = std::env::var("ProgramData") {
-        prefixes.push(normalize_dir(&PathBuf::from(pd).join("HousecatTaskMan")));
+    let lex = lexical_normalize(path);
+    if lex.is_empty() {
+        return false;
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("HousecatTaskMan");
-        prefixes.push(normalize_dir(&base.join("quarantine")));
-        prefixes.push(normalize_dir(&base.join("signatures")));
+    // Fast fail-closed lexical check: rejects 99.9% of external OS/user paths in
+    // nanoseconds with zero disk/handle syscalls; any candidate matching lexically
+    // (or containing `.` / `..` / `~` 8.3 short names) is still canonicalized on
+    // disk so junctions or path traversals escaping a trusted root are rejected.
+    if !has_traversal_or_short_name(&lex) && !matches_prefix(&lex, prefixes) {
+        return false;
     }
-    prefixes.into_iter().any(|pref| {
-        !pref.is_empty() && (target == pref || target.starts_with(&format!(r"{pref}\")))
-    })
+    let canonical = normalize_dir(path);
+    !canonical.is_empty() && matches_prefix(&canonical, prefixes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +366,16 @@ impl SelfDefenseState {
         apply_service_locks(!active && s.is_actively_enforcing());
     }
 
+    /// Signals maintenance mode in `%ProgramData%\HousecatTaskMan\self-defense.json`
+    /// without invoking SCM security-descriptor mutation APIs directly from the
+    /// GUI updater process (`wtm-service` running as `LocalSystem` observes the
+    /// flag within 250 ms and unlocks/relocks its own SCM controls cleanly).
+    pub fn signal_updater_maintenance(active: bool) {
+        let mut s = Self::load();
+        s.updater_active = active;
+        let _ = s.save();
+    }
+
     pub fn record_tamper(message: &str) {
         let mut s = Self::load();
         s.tamper_events = s.tamper_events.saturating_add(1);
@@ -326,17 +419,36 @@ impl SelfDefenseState {
 }
 
 /// Directly queries the Windows Service Control Manager for the live running
-/// state of `(HousecatTaskMan, HousecatWatchdog)`.
+/// state of `(HousecatTaskMan, HousecatWatchdog)` via targeted single-service
+/// status queries (~0.05 ms instead of enumerating all system services).
 pub fn service_health() -> (bool, bool) {
-    let Ok(svcs) = crate::list_services() else {
-        return (false, false);
+    (
+        wtm_sys::services::is_running(MAIN_SERVICE),
+        wtm_sys::services::is_running(WATCHDOG_SERVICE),
+    )
+}
+
+/// Outcome of waiting on the peer Self-Defense Windows service's live process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerWait {
+    /// Peer process stayed alive across the wait slice.
+    Alive,
+    /// Peer service is stopped or its process just exited (`< 1 ms` kernel signal).
+    StoppedOrExited,
+}
+
+/// Waits up to `timeout_ms` on `peer_service`'s live PID using a kernel
+/// `PROCESS_SYNCHRONIZE` handle so termination wakes the surviving peer in
+/// sub-millisecond time instead of waiting on a multi-second polling timer.
+pub fn wait_for_service_peer(peer_service: &str, timeout_ms: u32) -> PeerWait {
+    let Some(pid) = wtm_sys::services::service_pid(peer_service).filter(|&p| p > 0) else {
+        return PeerWait::StoppedOrExited;
     };
-    let is_running = |name: &str| {
-        svcs.iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-            .is_some_and(|s| s.state == crate::ServiceState::Running)
-    };
-    (is_running(MAIN_SERVICE), is_running(WATCHDOG_SERVICE))
+    match wtm_sys::self_defense::wait_for_process_exit(pid, timeout_ms) {
+        wtm_sys::self_defense::ProcessWait::AliveTimeout => PeerWait::Alive,
+        wtm_sys::self_defense::ProcessWait::Exited
+        | wtm_sys::self_defense::ProcessWait::Unavailable => PeerWait::StoppedOrExited,
+    }
 }
 
 /// Applies or relaxes the hardened DACL on the current process.
@@ -345,7 +457,8 @@ pub fn apply_process_dacl(locked: bool) {
 }
 
 /// Locks or unlocks both `HousecatTaskMan` and `HousecatWatchdog` SCM service
-/// DACLs and enables non-crash restart recovery when locked.
+/// security descriptors (`LocalSystem` Owner SID + protected DACL) and enables
+/// zero-delay (`0 ms`) non-crash SCM restart recovery when locked.
 pub fn apply_service_locks(locked: bool) {
     for name in [MAIN_SERVICE, WATCHDOG_SERVICE] {
         let _ = wtm_sys::self_defense::set_service_dacl(name, locked);

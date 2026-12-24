@@ -84,6 +84,9 @@ enum Command {
     /// Entry point for the companion mutual-watchdog Self-Defense service (`HousecatWatchdog`)
     #[command(hide = true)]
     Watchdog,
+    /// Unlock Self-Defense service controls for MSI upgrade/uninstall (`LocalSystem` only)
+    #[command(hide = true)]
+    PrepareMaintenance,
     /// Make DIR a folder only SYSTEM and Administrators can change (used by
     /// install.ps1; elevated)
     #[command(hide = true)]
@@ -113,6 +116,7 @@ fn run(
         Command::Stop => service::stop(),
         Command::Service => service::dispatch(),
         Command::Watchdog => service::dispatch_watchdog(),
+        Command::PrepareMaintenance => service::prepare_maintenance(),
         Command::PrepareInstallDir { dir } => service::prepare_install_dir(&dir),
         Command::Console { data_dir } => {
             let paths = engine::Paths::under(&data_dir.unwrap_or_else(engine::default_data_dir));
@@ -138,6 +142,8 @@ mod tests {
             (&["start"], "Start"),
             (&["stop"], "Stop"),
             (&["service"], "Service"),
+            (&["watchdog"], "Watchdog"),
+            (&["prepare-maintenance"], "PrepareMaintenance"),
             (&["console"], "Console"),
             (
                 &["prepare-install-dir", r"C:\Program Files\Housecat TaskMan"],
@@ -152,6 +158,7 @@ mod tests {
                 Command::Stop => "Stop",
                 Command::Service => "Service",
                 Command::Watchdog => "Watchdog",
+                Command::PrepareMaintenance => "PrepareMaintenance",
                 Command::PrepareInstallDir { dir } => {
                     assert_eq!(dir, PathBuf::from(r"C:\Program Files\Housecat TaskMan"));
                     "PrepareInstallDir"

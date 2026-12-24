@@ -147,14 +147,14 @@ fn matches_pattern(service_name_lower: &str, pattern: &str) -> bool {
 /// subprocesses, safe to run on every launch.
 pub fn detect_running() -> CoexistenceReport {
     let mut report = CoexistenceReport::default();
-    let Ok(services) = wtm_sys::services::list_services() else {
+    let Ok(services) = wtm_sys::services::list_service_states() else {
         return report;
     };
 
     let running_names: Vec<String> = services
         .into_iter()
-        .filter(|s| matches!(s.state, ServiceState::Running | ServiceState::StartPending))
-        .map(|s| s.name.to_ascii_lowercase())
+        .filter(|(_, state)| matches!(state, ServiceState::Running | ServiceState::StartPending))
+        .map(|(name, _)| name.to_ascii_lowercase())
         .collect();
 
     for vendor in THIRD_PARTY_VENDORS {

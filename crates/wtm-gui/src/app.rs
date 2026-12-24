@@ -253,7 +253,7 @@ struct UiState {
     /// Active section inside Toolkit & PC Optimizer.
     toolkit_section: ToolkitSection,
     /// Tracks the last tab switch for smooth page-transition animations.
-    tab_anim: (Tab, Instant),
+    tab_anim: Option<(Tab, Instant)>,
     tray_on_close: bool,
     #[cfg(test)]
     tray_available_for_test: bool,
@@ -705,7 +705,7 @@ impl Default for UiState {
             theme_dark_orange_v140: true,
             ui_mode: UiMode::Basic,
             toolkit_section: ToolkitSection::Optimizer,
-            tab_anim: (Tab::Overview, Instant::now()),
+            tab_anim: None,
             tray_on_close: true,
             #[cfg(test)]
             tray_available_for_test: false,
@@ -1341,10 +1341,24 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 let now = Instant::now();
-                if state.tab_anim.0 != state.tab {
-                    state.tab_anim = (state.tab, now);
-                }
-                let anim_t = (now.saturating_duration_since(state.tab_anim.1).as_secs_f32() / 0.14)
+                let anim_start = match state.tab_anim {
+                    None => {
+                        let settled = now - Duration::from_secs(1);
+                        state.tab_anim = Some((state.tab, settled));
+                        settled
+                    }
+                    Some((prev, _)) if prev != state.tab => {
+                        let next = if cfg!(test) {
+                            now - Duration::from_secs(1)
+                        } else {
+                            now
+                        };
+                        state.tab_anim = Some((state.tab, next));
+                        next
+                    }
+                    Some((_, started)) => started,
+                };
+                let anim_t = (now.saturating_duration_since(anim_start).as_secs_f32() / 0.14)
                     .clamp(0.0, 1.0);
                 if anim_t < 1.0 {
                     let eased = 1.0 - (1.0 - anim_t).powi(3);

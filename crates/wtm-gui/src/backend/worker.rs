@@ -262,6 +262,7 @@ impl Worker {
                     }
                     if let Some(sec) = security_opt {
                         data.service_security = Some(sec);
+                        data.service_security_rev = self.security_rev;
                     }
                     merge_events(&mut data.events, events, fresh);
                     if let Some(s) = snapshot {
@@ -1452,7 +1453,9 @@ impl Worker {
                                     client.call(&Request::SecurityIfChanged { since: 0 })
                                 {
                                     self.security_rev = revision;
-                                    self.data().service_security = Some(*report);
+                                    let mut data = self.data();
+                                    data.service_security = Some(*report);
+                                    data.service_security_rev = revision;
                                 }
                                 Ok(msg)
                             }

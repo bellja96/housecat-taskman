@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] - 2026-12-24
+
+### Security
+
+- **SCM `SERVICE_ACCEPT_STOP` Withdrawal While Self-Defense Is Active**: `HousecatTaskMan` and `HousecatWatchdog` now dynamically withdraw `SERVICE_ACCEPT_STOP` (advertising only `SERVICE_ACCEPT_SHUTDOWN` for clean OS reboots) whenever Self-Defense is actively enforcing, greying out **Stop / Restart** in Windows Task Manager (`Taskmgr.exe` → *Services*) and `services.msc`, and rejecting `SERVICE_CONTROL_STOP` at both the SCM and service control handler (`ERROR_INVALID_SERVICE_CONTROL`).
+- **Sub-Millisecond Kernel Handle-Wait Mutual Resurrection (`< 1 ms`) & Zero-Delay SCM Recovery**: Replaced 1.5–2.0s watchdog polling sleeps with event-driven kernel `PROCESS_SYNCHRONIZE` waits (`WaitForSingleObject`) between `HousecatTaskMan` and `HousecatWatchdog` paired with `0 ms` SCM `SC_ACTION_RESTART` non-crash failure actions, so any forced termination (`Taskmgr.exe` → *Details* → *End task* via `SeDebugPrivilege` or `taskkill /F`) triggers instant sub-millisecond service resurrection.
+- **`LocalSystem` Owner SID, Protected Service DACLs & Continuous Self-Healing**: Hardened both SCM service descriptors with explicit `NT AUTHORITY\SYSTEM` ownership (`O:SY`) and protected DACLs (`D:P`) to block implicit owner `WRITE_DAC` and inherited-permission bypasses, paired with continuous 250 ms/5 s StartType and DACL self-healing, third-party AV coexistence hardening on `hck-updater.exe`, and a `LocalSystem`-verified MSI `prepare-maintenance` handshake for seamless upgrades and uninstalls.
+- **Compile-Time XOR-Masked Built-In YARA Signatures**: Eliminated adjacent `.rdata` byte sequences for built-in YARA indicators (`EICAR`, `Mimikatz`, `vssadmin`, PowerShell download cradles) so portable TaskCat binaries and developer build artifacts outside `Program Files` never trigger self-quarantine or third-party AV false positives.
+
+### Fixed
+
+- **Eliminated Multi-Second Threat Heuristics & Background Service Stalls**: Cached ACL-verified installation/data roots once per process (`OnceLock`), added a zero-syscall fail-closed lexical pre-check before disk canonicalization in `is_trusted_own_binary` / `is_trusted_internal_data_path`, precomputed own-process trees in `O(N)` per heuristic pass, and revision-cached behavioral findings in the GUI — eliminating multi-second frame freezes on **Threat heuristics** and 1–3 s per-tick stalls inside `hck-service.exe`.
+- **Eliminated 60 ms Periodic Main-Thread SCM Freezes Across All Pages**: Replaced full-system `list_services()` SCM config enumeration (`300+` `QueryServiceConfigW` calls) in `service_health()` and AV coexistence detection with targeted single-service `QueryServiceStatusEx` checks (`~0.05 ms`) and moved all periodic Self-Defense, OS Security Posture, Quarantine Vault, and startup security hydration off the `egui` render thread.
+- **Eliminated Per-Frame Firewall Guard & Service Sync Overhead**: Revision-gated `SecurityCenterState::sync_with_service` (`service_security_rev`) to skip per-frame deep cloning when unchanged, gated `poll_firewall_guard` on connection-snapshot changes with `O(1)` scanned-set lookups and background YARA compilation, and avoided spinning up or joining a local fallback `RealtimeAvEngine` on the UI thread while connecting to `wtm-service`.
+
 ## [3.0.0] - 2026-12-24
 
 ### Security

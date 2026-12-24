@@ -92,7 +92,18 @@ try {
 
     $zipName = 'housecat-taskman-x86_64-pc-windows-msvc.zip'
     $zipPath = Join-Path $dist $zipName
-    Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+            break
+        }
+        catch {
+            if ($attempt -eq 5) { throw }
+            if (Test-Path $zipPath) { Remove-Item $zipPath -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 1000
+        }
+    }
     $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
     Set-Content -Path "$zipPath.sha256" -Value "$zipHash  $zipName" -NoNewline
     Write-Host "Created $zipPath" -ForegroundColor Green

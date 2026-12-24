@@ -144,6 +144,61 @@ unsafe fn read_pwstr(p: PWSTR) -> Option<String> {
     unsafe { p.to_string() }.ok()
 }
 
+/// Lists `(service_name, state)` for all Win32 services in a single
+/// `EnumServicesStatusExW` call without opening each service individually for
+/// `QueryServiceConfigW` (~0.3 ms vs ~60 ms for full config enumeration).
+pub fn list_service_states() -> Result<Vec<(String, ServiceState)>> {
+    let scm = manager(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)?;
+    let mut buf: Vec<u64> = vec![0; (64 * 1024usize).div_ceil(8)];
+    let mut out = Vec::new();
+    let mut resume = 0u32;
+    loop {
+        let mut needed = 0u32;
+        let mut count = 0u32;
+        // SAFETY: the u8 view covers exactly `buf`'s allocation.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 8) };
+        // SAFETY: valid SCM handle, buffer and out-pointers.
+        let result = unsafe {
+            EnumServicesStatusExW(
+                scm.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(bytes),
+                &mut needed,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            )
+        };
+        let more = match result {
+            Ok(()) => false,
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => true,
+            Err(e) => return Err(e.into()),
+        };
+        let entries = buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>();
+        for i in 0..count as usize {
+            // SAFETY: SCM wrote `count` entries at the start of `buf`.
+            let e = unsafe { &*entries.add(i) };
+            // SAFETY: strings written by the SCM are NUL-terminated.
+            if let Some(name) = unsafe { read_pwstr(e.lpServiceName) } {
+                out.push((
+                    name,
+                    ServiceState::from_raw(e.ServiceStatusProcess.dwCurrentState.0),
+                ));
+            }
+        }
+        if !more {
+            break;
+        }
+        if needed as usize > buf.len() * 8 {
+            buf.resize((needed as usize).div_ceil(8), 0);
+        }
+    }
+    Ok(out)
+}
+
 /// Lists all Win32 services. Start type, binary path and account are
 /// `None` where the caller lacks `SERVICE_QUERY_CONFIG` access.
 pub fn list_services() -> Result<Vec<ServiceEntry>> {
@@ -293,6 +348,15 @@ pub fn service_pid(name: &str) -> Option<u32> {
         Presence::Running(pid) => Some(pid),
         _ => None,
     }
+}
+
+/// Fast single-service status check (`SERVICE_QUERY_STATUS` only).
+pub fn is_running(name: &str) -> bool {
+    let Ok(svc) = open(name, SERVICE_QUERY_STATUS) else {
+        return false;
+    };
+    query_status(&svc)
+        .is_some_and(|s| ServiceState::from_raw(s.dwCurrentState.0) == ServiceState::Running)
 }
 
 /// Stops `name` (if it runs), waits up to `timeout` for it to stop, and

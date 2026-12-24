@@ -119,10 +119,17 @@ pub fn analyze_processes(
     cmdlines: &HashMap<(u32, i64), String>,
 ) -> Vec<HeuristicFinding> {
     let by_pid: HashMap<u32, &ProcessInfo> = processes.iter().map(|p| (p.pid, p)).collect();
+    let own_tree_pids = collect_own_tree_pids(processes, &by_pid, paths);
     let mut findings = Vec::new();
 
     for p in processes {
         if p.pid <= 4 {
+            continue;
+        }
+        // Hard-whitelist all TaskCat / Housecat processes, their install/update
+        // folders, and every descendant child process (including PowerShell /
+        // msiexec tasks spawned at launch or during updates).
+        if own_tree_pids.contains(&p.pid) {
             continue;
         }
         let name_lc = p.name.to_ascii_lowercase();
@@ -142,13 +149,6 @@ pub fn analyze_processes(
             .unwrap_or_default();
 
         let chain = || build_execution_chain(p.pid, &by_pid);
-
-        // Hard-whitelist all TaskCat / Housecat processes, their install/update
-        // folders, and every descendant child process (including PowerShell /
-        // msiexec tasks spawned at launch or during updates).
-        if is_own_process_or_descendant(p.pid, &path_lc, &by_pid, paths) {
-            continue;
-        }
 
         // 1. Canonical Windows System Baseline (path & parent verification)
         if let Some((_, expected_parents)) = CANONICAL_SYSTEM.iter().find(|(n, _)| *n == name_lc) {
@@ -702,49 +702,69 @@ fn is_verified_own_path(path_raw: &str) -> bool {
         || crate::self_defense::is_trusted_internal_data_path(p)
 }
 
-/// Returns true if `pid` itself or any ancestor in its process tree is a
-/// path-verified TaskCat binary (preventing impostor `Downloads\hck.exe` files
-/// from bypassing behavioral heuristics while still excluding our own helpers).
-fn is_own_process_or_descendant(
-    pid: u32,
-    path_raw: &str,
+/// Precomputes in `O(N)` all PIDs that belong to verified TaskCat binaries or
+/// their descendant child processes so `analyze_processes` never repeats
+/// ancestor walks or process-handle queries per process.
+fn collect_own_tree_pids(
+    processes: &[ProcessInfo],
     by_pid: &HashMap<u32, &ProcessInfo>,
     image_paths: &HashMap<(u32, i64), String>,
-) -> bool {
+) -> std::collections::HashSet<u32> {
     use wtm_sys::control::{Access, ProcessHandle};
     let own_pid = std::process::id();
-    if pid == own_pid || is_verified_own_path(path_raw) {
-        return true;
-    }
-    let mut cur = pid;
-    let mut visited = Vec::with_capacity(16);
-    for _ in 0..16 {
-        if visited.contains(&cur) {
-            break;
-        }
-        visited.push(cur);
-        let Some(p) = by_pid.get(&cur) else {
-            break;
-        };
-        if cur == own_pid {
-            return true;
+    let mut direct_own = std::collections::HashSet::new();
+    direct_own.insert(own_pid);
+
+    for p in processes {
+        if p.pid <= 4 || p.pid == own_pid {
+            continue;
         }
         if let Some(img) = image_paths.get(&(p.pid, p.create_time)) {
             if is_verified_own_path(img) {
-                return true;
+                direct_own.insert(p.pid);
             }
-        } else if let Ok(h) = ProcessHandle::open(p.pid, Access::QUERY)
+        } else if crate::self_defense::is_known_own_binary_name(&p.name)
+            && let Ok(h) = ProcessHandle::open(p.pid, Access::QUERY)
             && let Ok(img) = h.image_path()
             && is_verified_own_path(&img)
         {
-            return true;
+            direct_own.insert(p.pid);
         }
-        if p.parent_pid <= 4 || p.parent_pid == cur {
-            break;
-        }
-        cur = p.parent_pid;
     }
-    false
+
+    let mut all_own = direct_own.clone();
+    let mut visited = Vec::with_capacity(16);
+    for p in processes {
+        if p.pid <= 4 || all_own.contains(&p.pid) {
+            continue;
+        }
+        visited.clear();
+        let mut cur = p.pid;
+        let mut is_descendant = false;
+        for _ in 0..16 {
+            if visited.contains(&cur) {
+                break;
+            }
+            visited.push(cur);
+            if all_own.contains(&cur) {
+                is_descendant = true;
+                break;
+            }
+            let Some(node) = by_pid.get(&cur) else {
+                break;
+            };
+            if node.parent_pid <= 4 || node.parent_pid == cur {
+                break;
+            }
+            cur = node.parent_pid;
+        }
+        if is_descendant {
+            for &pid in &visited {
+                all_own.insert(pid);
+            }
+        }
+    }
+    all_own
 }
 
 /// Core Windows shell and OS processes that must never be suspended as a parent.

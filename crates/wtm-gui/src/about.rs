@@ -23,7 +23,7 @@ const HIGHLIGHTS: [(&str, &str); 8] = [
     (
         "AES-256-GCM Quarantine & Self-Defense",
         "Threats are encrypted at rest with Windows CNG AES-256-GCM and DPAPI-sealed keys, \
-         guarded by hardened process/service DACLs and the mutual HousecatWatchdog service.",
+         guarded by SCM stop-withdrawal, protected service/process DACLs, and sub-ms HousecatWatchdog resurrection.",
     ),
     (
         "The app you use stays fast",

@@ -6,6 +6,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $root 'hardware/Wtm.Hardware/Wtm.Hardware.csproj'
 $output = if ([IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $root $OutputDir }
+$projDir = Split-Path $project -Parent
+foreach ($sub in 'bin', 'obj') {
+    $dir = Join-Path $projDir $sub
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+}
 dotnet publish $project -c Release -r win-x64 --self-contained ($FrameworkDependent.IsPresent -eq $false).ToString().ToLowerInvariant() -p:RestoreLockedMode=true -o $output
 if ($LASTEXITCODE -ne 0) { throw 'Hardware provider build failed.' }
 $notices = @('Housecat TaskMan hardware provider: LibreHardwareMonitorLib 0.9.6 (MPL-2.0).',

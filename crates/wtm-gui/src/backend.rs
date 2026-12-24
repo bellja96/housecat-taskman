@@ -469,6 +469,8 @@ pub struct Data {
     pub service_session: u64,
     /// Live 24/7 `LocalSystem` Security Center telemetry published by `wtm-service`.
     pub service_security: Option<wtm_ipc::ServiceSecurityReport>,
+    /// Monotonic revision of `service_security` so the UI only syncs when changed.
+    pub service_security_rev: u64,
 }
 
 impl Data {
@@ -485,6 +487,7 @@ impl Data {
         self.series = None;
         self.device_history = None;
         self.service_security = None;
+        self.service_security_rev = 0;
     }
 
     /// Drops the inspector panels' results that belong to a process other

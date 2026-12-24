@@ -211,22 +211,27 @@ fn main() -> eframe::Result {
             }
         }
     };
-    let startup_error =
-        if !wtm_core::launch::is_elevated() && wtm_core::gui_startup::settings().administrator {
-            let restarted = if scheduled {
-                wtm_core::launch::restart_with_uac(background)
-            } else {
-                wtm_core::launch::restart_elevated_with(background)
-            };
-            match restarted {
-                Ok(()) => return Ok(()),
-                Err(error) => Some(error),
-            }
+    let frame_bench = std::env::var_os("HCK_FRAME_REPORT").is_some();
+    let startup_error = if !frame_bench
+        && !wtm_core::launch::is_elevated()
+        && wtm_core::gui_startup::settings().administrator
+    {
+        let restarted = if scheduled {
+            wtm_core::launch::restart_with_uac(background)
         } else {
-            None
+            wtm_core::launch::restart_elevated_with(background)
         };
-    // Always verify and register automatic sign-in startup on launch.
-    let _ = wtm_core::gui_startup::ensure_autostart_registered();
+        match restarted {
+            Ok(()) => return Ok(()),
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
+    // Always verify and register automatic sign-in startup on normal launch.
+    if !frame_bench {
+        let _ = wtm_core::gui_startup::ensure_autostart_registered();
+    }
     harden();
     eframe::run_native(
         "TaskCat",
