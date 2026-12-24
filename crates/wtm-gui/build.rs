@@ -8,7 +8,7 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../assets/housecat-taskman.ico")
         .set("ProductName", "Housecat TaskMan")
-        .set("FileDescription", "Housecat TaskMan task manager")
+        .set("FileDescription", "TaskCat task manager")
         .set("CompanyName", "Housecat")
         .set(
             "LegalCopyright",

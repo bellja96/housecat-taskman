@@ -96,12 +96,14 @@ pub fn reverse_lookup(ip: std::net::IpAddr) -> Option<String> {
     let mut host = [0u8; 256];
     let rc = match ip {
         IpAddr::V4(v4) => {
-            let mut sa = SOCKADDR_IN::default();
-            sa.sin_family = AF_INET;
-            sa.sin_addr = IN_ADDR {
-                S_un: windows::Win32::Networking::WinSock::IN_ADDR_0 {
-                    S_addr: u32::from_ne_bytes(v4.octets()),
+            let sa = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_addr: IN_ADDR {
+                    S_un: windows::Win32::Networking::WinSock::IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.octets()),
+                    },
                 },
+                ..Default::default()
             };
             // SAFETY: `sa` is a valid `SOCKADDR_IN`, `host` is a writable 256-byte buffer.
             unsafe {
@@ -115,12 +117,14 @@ pub fn reverse_lookup(ip: std::net::IpAddr) -> Option<String> {
             }
         }
         IpAddr::V6(v6) => {
-            let mut sa = SOCKADDR_IN6::default();
-            sa.sin6_family = AF_INET6;
-            sa.sin6_addr = IN6_ADDR {
-                u: windows::Win32::Networking::WinSock::IN6_ADDR_0 {
-                    Byte: v6.octets(),
+            let sa = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_addr: IN6_ADDR {
+                    u: windows::Win32::Networking::WinSock::IN6_ADDR_0 {
+                        Byte: v6.octets(),
+                    },
                 },
+                ..Default::default()
             };
             // SAFETY: `sa` is a valid `SOCKADDR_IN6`, `host` is a writable 256-byte buffer.
             unsafe {

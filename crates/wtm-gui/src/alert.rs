@@ -444,6 +444,7 @@ mod tests {
     fn raised_alert(now: Instant) -> AlertWatch {
         let mut watch = AlertWatch {
             settings: AlertSettings {
+                enabled: true,
                 seconds: 0,
                 ..Default::default()
             },
@@ -473,6 +474,7 @@ mod tests {
         let t = Instant::now();
         let after = |s| t + Duration::from_secs(s);
         let mut watch = AlertWatch::default();
+        watch.settings.enabled = true;
         assert!(!watch.update(after(0), 93.0));
         assert!(!watch.update(after(4), 93.0));
         watch.settings.threshold = 97.0;
@@ -486,6 +488,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut w = AlertWatch::default();
+        w.settings.enabled = true;
         // A short spike does not count.
         assert!(!w.update(at(0), 95.0));
         assert!(!w.update(at(3), 95.0));
@@ -523,6 +526,7 @@ mod tests {
         let raised = || {
             let mut w = AlertWatch {
                 settings: AlertSettings {
+                    enabled: true,
                     seconds: 0,
                     ..Default::default()
                 },
@@ -564,6 +568,7 @@ mod tests {
     fn the_dialog_shows_the_countdown_and_can_be_kept_open() {
         use egui_kittest::kittest::Queryable;
         let mut data = Data::default();
+        data.alert_watch.settings.enabled = true;
         data.alert_watch.settings.seconds = 0;
         let now = Instant::now();
         assert!(data.alert_watch.update(now, 99.0));
@@ -608,6 +613,7 @@ mod tests {
     fn ignores_non_finite_cpu_samples() {
         let t0 = Instant::now();
         let mut w = AlertWatch::default();
+        w.settings.enabled = true;
         assert!(!w.update(t0, f32::NAN));
         assert!(!w.update(t0 + Duration::from_secs(10), f32::NAN));
         assert!(w.active.is_none());

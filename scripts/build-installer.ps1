@@ -10,8 +10,34 @@
 [CmdletBinding()]
 param(
     [string]$Version = '',
-    [switch]$SkipHardware
+    [switch]$SkipHardware,
+    [string]$SignThumbprint = $env:HCK_SIGN_THUMBPRINT,
+    [string]$TimestampUrl = 'http://timestamp.digicert.com'
 )
+
+function Invoke-OptionalCodeSign([string[]]$Files) {
+    if ([string]::IsNullOrWhiteSpace($SignThumbprint)) { return }
+    $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+    if (-not $signtool) {
+        $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+        if (Test-Path $kits) {
+            $signtool = Get-ChildItem -Path $kits -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\' } |
+                Sort-Object FullName -Descending |
+                Select-Object -ExpandProperty FullName -First 1
+        }
+    }
+    if (-not $signtool) {
+        throw "SignThumbprint was provided, but signtool.exe was not found in PATH or Windows Kits."
+    }
+    foreach ($f in $Files) {
+        if (Test-Path $f) {
+            Write-Host "Signing $f..." -ForegroundColor Cyan
+            & $signtool sign /sha1 $SignThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $f
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $f (exit $LASTEXITCODE)" }
+        }
+    }
+}
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -38,6 +64,14 @@ try {
     Write-Host "Staging Housecat Security Engine runtime..." -ForegroundColor Cyan
     & (Join-Path $root 'scripts\stage-security-engine.ps1') -OutputDir (Join-Path $root 'target\release\security')
     if ($LASTEXITCODE -ne 0) { throw "stage-security-engine.ps1 failed with exit code $LASTEXITCODE" }
+
+    Invoke-OptionalCodeSign @(
+        (Join-Path $root 'target\release\housecat-taskman.exe'),
+        (Join-Path $root 'target\release\hck.exe'),
+        (Join-Path $root 'target\release\hck-service.exe'),
+        (Join-Path $root 'target\release\hck-updater.exe'),
+        (Join-Path $root 'target\release\hardware\wtm-hardware.exe')
+    )
 
     $dist = Join-Path $root 'dist'
     $stage = Join-Path $dist 'housecat-taskman'
@@ -74,6 +108,8 @@ try {
     $binDir = Join-Path $root 'target\release'
     dotnet wix build installer\HousecatTaskMan.wxs -ext WixToolset.Util.wixext -arch x64 -d Version=$Version -d "BinDir=$binDir" -o $msiPath
     if ($LASTEXITCODE -ne 0) { throw "dotnet wix build failed" }
+
+    Invoke-OptionalCodeSign @($msiPath)
 
     $msiHash = (Get-FileHash -Algorithm SHA256 $msiPath).Hash.ToLowerInvariant()
     Set-Content -Path "$msiPath.sha256" -Value "$msiHash  $msiName" -NoNewline

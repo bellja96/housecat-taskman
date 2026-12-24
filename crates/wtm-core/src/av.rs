@@ -1,11 +1,12 @@
 //! Housecat Security Engine:
-//! - Built-in YARA-X-compatible signature scanner
+//! - Pure-Rust YARA rule compiler & boolean condition scanner (`crate::yara`)
 //! - Bundled Housecat Security Engine antivirus scanner & automatic config/DB management
-//! - Hourly & on-demand signature updater
+//! - PID- and path-verified loopback resident daemon client (`127.0.0.1:3310`)
+//! - HTTPS-verified, atomic hourly & on-demand signature updater
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,10 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use wtm_sys::control::{Access, ProcessHandle};
+use wtm_sys::modules::{Signature, signature};
+use wtm_sys::net::{Protocol, TcpState, connections};
+
+pub use crate::yara::{CompiledYaraRule as SimpleYaraRule, compile_yara_rules};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const USER_AGENT: &str = concat!("HousecatTaskMan/", env!("CARGO_PKG_VERSION"));
 const MAX_YARA_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_YARA_FEED_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 pub const RESIDENT_ENGINE_PORT: u16 = 3310;
 
 /// Specification for a curated, low-false-positive open-source YARA rule feed.
@@ -72,7 +79,7 @@ pub const YARA_COMMUNITY_FEEDS: &[YaraFeedSpec] = &[
 /// Primary community feed URL (kept for backwards compatibility).
 pub const YARA_COMMUNITY_FEED_URL: &str = YARA_COMMUNITY_FEEDS[0].url;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvDetection {
     pub engine: String,
     pub rule: String,
@@ -80,7 +87,7 @@ pub struct AvDetection {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvScanReport {
     pub files_scanned: usize,
     pub detections: Vec<AvDetection>,
@@ -91,7 +98,7 @@ pub struct AvScanReport {
 }
 
 /// Live progress update emitted during an on-demand anti-virus scan.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanProgress {
     pub stage: String,
     pub current_file: String,
@@ -100,13 +107,13 @@ pub struct ScanProgress {
     pub detections_so_far: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbFileInfo {
     pub name: String,
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YaraFeedStatus {
     pub id: String,
     pub label: String,
@@ -115,7 +122,7 @@ pub struct YaraFeedStatus {
     pub downloaded: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureStatus {
     pub yara_rule_count: usize,
     pub yara_builtin_count: usize,
@@ -128,33 +135,38 @@ pub struct SignatureStatus {
     pub last_message: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct SimpleYaraRule {
-    pub name: String,
-    pub needles: Vec<Vec<u8>>,
-    pub min_matches: usize,
-}
-
-impl SimpleYaraRule {
-    pub fn matches(&self, bytes: &[u8]) -> bool {
-        if self.needles.is_empty() {
-            return false;
+/// Returns `true` ONLY for Windows OS catalog-signed binaries or binaries with
+/// a valid Authenticode signature issued to Microsoft Corporation / Microsoft Windows.
+///
+/// Third-party signed executables are still scanned by YARA-X so abused or
+/// greyware-signed binaries cannot bypass heuristic/YARA detection.
+pub fn is_trusted_microsoft_signed(path: &Path) -> bool {
+    match signature(&path.to_string_lossy()) {
+        Signature::Signed { catalog: true, .. } => true,
+        Signature::Signed {
+            signer: Some(signer),
+            ..
+        } => {
+            let s = signer.trim().to_ascii_lowercase();
+            s == "microsoft corporation"
+                || s == "microsoft windows"
+                || s == "microsoft windows publisher"
+                || s.starts_with("microsoft windows ")
         }
-        let needed = self.min_matches.max(1).min(self.needles.len());
-        let mut hits = 0usize;
-        for needle in &self.needles {
-            if contains_bytes(bytes, needle) {
-                hits += 1;
-                if hits >= needed {
-                    return true;
-                }
-            }
-        }
-        false
+        _ => false,
     }
 }
 
-pub fn signatures_dir() -> Option<PathBuf> {
+pub fn system_signatures_dir() -> Option<PathBuf> {
+    let pd = std::env::var("ProgramData").ok()?;
+    Some(
+        PathBuf::from(pd)
+            .join("HousecatTaskMan")
+            .join("signatures"),
+    )
+}
+
+pub fn user_signatures_dir() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
     Some(
         PathBuf::from(local)
@@ -163,16 +175,50 @@ pub fn signatures_dir() -> Option<PathBuf> {
     )
 }
 
+/// Writable signatures directory for the current security context:
+/// `%ProgramData%\HousecatTaskMan\signatures` when elevated / running as
+/// `LocalSystem`, or `%LOCALAPPDATA%\HousecatTaskMan\signatures` unelevated.
+pub fn signatures_dir() -> Option<PathBuf> {
+    if wtm_sys::shell::is_elevated().unwrap_or(false)
+        && let Some(sys) = system_signatures_dir()
+    {
+        return Some(sys);
+    }
+    user_signatures_dir().or_else(system_signatures_dir)
+}
+
+fn candidate_signature_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(primary) = signatures_dir() {
+        dirs.push(primary);
+    }
+    for extra in [system_signatures_dir(), user_signatures_dir()]
+        .into_iter()
+        .flatten()
+    {
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    dirs
+}
+
 pub fn engine_db_dir() -> Option<PathBuf> {
+    // Prefer whichever directory already holds downloaded .cvd/.cld files.
+    for dir in candidate_signature_dirs() {
+        let db = dir.join("engine").join("db");
+        if !list_db_files_in(&db).is_empty() {
+            return Some(db);
+        }
+    }
     Some(signatures_dir()?.join("engine").join("db"))
 }
 
 /// Ensures a valid, self-contained updater config and database directory exist
-/// under `%LOCALAPPDATA%\HousecatTaskMan\signatures\engine\` so signature
-/// updates work without administrator rights or manual `.conf` editing.
+/// so signature updates work without manual `.conf` editing.
 pub fn ensure_engine_config() -> Result<(PathBuf, PathBuf), String> {
     let base = signatures_dir()
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?
+        .ok_or_else(|| "Signature directory unavailable".to_owned())?
         .join("engine");
     let db = base.join("db");
     fs::create_dir_all(&db).map_err(|e| format!("cannot create signature db dir: {e}"))?;
@@ -181,46 +227,51 @@ pub fn ensure_engine_config() -> Result<(PathBuf, PathBuf), String> {
     let contents = format!(
         "DatabaseDirectory {db_str}\nDatabaseMirror database.clamav.net\nCompressLocalDatabase yes\n"
     );
-    fs::write(&conf, contents).map_err(|e| format!("cannot write engine updater config: {e}"))?;
+    let tmp = conf.with_extension("conf.tmp");
+    fs::write(&tmp, contents)
+        .and_then(|()| fs::rename(&tmp, &conf))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("cannot write engine updater config: {e}")
+        })?;
     Ok((conf, db))
 }
 
-/// Discovers the bundled Housecat Security Engine binaries (`security\` next to
-/// our executable first, then standard install directory, then dev fallbacks).
+/// Discovers the bundled Housecat Security Engine binaries exclusively inside
+/// admin-controlled installation directories (never searching untrusted `PATH`
+/// entries where user-writable folders could plant an impostor `clamd.exe`).
 pub fn find_engine_bin(exe: &str) -> Option<PathBuf> {
+    if let Some(install) = crate::self_defense::verified_install_dir() {
+        let p = install.join("security").join(exe);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
     {
-        let bundled = dir.join("security").join(exe);
-        if bundled.is_file() {
-            return Some(bundled);
-        }
-    }
-    let candidates = [
-        PathBuf::from(r"C:\Program Files\Housecat TaskMan\security").join(exe),
-        PathBuf::from(r"C:\Program Files\ClamAV").join(exe),
-        PathBuf::from(r"C:\Program Files (x86)\ClamAV").join(exe),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join(exe);
-            if p.is_file() {
-                return Some(p);
+        let admin_owned = wtm_sys::security::only_admins_control(&cur).unwrap_or(false);
+        let dev_target = cfg!(debug_assertions)
+            && dir
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains(r"\target\");
+        if admin_owned || dev_target {
+            let bundled = dir.join("security").join(exe);
+            if bundled.is_file() {
+                return Some(bundled);
             }
         }
     }
-    None
+    [
+        PathBuf::from(r"C:\Program Files\Housecat TaskMan\security").join(exe),
+        PathBuf::from(r"C:\Program Files\ClamAV").join(exe),
+    ]
+    .into_iter()
+    .find(|fixed| fixed.is_file() && wtm_sys::security::only_admins_control(fixed).unwrap_or(false))
 }
 
-fn list_engine_db_files() -> Vec<DbFileInfo> {
-    let Some(db) = engine_db_dir() else {
-        return Vec::new();
-    };
+fn list_db_files_in(db: &Path) -> Vec<DbFileInfo> {
     let Ok(entries) = fs::read_dir(db) else {
         return Vec::new();
     };
@@ -245,57 +296,98 @@ fn list_engine_db_files() -> Vec<DbFileInfo> {
     out
 }
 
+fn list_engine_db_files() -> Vec<DbFileInfo> {
+    let Some(db) = engine_db_dir() else {
+        return Vec::new();
+    };
+    list_db_files_in(&db)
+}
+
 fn builtin_yara_rules() -> Vec<SimpleYaraRule> {
-    vec![
-        SimpleYaraRule {
-            name: "EICAR_Test_File".into(),
-            // Constructed in two halves at runtime so our own compiled binary
-            // never contains the contiguous EICAR test signature on disk.
-            needles: vec![
-                [
-                    b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
-                    b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
-                ]
-                .concat(),
-            ],
-            min_matches: 1,
-        },
-        SimpleYaraRule {
-            name: "PS_DownloadExecute_Cradle".into(),
-            needles: vec![
-                [b"DownloadString(".as_slice(), b"'http".as_slice()].concat(),
-                [b"Invoke-".as_slice(), b"Expression".as_slice()].concat(),
-            ],
-            min_matches: 2,
-        },
-        SimpleYaraRule {
-            name: "Mimikatz_Sekurlsa_Strings".into(),
-            needles: vec![[b"sekurlsa::".as_slice(), b"logonpasswords".as_slice()].concat()],
-            min_matches: 1,
-        },
-        SimpleYaraRule {
-            name: "Ransomware_ShadowCopy_Wipe".into(),
-            needles: vec![
-                [b"vssadmin delete ".as_slice(), b"shadows /all /quiet".as_slice()].concat(),
-            ],
-            min_matches: 1,
-        },
-    ]
+    // EICAR constructed in two runtime halves so our own compiled binary on disk
+    // never embeds the contiguous EICAR test string.
+    let eicar = String::from_utf8(
+        [
+            b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
+            b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
+        ]
+        .concat(),
+    )
+    .unwrap_or_default()
+    .replace('\\', "\\\\");
+    let dl = String::from_utf8(
+        [b"DownloadString(".as_slice(), b"'http".as_slice()].concat(),
+    )
+    .unwrap_or_default();
+    let iex = String::from_utf8([b"Invoke-".as_slice(), b"Expression".as_slice()].concat())
+        .unwrap_or_default();
+    let mimi = String::from_utf8(
+        [b"sekurlsa::".as_slice(), b"logonpasswords".as_slice()].concat(),
+    )
+    .unwrap_or_default();
+    let vss = String::from_utf8(
+        [
+            b"vssadmin delete ".as_slice(),
+            b"shadows /all /quiet".as_slice(),
+        ]
+        .concat(),
+    )
+    .unwrap_or_default();
+
+    let src = format!(
+        r#"
+rule EICAR_Test_File {{
+    strings:
+        $e = "{eicar}" ascii
+    condition:
+        $e
+}}
+rule PS_DownloadExecute_Cradle {{
+    strings:
+        $a = "{dl}" ascii wide nocase
+        $b = "{iex}" ascii wide nocase
+    condition:
+        $a and $b
+}}
+rule Mimikatz_Sekurlsa_Strings {{
+    strings:
+        $m = "{mimi}" ascii wide nocase
+    condition:
+        $m
+}}
+rule Ransomware_ShadowCopy_Wipe {{
+    strings:
+        $v = "{vss}" ascii wide nocase
+    condition:
+        $v
+}}
+"#
+    );
+    compile_yara_rules(&src)
+}
+
+fn find_yara_feed_file(feed_id: &str) -> Option<PathBuf> {
+    let fname = format!("{feed_id}.yar");
+    for dir in candidate_signature_dirs() {
+        let p = dir.join("yara").join(&fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 fn inspect_yara_feeds() -> (Vec<YaraFeedStatus>, usize) {
-    let yara_dir = signatures_dir().map(|d| d.join("yara"));
     let mut statuses = Vec::with_capacity(YARA_COMMUNITY_FEEDS.len());
     let mut total = 0usize;
     for feed in YARA_COMMUNITY_FEEDS {
         let mut count = 0usize;
         let mut downloaded = false;
-        if let Some(ref dir) = yara_dir {
-            let path = dir.join(format!("{}.yar", feed.id));
-            if let Ok(text) = fs::read_to_string(&path) {
-                downloaded = true;
-                count = parse_yara_string_rules(&text).len();
-            }
+        if let Some(path) = find_yara_feed_file(feed.id)
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            downloaded = true;
+            count = compile_yara_rules(&text).len();
         }
         total += count;
         statuses.push(YaraFeedStatus {
@@ -311,22 +403,18 @@ fn inspect_yara_feeds() -> (Vec<YaraFeedStatus>, usize) {
 
 fn load_community_yara_rules() -> Vec<SimpleYaraRule> {
     let mut rules = Vec::new();
-    let Some(dir) = signatures_dir().map(|d| d.join("yara")) else {
-        return rules;
-    };
-    // Only load rules from the currently subscribed low-FP feeds (ignoring any
-    // previously cached noisy feeds like gen_cn_hacktools.yar / gen_webshells.yar).
     for feed in YARA_COMMUNITY_FEEDS {
-        let path = dir.join(format!("{}.yar", feed.id));
-        if let Ok(text) = fs::read_to_string(&path) {
-            rules.extend(parse_yara_string_rules(&text));
+        if let Some(path) = find_yara_feed_file(feed.id)
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            rules.extend(compile_yara_rules(&text));
         }
     }
     rules
 }
 
 /// Built-in high-signal YARA-X rules (always loaded even offline), plus any
-/// downloaded community `.yar` rules under `%LOCALAPPDATA%\HousecatTaskMan\signatures\yara`.
+/// downloaded community `.yar` rules.
 pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
     let mut rules = builtin_yara_rules();
     rules.extend(load_community_yara_rules());
@@ -350,81 +438,14 @@ pub fn current_signature_status() -> SignatureStatus {
     }
 }
 
-fn push_filtered_rule(rules: &mut Vec<SimpleYaraRule>, name: String, needles: Vec<Vec<u8>>) {
-    if needles.is_empty() {
-        return;
-    }
-    // Strict low-FP guard:
-    // - Single-string rules must have a long, high-specificity literal (>= 20 bytes).
-    // - Multi-string rules must match ALL extracted literals (never partial 2-of-N
-    //   which can match generic HTTP/WinAPI strings inside browsers & apps).
-    if needles.len() == 1 && needles[0].len() < 20 {
-        return;
-    }
-    let min_matches = needles.len();
-    rules.push(SimpleYaraRule {
-        name,
-        needles,
-        min_matches,
-    });
-}
-
-/// Parses literal string indicators (`$s = "..."`) from standard `.yar` files
-/// into fast native byte-pattern rules with low-FP specificity filtering.
+/// Compiles `.yar` rule text into executable YARA rules (`wide`, `nocase`,
+/// `fullword`, hex patterns, PE integer checks, and boolean conditions).
 pub fn parse_yara_string_rules(source: &str) -> Vec<SimpleYaraRule> {
-    let mut rules = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut current_needles: Vec<Vec<u8>> = Vec::new();
-    let mut in_strings = false;
-
-    for raw_line in source.lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("rule ") {
-            if let Some(name) = current_name.take() {
-                push_filtered_rule(&mut rules, name, std::mem::take(&mut current_needles));
-            }
-            let name = rest
-                .split(|c: char| c.is_whitespace() || c == ':' || c == '{')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !name.is_empty() {
-                current_name = Some(name.to_owned());
-            }
-            in_strings = false;
-        } else if line.starts_with("strings:") {
-            in_strings = true;
-        } else if line.starts_with("condition:") || line == "}" {
-            in_strings = false;
-        } else if in_strings
-            && line.starts_with('$')
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            let rhs = rhs.trim();
-            if let Some(quoted) = rhs.strip_prefix('"')
-                && let Some(end) = quoted.find('"')
-            {
-                let literal = &quoted[..end];
-                if literal.len() >= 12 {
-                    current_needles.push(literal.as_bytes().to_vec());
-                }
-            }
-        }
-    }
-    if let Some(name) = current_name {
-        push_filtered_rule(&mut rules, name, current_needles);
-    }
-    rules
+    compile_yara_rules(source)
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-/// Updates both YARA-X community rules and Housecat Security Engine virus definitions.
+/// Updates both YARA-X community rules (with HTTPS, size bounds, rule-parse
+/// sanity validation, and atomic writes) and Housecat Security Engine definitions.
 pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -438,12 +459,30 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
         let mut ok_feeds = 0usize;
         let mut failed_feeds = 0usize;
         for feed in YARA_COMMUNITY_FEEDS {
+            if !feed.url.starts_with("https://") {
+                failed_feeds += 1;
+                continue;
+            }
             match wtm_sys::http::get(feed.url, USER_AGENT) {
-                Ok((200, body)) => {
+                Ok((200, body))
+                    if !body.is_empty() && body.len() <= MAX_YARA_FEED_DOWNLOAD_BYTES =>
+                {
+                    let text = String::from_utf8_lossy(&body);
+                    // Sanity check: never overwrite a working cached feed with an
+                    // HTML error page or truncated file that compiles to 0 rules.
+                    if compile_yara_rules(&text).is_empty() {
+                        failed_feeds += 1;
+                        continue;
+                    }
                     let target = dir.join(format!("{}.yar", feed.id));
-                    if fs::write(&target, &body).is_ok() {
+                    let tmp = dir.join(format!("{}.yar.tmp", feed.id));
+                    if fs::write(&tmp, &body)
+                        .and_then(|()| fs::rename(&tmp, &target))
+                        .is_ok()
+                    {
                         ok_feeds += 1;
                     } else {
+                        let _ = fs::remove_file(&tmp);
                         failed_feeds += 1;
                     }
                 }
@@ -481,9 +520,7 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
                         Ok(out) if out.status.success() => {
                             engine_updated = now;
                             reload_resident_daemon();
-                            messages.push(
-                                "Housecat Security Engine signatures updated".to_owned(),
-                            );
+                            messages.push("Housecat Security Engine signatures updated".to_owned());
                         }
                         Ok(out) => {
                             let combined = format!(
@@ -531,9 +568,8 @@ pub fn scan_path(target: &Path, yara_enabled: bool, engine_enabled: bool) -> AvS
     scan_path_with_progress(target, yara_enabled, engine_enabled, &cancel, |_| {})
 }
 
-/// Cancellable scan with live per-file progress callbacks. Uses the resident
-/// fast-scan daemon when running (giving instant per-file progress & cancel),
-/// or falls back to a cancellable `clamscan.exe` child process.
+/// Cancellable scan with live per-file progress callbacks. Uses the verified
+/// resident fast-scan daemon when running, or falls back to `clamscan.exe`.
 pub fn scan_path_with_progress(
     target: &Path,
     yara_enabled: bool,
@@ -607,21 +643,19 @@ pub fn scan_path_with_progress(
         }
         report.files_scanned += 1;
 
-        if yara_enabled && meta.len() <= MAX_YARA_FILE_BYTES {
-            let is_signed = matches!(
-                wtm_sys::modules::signature(&file.to_string_lossy()),
-                wtm_sys::modules::Signature::Signed { .. }
-            );
-            if !is_signed && let Ok(bytes) = fs::read(file) {
-                for rule in &rules {
-                    if rule.matches(&bytes) {
-                        report.detections.push(AvDetection {
-                            engine: "YARA-X".into(),
-                            rule: rule.name.clone(),
-                            path: file.to_string_lossy().into_owned(),
-                            detail: "Matched YARA-X signature rule".into(),
-                        });
-                    }
+        if yara_enabled
+            && meta.len() <= MAX_YARA_FILE_BYTES
+            && !is_trusted_microsoft_signed(file)
+            && let Ok(bytes) = fs::read(file)
+        {
+            for rule in &rules {
+                if rule.matches(&bytes) {
+                    report.detections.push(AvDetection {
+                        engine: "YARA-X".into(),
+                        rule: rule.name.clone(),
+                        path: file.to_string_lossy().into_owned(),
+                        detail: "Matched YARA-X signature rule".into(),
+                    });
                 }
             }
         }
@@ -746,8 +780,7 @@ fn collect_files_cancellable(
     }
 }
 
-/// Fast single-file YARA-X scan using preloaded rules (used by Real-Time Shield
-/// and Execution Blocker so rules are never re-parsed per file event).
+/// Fast single-file YARA-X scan using preloaded compiled rules.
 pub fn scan_single_file_yara(path: &Path, rules: &[SimpleYaraRule]) -> Option<AvDetection> {
     if rules.is_empty() {
         return None;
@@ -771,7 +804,7 @@ pub fn scan_single_file_yara(path: &Path, rules: &[SimpleYaraRule]) -> Option<Av
 }
 
 /// Live status of the resident Housecat Security Engine fast-scan daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DaemonStatus {
     Running,
     Starting,
@@ -780,28 +813,31 @@ pub enum DaemonStatus {
     LowMemoryMode,
     NoSignatures,
     MissingRuntime,
+    /// Another process bound `127.0.0.1:3310` instead of our verified `clamd.exe`.
+    ImpostorBlocked,
 }
 
 impl DaemonStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Running => "Resident engine active",
+            Self::Running => "Resident engine active (verified)",
             Self::Starting => "Loading signatures into memory...",
             Self::Stopped => "Stopped",
             Self::LowMemoryMode => "Low-Memory Mode (YARA-X real-time)",
             Self::NoSignatures => "Waiting for signature download",
             Self::MissingRuntime => "Engine runtime not found",
+            Self::ImpostorBlocked => "Port 3310 occupied by untrusted process (impostor blocked)",
         }
     }
 }
 
-/// Generates a self-contained loopback-only resident daemon config under
-/// `%LOCALAPPDATA%\HousecatTaskMan\signatures\engine\daemon.conf`.
+/// Generates a self-contained loopback-only resident daemon config.
 pub fn ensure_daemon_config() -> Result<(PathBuf, PathBuf), String> {
-    let base = signatures_dir()
-        .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())?
-        .join("engine");
-    let db = base.join("db");
+    let db = engine_db_dir().ok_or_else(|| "Signature directory unavailable".to_owned())?;
+    let base = db
+        .parent()
+        .ok_or_else(|| "Invalid engine db path".to_owned())?
+        .to_path_buf();
     fs::create_dir_all(&db).map_err(|e| format!("cannot create signature db dir: {e}"))?;
     let conf = base.join("daemon.conf");
     let db_str = db.to_string_lossy();
@@ -819,7 +855,13 @@ pub fn ensure_daemon_config() -> Result<(PathBuf, PathBuf), String> {
          MaxFileSize 64M\n\
          MaxScanSize 128M\n"
     );
-    fs::write(&conf, contents).map_err(|e| format!("cannot write engine daemon config: {e}"))?;
+    let tmp = conf.with_extension("conf.tmp");
+    fs::write(&tmp, contents)
+        .and_then(|()| fs::rename(&tmp, &conf))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("cannot write engine daemon config: {e}")
+        })?;
     Ok((conf, db))
 }
 
@@ -827,7 +869,66 @@ fn daemon_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], RESIDENT_ENGINE_PORT))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerVerification {
+    Verified(u32),
+    NotListening,
+    Impostor(u32),
+}
+
+/// Verifies via Windows IP Helper (`GetExtendedTcpTable`) that the TCP listener
+/// on `127.0.0.1:3310` belongs to our trusted `clamd.exe` binary.
+///
+/// Defeats local port-squatting attacks where an unprivileged process pre-binds
+/// port `3310` and replies `PONG` / `OK` to blind real-time scanning.
+pub fn verify_resident_daemon_owner() -> ListenerVerification {
+    let Ok(conns) = connections() else {
+        return ListenerVerification::NotListening;
+    };
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let unspec = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let Some(listener) = conns.iter().find(|c| {
+        c.protocol == Protocol::Tcp
+            && c.state == Some(TcpState::Listen)
+            && c.local.port() == RESIDENT_ENGINE_PORT
+            && (c.local.ip() == loopback || c.local.ip() == unspec)
+    }) else {
+        return ListenerVerification::NotListening;
+    };
+    let pid = listener.pid;
+    if pid <= 4 {
+        return ListenerVerification::Impostor(pid);
+    }
+    let Some(expected_exe) = find_engine_bin("clamd.exe") else {
+        return ListenerVerification::Impostor(pid);
+    };
+    let Ok(handle) = ProcessHandle::open(pid, Access::QUERY) else {
+        return ListenerVerification::Impostor(pid);
+    };
+    let Ok(actual_img) = handle.image_path() else {
+        return ListenerVerification::Impostor(pid);
+    };
+    let expected_canon =
+        fs::canonicalize(&expected_exe).unwrap_or(expected_exe);
+    let actual_canon =
+        fs::canonicalize(Path::new(&actual_img)).unwrap_or_else(|_| PathBuf::from(&actual_img));
+    if expected_canon
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&actual_canon.to_string_lossy())
+    {
+        ListenerVerification::Verified(pid)
+    } else {
+        ListenerVerification::Impostor(pid)
+    }
+}
+
 fn send_daemon_command(cmd: &[u8], timeout: Duration) -> Option<String> {
+    if !matches!(
+        verify_resident_daemon_owner(),
+        ListenerVerification::Verified(_)
+    ) {
+        return None;
+    }
     let mut stream = TcpStream::connect_timeout(&daemon_addr(), Duration::from_millis(250)).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -841,17 +942,24 @@ fn send_daemon_command(cmd: &[u8], timeout: Duration) -> Option<String> {
     Some(s)
 }
 
-/// Returns true if the resident fast-scan daemon responds to `PING`.
+/// Returns true ONLY if the listener on `127.0.0.1:3310` is verified to be our
+/// trusted `clamd.exe` binary AND responds `PONG` to `zPING\0`.
 pub fn daemon_ping() -> bool {
     send_daemon_command(b"zPING\0", Duration::from_millis(300))
         .is_some_and(|r| r.eq_ignore_ascii_case("PONG"))
 }
 
-/// Starts the resident fast-scan daemon in the background if signatures exist
-/// and it is not already running.
+/// Starts the resident fast-scan daemon in the background if signatures exist,
+/// no impostor holds port 3310, and it is not already running.
 pub fn start_resident_daemon() -> Result<DaemonStatus, String> {
-    if daemon_ping() {
-        return Ok(DaemonStatus::Running);
+    match verify_resident_daemon_owner() {
+        ListenerVerification::Verified(_) if daemon_ping() => {
+            return Ok(DaemonStatus::Running);
+        }
+        ListenerVerification::Impostor(_) => {
+            return Ok(DaemonStatus::ImpostorBlocked);
+        }
+        _ => {}
     }
     let Some(daemon_exe) = find_engine_bin("clamd.exe") else {
         return Ok(DaemonStatus::MissingRuntime);
@@ -868,23 +976,21 @@ pub fn start_resident_daemon() -> Result<DaemonStatus, String> {
     Ok(DaemonStatus::Starting)
 }
 
-/// Gracefully shuts down the resident fast-scan daemon (e.g. when entering
-/// Low-Memory Mode or shutting down).
+/// Gracefully shuts down the verified resident fast-scan daemon.
 pub fn stop_resident_daemon() {
     let _ = send_daemon_command(b"zSHUTDOWN\0", Duration::from_millis(500));
 }
 
-/// Hot-reloads signatures in the resident fast-scan daemon without downtime.
+/// Hot-reloads signatures in the verified resident fast-scan daemon without downtime.
 pub fn reload_resident_daemon() {
     let _ = send_daemon_command(b"zRELOAD\0", Duration::from_millis(1000));
 }
 
-/// Scans a single file through the resident fast-scan daemon in milliseconds
-/// using the `zSCAN <path>\0` loopback protocol.
+/// Scans a single file through the verified resident fast-scan daemon using
+/// the `zSCAN <path>\0` loopback protocol.
 pub fn scan_file_via_daemon(path: &Path) -> Option<AvDetection> {
     let cmd = format!("zSCAN {}\0", path.display());
     let reply = send_daemon_command(cmd.as_bytes(), Duration::from_secs(10))?;
-    // Format: `<path>: <ThreatName> FOUND` or `<path>: OK`
     if let Some(rest) = reply.strip_suffix(" FOUND") {
         let threat = rest
             .rsplit_once(": ")
@@ -909,7 +1015,7 @@ mod tests {
         let yar = r#"
 rule Demo_Suspicious_Script {
     strings:
-        $a = "Invoke-Mimikatz-Test-Marker"
+        $a = "Invoke-Mimikatz-Test-Marker" ascii wide nocase
     condition:
         $a
 }
@@ -918,19 +1024,35 @@ rule Demo_Suspicious_Script {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "Demo_Suspicious_Script");
 
-        let dir = std::env::temp_dir().join(format!("hck-av-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let eicar = dir.join("eicar.txt");
         let eicar_bytes = [
             b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$".as_slice(),
             b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*".as_slice(),
         ]
         .concat();
-        let _ = fs::write(&eicar, &eicar_bytes);
-        let report = scan_path(&eicar, true, false);
+        let builtins = load_yara_rules();
+        assert!(
+            builtins
+                .iter()
+                .any(|r| r.name == "EICAR_Test_File" && r.matches(&eicar_bytes)),
+            "built-in EICAR rule must match EICAR bytes in memory"
+        );
+
+        // Exercise on-disk `scan_path` using a built-in YARA indicator that
+        // Windows Defender does not lock with ERROR_VIRUS_INFECTED (225) in %TEMP%.
+        let dir = std::env::temp_dir().join(format!("hck-av-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sample = dir.join("sample.txt");
+        let sample_bytes = [b"sekurlsa::".as_slice(), b"logonpasswords".as_slice()].concat();
+        fs::write(&sample, &sample_bytes).unwrap();
+        let report = scan_path(&sample, true, false);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(report.files_scanned, 1);
-        assert!(report.detections.iter().any(|d| d.rule == "EICAR_Test_File"));
+        assert!(
+            report
+                .detections
+                .iter()
+                .any(|d| d.rule == "Mimikatz_Sekurlsa_Strings")
+        );
     }
 
     #[test]

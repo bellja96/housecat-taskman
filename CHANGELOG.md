@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] - 2026-12-24
+
+### Security
+
+- **24/7 `LocalSystem` Service Security Hub**: Moved Real-Time File Shielding, Proactive Execution Blocking, Behavioral Threat Heuristics (including automatic HIGH/CRITICAL process-tree suspension), and Quarantine Vault enforcement into `hck-service.exe` (`HousecatTaskMan`), protecting the system continuously even when the GUI window is closed or running unelevated, while retaining seamless standalone local fallback.
+- **Path-Anchored Self-Exclusions**: Locked engine and internal path self-exclusions across Real-Time Anti-Virus, Threat Heuristics, and Firewall YARA guards strictly to canonicalized binaries inside the admin-protected `HKLM\Software\HousecatTaskMan\InstallDir` (`C:\Program Files\Housecat TaskMan`), preventing impostor files named `hck.exe` or `clamd.exe` in user folders from bypassing inspection.
+- **PID- & Binary-Verified Loopback AV Control (`127.0.0.1:3310`)**: Added `GetExtendedTcpTable` listener ownership verification before issuing `zPING`, `zSCAN`, `zRELOAD`, or `zSHUTDOWN` commands to the resident fast-scan daemon, detecting and blocking local port-squatting or verdict-spoofing processes (`DaemonStatus::ImpostorBlocked`) and removing untrusted `PATH` lookups for engine executables.
+- **Machine-Authoritative Self-Defense State**: Removed the unprivileged `%LOCALAPPDATA%` fallback from `SelfDefenseState`; `self-defense.json` is now persisted atomically and exclusively under `%ProgramData%\HousecatTaskMan\` with `SYSTEM` + `Administrators` write-only DACLs (`SELF_DEFENSE_SDDL`) and controlled from the GUI and CLI via admin-authenticated IPC.
+- **TOCTOU-Locked & Publisher-Verified Auto-Updater (`hck-updater.exe`)**: Made the 64-character `--sha256` checksum mandatory, added a write-denying `FILE_SHARE_READ` file lock held continuously across SHA-256 verification, Authenticode `publisher_policy` verification, and silent `msiexec.exe` installation, restricted post-update relaunch strictly to `InstallDir\housecat-taskman.exe`, and de-elevated GUI relaunch via the desktop Explorer shell when administrator startup is off.
+- **Authenticated AES-256-GCM Quarantine Vault (`HCKQ\x02`)**: Replaced static XOR quarantine obfuscation and plaintext JSON metadata with Windows CNG hardware-accelerated **AES-256-GCM** encryption (96-bit CSPRNG nonces, 128-bit auth tags, `id:sha256` AAD, and encrypted `quarantine.idx`) backed by a random 256-bit master key sealed with Windows DPAPI (`vault.key`), while preserving backwards-compatible restoration of legacy `HCKQ\x01` items.
+- **Full Pure-Rust YARA Rule Compiler & Tightened Signer Trust**: Upgraded the built-in YARA scanner from basic ASCII literal matching to a full zero-`unsafe` rule compiler supporting `ascii`, `wide` (UTF-16LE), `nocase`, `fullword`, hex byte sequences with wildcards/jumps/alternations (`{ 4D 5A [2-8] ?? }`), `filesize`, PE header integer readers (`uint16(0) == 0x5A4D`), and boolean `condition:` ASTs (`and`, `or`, `not`, `N of ($s*)`), and restricted the YARA signed-binary fast-skip exclusively to verified Microsoft and Windows OS catalog signers.
+- **Sub-Millisecond ETW Process-Start Subscription**: Added a private real-time `Microsoft-Windows-Kernel-Process` ETW tracer (`ProcessStartTracer`) with automatic orphaned-session cleanup to wake the Proactive Execution Blocker immediately on process creation instead of relying solely on 60 ms polling.
+- **HTTPS, Sanity & Non-Routable IP Guards on Threat Feeds**: Added HTTPS enforcement, download byte caps, rule-compilation sanity checks, and atomic `.tmp` renames to YARA and `abuse.ch` feed updates, and strictly filtered loopback, RFC1918 private LAN, link-local, CGNAT, multicast, and `.local`/`localhost` indicators so poisoned upstream feeds can never block local or gateway traffic.
+
+### Added
+
+- **Security Center CLI, MCP & AI Assistant Parity**: Added `hck av (status|scan|update)`, `hck posture`, `hck quarantine (list|restore|delete|empty)`, `hck heuristics`, and `hck self-defense (status|enable|disable|pause|resume)` subcommands to `wtm-cli`, plus 4 read-only Security Center diagnostic tools (`security_posture`, `av_status`, `heuristic_findings`, `threat_connections`) to `wtm-ai` and `hck mcp`.
+- **Revision-Gated Delta IPC (`Protocol v21`)**: Added monotonic revision tracking and `StatusIfChanged` / `SecurityIfChanged` / `Unchanged` IPC frames so idle 1-second GUI ticks skip redundant status and security payload serialization.
+- **Optional Authenticode & Azure Trusted Signing Pipeline**: Added optional `signtool.exe` signing to `scripts/build-installer.ps1` (`-SignThumbprint` / `HCK_SIGN_THUMBPRINT`) and OIDC Azure Trusted Signing steps to `.github/workflows/release.yml` prior to MSI/ZIP SHA-256 checksum generation.
+- **Expanded About Page Highlights & Built-In v3.0.0 Release Notes**: Updated the in-app **About** tab with 24/7 `LocalSystem` Security Center and AES-256-GCM Quarantine highlights alongside the expandable built-in v3.0.0 changelog.
+
+### Changed
+
+- **Modularized GUI Architecture**: Split monolithic `wtm-gui` sources (`app.rs`, `backend.rs`, and `security_center.rs`) into cohesive domain submodules (`app/{chrome,inspector,performance_tabs,tests,bench}`, `backend/{worker,notifications,tests}`, and `security_center/{overview_settings,firewall,scanner_heuristics}`) for faster incremental builds and cleaner module boundaries.
+- **Unified TaskCat Documentation**: Updated `SECURITY.md`, `docs/security-review-scope.md`, `PLAN.md`, and `README.md` to remove legacy `RustWTM` path/repo drift and document the v3.0 trust boundaries.
+
 ## [2.0.0] - 2026-12-17
 
 ### Added

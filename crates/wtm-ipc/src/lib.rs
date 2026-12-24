@@ -30,7 +30,7 @@ pub const SERVICE_NAME: &str = "HousecatTaskMan";
 /// nobody else can serve its name alongside the service.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;IU)";
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// A service answered Hello with a different protocol version.
 #[derive(Debug)]
@@ -139,6 +139,72 @@ pub enum Request {
         device: String,
         hours: u32,
     },
+    /// Delta-gated `Status`: returns `Response::Unchanged` when the service's
+    /// status revision equals `since`, avoiding redundant serialization on
+    /// every 1-second tick (protocol 21).
+    StatusIfChanged {
+        since: u64,
+    },
+    /// Delta-gated 24/7 `LocalSystem` Security Center state: returns
+    /// `Response::Unchanged` when unchanged since `since` (protocol 21).
+    SecurityIfChanged {
+        since: u64,
+    },
+    /// Admin-authenticated Security Center control executed by `wtm-service`
+    /// as `LocalSystem` (protocol 21).
+    SecurityControl(SecurityAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeuristicAction {
+    AllowOnce,
+    AllowAndExclude,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceHeuristicHold {
+    pub id: String,
+    pub finding: wtm_core::heuristics::HeuristicFinding,
+    pub held_pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceSecurityReport {
+    /// True when the 24/7 `LocalSystem` security engine is actively running in `wtm-service`.
+    pub active_in_service: bool,
+    pub realtime: wtm_core::realtime_av::RealtimeStats,
+    pub self_defense: wtm_core::self_defense::SelfDefenseState,
+    pub pending_holds: Vec<ServiceHeuristicHold>,
+    pub quarantine_items: Vec<wtm_core::quarantine::QuarantineItem>,
+    pub paused_remaining_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecurityAction {
+    SetRealtimeConfig(wtm_core::realtime_av::RealtimeConfig),
+    SetSelfDefense {
+        enabled: bool,
+    },
+    PauseProtection {
+        seconds: u64,
+    },
+    ResumeProtection,
+    ClearTamperLog,
+    ResolveHeuristicHold {
+        hold_id: String,
+        decision: HeuristicAction,
+    },
+    QuarantineRestore {
+        id: String,
+        exclude: bool,
+    },
+    QuarantineDelete {
+        id: String,
+    },
+    QuarantineEmpty,
+    ReloadSignatures,
+    ReloadExclusions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -200,6 +266,20 @@ pub enum Response {
     /// `None` when the device is not recorded: not in the latest sample, or
     /// its model or name could not be read.
     DeviceHistory(Option<DeviceHistory>),
+    /// Delta-gated reply when the requested state's revision equals `since`.
+    Unchanged {
+        revision: u64,
+    },
+    /// Delta-gated `Status` update when `revision != since`.
+    StatusChanged {
+        revision: u64,
+        status: Box<Status>,
+    },
+    /// Delta-gated 24/7 `LocalSystem` Security Center report when `revision != since`.
+    SecurityChanged {
+        revision: u64,
+        report: Box<ServiceSecurityReport>,
+    },
 }
 
 /// One minute of a device's history: the average and peak of each of its

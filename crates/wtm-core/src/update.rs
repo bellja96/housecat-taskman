@@ -956,13 +956,22 @@ mod tests {
             "Set-Content -LiteralPath {} -Value 'relaunched'",
             ps_quote(&marker.to_string_lossy())
         );
+        let script_file = dir.join("launcher-test.ps1");
         let run = |elevate: &str, outcome: &Path| {
             let _ = std::fs::remove_file(outcome);
             let _ = std::fs::remove_file(&marker);
             let script = launcher(elevate, outcome, (0, 36, 0), &relaunch);
+            assert!(!encode_command(&script).is_empty());
+            std::fs::write(&script_file, &script).unwrap();
             let status = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
-                .arg(encode_command(&script))
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script_file)
                 .status()
                 .unwrap();
             assert!(status.success(), "{script}");

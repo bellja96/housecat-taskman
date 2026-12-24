@@ -3794,7 +3794,10 @@ mod tests {
                 .filter(|r| matches!(r, Row::User(_)))
                 .count()
         };
-        let mut view = ProcessView::default();
+        let mut view = ProcessView {
+            mode: ViewMode::List,
+            ..ProcessView::default()
+        };
         // Alice and Bob both run programs; SYSTEM does not count as a person.
         assert_eq!(users(&mut view), 3);
         view.user_grouping = UserGrouping::Never;

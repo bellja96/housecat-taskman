@@ -2,7 +2,7 @@
 //! forwards control requests (admin only) to the engine thread.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::JoinHandle;
@@ -28,8 +28,10 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 pub struct Shared {
     pub hardware: crate::hardware::HardwareHub,
+    pub security: crate::security_hub::SecurityHub,
     pub snapshot: RwLock<Option<Arc<Snapshot>>>,
     pub status: RwLock<Status>,
+    pub status_revision: AtomicU64,
     pub events: EventLog,
     /// Current long-term findings.
     pub findings: RwLock<Vec<wtm_policy::Finding>>,
@@ -44,6 +46,20 @@ pub struct Shared {
     pub device_keys: RwLock<std::collections::HashMap<String, String>>,
     /// Per-file disk tracing while clients ask for it.
     pub disk_trace: std::sync::Mutex<Option<DiskTrace>>,
+}
+
+impl Shared {
+    /// Replaces `status` and increments `status_revision` only when `next`
+    /// actually differs from the published status (or on initial publish),
+    /// enabling zero-payload `Response::Unchanged` replies on idle ticks.
+    pub fn publish_status(&self, next: Status) {
+        let mut guard = self.status.write().unwrap_or_else(PoisonError::into_inner);
+        let first = self.status_revision.load(Ordering::Relaxed) == 0;
+        if first || *guard != next {
+            *guard = next;
+            self.status_revision.fetch_add(1, Ordering::Release);
+        }
+    }
 }
 
 /// A running per-file disk trace and when it was last read.
@@ -492,6 +508,36 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                     None => forward_control(engine, target, command, CONTROL_TIMEOUT),
                 }
             }
+            Request::StatusIfChanged { since } => {
+                let rev = shared.status_revision.load(Ordering::Acquire);
+                if since != 0 && rev == since {
+                    Response::Unchanged { revision: rev }
+                } else {
+                    Response::StatusChanged {
+                        revision: rev.max(1),
+                        status: Box::new(read_lock(&shared.status)),
+                    }
+                }
+            }
+            Request::SecurityIfChanged { since } => {
+                let rev = shared.security.revision();
+                if since != 0 && rev == since {
+                    Response::Unchanged { revision: rev }
+                } else {
+                    let (rev, report) = shared.security.snapshot();
+                    Response::SecurityChanged {
+                        revision: rev,
+                        report: Box::new(report),
+                    }
+                }
+            }
+            Request::SecurityControl(_) if !admin => {
+                Response::Error("administrator rights required (run the client elevated)".into())
+            }
+            Request::SecurityControl(action) => match shared.security.execute(action) {
+                Ok(text) => Response::Text(text),
+                Err(e) => Response::Error(e),
+            },
         };
         write_frame(&mut conn, &response)?;
     }

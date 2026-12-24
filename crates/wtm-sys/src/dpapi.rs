@@ -4,7 +4,8 @@
 
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    CryptUnprotectData,
 };
 use windows::core::PCWSTR;
 
@@ -44,6 +45,22 @@ fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
 /// again to open it, so a secret sealed for one purpose cannot be opened
 /// by code asking for another.
 pub fn protect(secret: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    protect_with_flags(secret, entropy, CRYPTPROTECT_UI_FORBIDDEN)
+}
+
+/// Seals `secret` to this Windows machine (`CRYPTPROTECT_LOCAL_MACHINE`) so
+/// both the `LocalSystem` service and elevated administrative helpers on this
+/// machine can unseal it with the same `entropy`. Store the resulting sealed
+/// blob in an admin/SYSTEM-ACL directory (`%ProgramData%\HousecatTaskMan`).
+pub fn protect_machine(secret: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
+    protect_with_flags(
+        secret,
+        entropy,
+        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+    )
+}
+
+fn protect_with_flags(secret: &[u8], entropy: &[u8], flags: u32) -> Result<Vec<u8>> {
     let input = blob(secret);
     let extra = blob(entropy);
     let mut out = Owned(CRYPT_INTEGER_BLOB::default());
@@ -55,7 +72,7 @@ pub fn protect(secret: &[u8], entropy: &[u8]) -> Result<Vec<u8>> {
             Some(&extra),
             None,
             None,
-            CRYPTPROTECT_UI_FORBIDDEN,
+            flags,
             &mut out.0,
         )?;
     }

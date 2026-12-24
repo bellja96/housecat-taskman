@@ -1,9 +1,9 @@
-# RustWTM — Implementation Plan
+# TaskCat (Housecat TaskMan) — Architecture & Implementation Plan
 
-A full-featured Windows Task Manager written in Rust, with a background
-governor that keeps the machine from being pinned at 100% CPU by throttling,
-limiting, suspending or killing offending processes, and that can block
-processes from running at all.
+A full-featured Windows 10/11 Task Manager, Hardware Monitor, Resource Governor,
+and Real-Time Security Center written in native Rust, with a `LocalSystem`
+background service (`HousecatTaskMan` + `HousecatWatchdog`) that keeps the PC
+responsive and protected 24/7 even when the window is closed.
 
 ## Decisions
 
@@ -79,7 +79,7 @@ Enforcement lives in the service so it keeps working when the GUI is closed.
    cooldowns, and roll limits back when load recovers. The service itself runs
    at high priority.
 3. **Safety:** a hard-coded protected list (System, smss, csrss, wininit,
-   services, lsass, winlogon, dwm, RustWTM itself); PPL processes handled
+   services, lsass, winlogon, dwm, TaskCat itself); PPL processes handled
    gracefully; **dry-run mode is the default** on first install; configurable
    policy for the foreground app.
 

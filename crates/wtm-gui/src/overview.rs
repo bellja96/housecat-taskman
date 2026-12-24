@@ -1183,6 +1183,7 @@ fn swarms(
 
 /// Action triggered by the right-aligned button in the Overview security bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 pub enum SecurityBarAction {
     #[default]
     None,
@@ -2191,7 +2192,10 @@ mod tests {
                 .with_size([1200.0, 1400.0])
                 .build_ui_state(
                     |ui, s: &mut (Data, Vec<UiCommand>)| {
-                        s.1.extend(overview(ui, &s.0, &Default::default()).0)
+                        s.1.extend(
+                            overview(ui, &s.0, &Default::default(), &SecurityBanner::default(), false)
+                                .0,
+                        )
                     },
                     (d, Vec::new()),
                 );
@@ -2229,7 +2233,7 @@ mod tests {
                 .with_size([width.max(1.0), 1600.0])
                 .build_ui_state(
                     |ui, (d, l): &mut (Data, Layout)| {
-                        overview(ui, d, l);
+                        overview(ui, d, l, &SecurityBanner::default(), false);
                     },
                     (crate::ui_tests::data(), layout.clone()),
                 );
@@ -2263,7 +2267,7 @@ mod tests {
             .with_size([1300.0, 1600.0])
             .build_ui_state(
                 |ui, d: &mut Data| {
-                    overview(ui, d, &Default::default());
+                    overview(ui, d, &Default::default(), &SecurityBanner::default(), false);
                 },
                 crate::ui_tests::data(),
             );
@@ -2287,7 +2291,7 @@ mod tests {
             .with_size([1120.0, 1400.0])
             .build_ui_state(
                 |ui, d: &mut Data| {
-                    overview(ui, d, &Default::default());
+                    overview(ui, d, &Default::default(), &SecurityBanner::default(), false);
                 },
                 d,
             );
@@ -2367,7 +2371,7 @@ mod tests {
             .with_size([1300.0, 1400.0])
             .build_ui_state(
                 |ui, d: &mut Data| {
-                    overview(ui, d, &Default::default());
+                    overview(ui, d, &Default::default(), &SecurityBanner::default(), false);
                 },
                 d,
             );
@@ -2397,7 +2401,9 @@ mod tests {
             .with_size([1100.0, 1200.0])
             .build_ui_state(
                 |ui, (d, out): &mut (Data, Vec<Intent>)| {
-                    out.extend(overview(ui, d, &Default::default()).1)
+                    out.extend(
+                        overview(ui, d, &Default::default(), &SecurityBanner::default(), false).1,
+                    )
                 },
                 (d, Vec::new()),
             );

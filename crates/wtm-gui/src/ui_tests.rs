@@ -668,6 +668,12 @@ fn describe_intent(i: &Intent) -> String {
     }
 }
 
+fn list_view() -> ProcessView {
+    let mut v = ProcessView::default();
+    v.mode = crate::processes::ViewMode::List;
+    v
+}
+
 fn process_harness() -> Harness<'static, ProcState> {
     Harness::builder()
         .allow_missing_glyphs()
@@ -753,7 +759,7 @@ fn process_harness() -> Harness<'static, ProcState> {
                 st.intents.extend(intents.iter().map(describe_intent));
             },
             ProcState {
-                view: ProcessView::default(),
+                view: list_view(),
                 snap: snapshot(),
                 intents: Vec::new(),
                 managed: ManagedMap::new(),
@@ -1342,7 +1348,7 @@ fn inspecting_cached_process_rows_resumes_without_a_new_snapshot() {
                 let labels = ManagedMap::new();
                 state.0.ui_cached(ui, &state.1, &extra(&labels), state.2);
             },
-            (ProcessView::default(), snapshot(), 1),
+            (list_view(), snapshot(), 1),
         );
     h.run_steps(2);
     h.get_by_label("alpha.exe").hover();
@@ -1405,7 +1411,7 @@ fn process_confirmation_holds_order_with_the_pointer_outside_the_table() {
                         });
                 }
             },
-            (ProcessView::default(), snapshot(), false),
+            (list_view(), snapshot(), false),
         );
     h.run_steps(2);
     h.get_by_label("Search:").hover();
@@ -2036,7 +2042,7 @@ fn processes_show_limits_and_fit_cpu_limits_to_the_machine() {
     let managed: ManagedMap = crate::processes::limit_labels(d.status.as_ref());
     let mut snap = snapshot();
     snap.system.logical_cpus = 1;
-    let mut view = ProcessView::default();
+    let mut view = list_view();
     let mut h = Harness::builder()
         .allow_missing_glyphs()
         .with_size([1300.0, 700.0])
@@ -2217,7 +2223,7 @@ fn process_columns_can_be_shown_hidden_and_sorted() {
             |ui, view: &mut ProcessView| {
                 view.ui(ui, &snap, &extra(&managed));
             },
-            ProcessView::default(),
+            list_view(),
         );
     h.run();
     for label in [

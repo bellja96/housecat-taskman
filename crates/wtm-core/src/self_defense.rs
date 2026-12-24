@@ -1,23 +1,154 @@
-//! TaskCat Self-Defense (Anti-Tamper) shared policy and maintenance handshake.
+//! TaskCat Self-Defense (Anti-Tamper) shared policy, canonical install-path
+//! verification, and maintenance handshake.
 //!
-//! Persisted under `%ProgramData%\HousecatTaskMan\self-defense.json` so the
-//! elevated `HousecatTaskMan` governor service, the `HousecatWatchdog` mutual
-//! watchdog service, the `housecat-taskman.exe` GUI, and `hck-updater.exe` all
-//! coordinate cleanly without locking out updates or user-requested pauses.
+//! Persisted exclusively under `%ProgramData%\HousecatTaskMan\self-defense.json`
+//! with an explicit DACL (`SYSTEM` and `Administrators` write; `Users` read-only)
+//! so unprivileged user-session processes cannot spoof or desynchronize
+//! `LocalSystem` protection state.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use winreg::RegKey;
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 
 pub const MAIN_SERVICE: &str = "HousecatTaskMan";
 pub const WATCHDOG_SERVICE: &str = "HousecatWatchdog";
+
+/// `SYSTEM` and `Administrators` full control; `Built-in Users` read-only.
+pub const SELF_DEFENSE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
+
+const KNOWN_OWN_BINARIES: &[&str] = &[
+    "housecat-taskman.exe",
+    "hck.exe",
+    "hck-service.exe",
+    "hck-updater.exe",
+    "wtm-hardware.exe",
+    "clamd.exe",
+    "clamscan.exe",
+    "freshclam.exe",
+    "pawnio_setup.exe",
+];
 
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn normalize_dir(path: &Path) -> String {
+    let raw = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = raw.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Returns the verified machine installation directory recorded by the MSI
+/// installer (`HKLM\Software\HousecatTaskMan\InstallDir`), falling back to
+/// `C:\Program Files\Housecat TaskMan` when present on disk.
+pub fn verified_install_dir() -> Option<PathBuf> {
+    if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"Software\HousecatTaskMan", KEY_READ)
+        && let Ok(dir) = key.get_value::<String, _>("InstallDir")
+    {
+        let p = PathBuf::from(dir.trim());
+        if p.is_dir() && wtm_sys::security::only_admins_control(&p).unwrap_or(false) {
+            return Some(p);
+        }
+    }
+    let default_pf = PathBuf::from(r"C:\Program Files\Housecat TaskMan");
+    if default_pf.is_dir() && wtm_sys::security::only_admins_control(&default_pf).unwrap_or(false) {
+        return Some(default_pf);
+    }
+    None
+}
+
+/// Returns trusted root directories where genuine TaskCat binaries may reside:
+/// 1. The MSI `InstallDir` (when ACL-verified as admin/SYSTEM controlled), and
+/// 2. The current executable's own directory ONLY when it too is admin-controlled
+///    (or during `#[cfg(test)]` / debug runs from a `target\` build folder).
+pub fn trusted_binary_roots() -> Vec<String> {
+    let mut roots = Vec::with_capacity(3);
+    if let Some(install) = verified_install_dir() {
+        roots.push(normalize_dir(&install));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let admin_owned = wtm_sys::security::only_admins_control(&exe).unwrap_or(false);
+        let dev_target = cfg!(debug_assertions)
+            && dir
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains(r"\target\");
+        if admin_owned || dev_target {
+            let norm = normalize_dir(dir);
+            if !roots.contains(&norm) {
+                roots.push(norm);
+            }
+        }
+    }
+    roots
+}
+
+/// Returns `true` ONLY when `path` is one of TaskCat's own binaries AND resides
+/// inside a verified TaskCat installation directory (`InstallDir`,
+/// `InstallDir\hardware`, or `InstallDir\security`).
+///
+/// Prevents malware dropped as `Downloads\hck.exe` or `Temp\clamd.exe` from
+/// matching self-exclusions.
+pub fn is_trusted_own_binary(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name_lc = name.to_ascii_lowercase();
+    if !KNOWN_OWN_BINARIES.contains(&name_lc.as_str()) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    let parent_norm = normalize_dir(parent);
+    for root in trusted_binary_roots() {
+        if parent_norm == root
+            || parent_norm == format!(r"{root}\hardware")
+            || parent_norm == format!(r"{root}\security")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY for TaskCat's own quarantine vault, signature database
+/// folders, `%ProgramData%\HousecatTaskMan`, or verified `InstallDir`.
+/// Never matches arbitrary substrings such as `\taskcat-update\` in user paths.
+pub fn is_trusted_internal_data_path(path: &Path) -> bool {
+    let target = normalize_dir(path);
+    if target.is_empty() {
+        return false;
+    }
+    let mut prefixes = Vec::with_capacity(6);
+    for root in trusted_binary_roots() {
+        prefixes.push(root);
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        prefixes.push(normalize_dir(&PathBuf::from(pd).join("HousecatTaskMan")));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("HousecatTaskMan");
+        prefixes.push(normalize_dir(&base.join("quarantine")));
+        prefixes.push(normalize_dir(&base.join("signatures")));
+    }
+    prefixes.into_iter().any(|pref| {
+        !pref.is_empty() && (target == pref || target.starts_with(&format!(r"{pref}\")))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,51 +183,51 @@ impl Default for SelfDefenseState {
 }
 
 impl SelfDefenseState {
-    fn program_data_path() -> Option<PathBuf> {
+    pub fn program_data_path() -> Option<PathBuf> {
         let pd = std::env::var("ProgramData").ok()?;
-        Some(PathBuf::from(pd).join("HousecatTaskMan").join("self-defense.json"))
-    }
-
-    fn local_data_path() -> Option<PathBuf> {
-        let local = std::env::var("LOCALAPPDATA").ok()?;
         Some(
-            PathBuf::from(local)
+            PathBuf::from(pd)
                 .join("HousecatTaskMan")
                 .join("self-defense.json"),
         )
     }
 
+    /// Loads the authoritative machine-wide Self-Defense state from
+    /// `%ProgramData%\HousecatTaskMan\self-defense.json`. Never falls back to
+    /// `%LOCALAPPDATA%`, so unprivileged processes cannot spoof policy.
     pub fn load() -> Self {
-        for path in [Self::program_data_path(), Self::local_data_path()]
-            .into_iter()
-            .flatten()
+        if let Some(path) = Self::program_data_path()
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(state) = serde_json::from_slice::<Self>(&bytes)
         {
-            if let Ok(bytes) = fs::read(&path)
-                && let Ok(state) = serde_json::from_slice::<Self>(&bytes)
-            {
-                return state;
-            }
+            return state;
         }
         Self::default()
     }
 
+    /// Atomically persists `self-defense.json` under `%ProgramData%\HousecatTaskMan`
+    /// with `SYSTEM` + `Administrators` write-only ACLs (`SELF_DEFENSE_SDDL`).
+    /// Requires administrator or `LocalSystem` privileges (use `wtm-ipc` from
+    /// unelevated clients).
     pub fn save(&self) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let mut saved = false;
-        let mut last_err = String::new();
-        for path in [Self::program_data_path(), Self::local_data_path()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            match fs::write(&path, &json) {
-                Ok(()) => saved = true,
-                Err(e) => last_err = e.to_string(),
-            }
+        let path = Self::program_data_path()
+            .ok_or_else(|| "ProgramData environment variable is not set".to_owned())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create ProgramData dir: {e}"))?;
         }
-        if saved { Ok(()) } else { Err(last_err) }
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.new");
+        let write_res = wtm_sys::security::create_private(&tmp, SELF_DEFENSE_SDDL)
+            .map_err(|e| e.to_string())
+            .and_then(|mut f| {
+                f.write_all(&json).map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())
+            })
+            .and_then(|()| fs::rename(&tmp, &path).map_err(|e| e.to_string()));
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_res
     }
 
     /// True when Self-Defense should actively enforce DACLs and mutual watchdogs.
@@ -167,21 +298,29 @@ impl SelfDefenseState {
         Ok(s)
     }
 
-    /// Called on normal app startup (after install or update) to clear any stale
-    /// updater maintenance flag or pre-restart pause, apply hardened DACLs, and
-    /// record an error only if initialization actually fails.
+    /// Applies local process DACL hardening on GUI/service startup. Only
+    /// mutates `%ProgramData%\HousecatTaskMan\self-defense.json` when running
+    /// elevated / as `LocalSystem`, so unelevated GUI launches never fail or
+    /// write shadow files in `%LOCALAPPDATA%`.
     pub fn ensure_active_on_startup() -> Self {
         let mut s = Self::load();
-        s.updater_active = false;
-        s.paused_until_unix = 0;
-        s.init_error.clear();
+        let elevated = wtm_sys::shell::is_elevated().unwrap_or(false);
+        if elevated {
+            s.updater_active = false;
+            s.paused_until_unix = 0;
+            s.init_error.clear();
+        }
         if s.is_actively_enforcing() {
             if let Err(e) = wtm_sys::self_defense::set_current_process_dacl(true) {
                 s.init_error = format!("Process DACL hardening failed: {e}");
             }
-            apply_service_locks(true);
+            if elevated {
+                apply_service_locks(true);
+            }
         }
-        let _ = s.save();
+        if elevated {
+            let _ = s.save();
+        }
         s
     }
 }
@@ -213,5 +352,24 @@ pub fn apply_service_locks(locked: bool) {
         if locked {
             let _ = wtm_sys::self_defense::enable_non_crash_recovery(name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_impostor_engine_filenames_in_untrusted_folders() {
+        assert!(!is_trusted_own_binary(Path::new(
+            r"C:\Users\Public\Downloads\hck.exe"
+        )));
+        assert!(!is_trusted_own_binary(Path::new(
+            r"C:\Users\Public\Temp\clamd.exe"
+        )));
+        assert!(!is_trusted_own_binary(Path::new(r"hck.exe")));
+        assert!(!is_trusted_internal_data_path(Path::new(
+            r"C:\Users\Public\taskcat-update\payload.exe"
+        )));
     }
 }

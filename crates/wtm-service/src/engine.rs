@@ -238,6 +238,7 @@ fn stop_trace_orphans() {
         crate::ipc_server::DISK_TRACE,
         wtm_core::GUI_DISK_TRACE,
         wtm_core::GUI_NET_TRACE,
+        wtm_sys::proctrace::SESSION_PREFIX,
     ] {
         wtm_sys::etw::stop_orphans(prefix);
     }
@@ -266,6 +267,10 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
     }
     shared.hardware.dry_run(config.dry_run);
     shared.hardware.log_to(shared.events.clone());
+    let live_security = paths.pipe == wtm_ipc::PIPE_NAME;
+    if live_security {
+        shared.security.activate_live(shared.events.clone());
+    }
     *shared
         .config
         .write()
@@ -406,10 +411,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                     let procs = last_snapshot.as_deref().map_or(&[][..], |s| &s.processes);
                     let outcomes = handle_control(&mut executor, procs, &shared, &target, command);
                     let _ = reply.send(outcomes);
-                    *shared
-                        .status
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner) = Status {
+                    shared.publish_status(Status {
                         config_error: config_error.clone(),
                         ..status(
                             &config,
@@ -421,7 +423,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                             &game_mode,
                             &power_status,
                         )
-                    };
+                    });
                 }
                 Ok(EngineMsg::Foreground(pid, full)) => {
                     foreground = Some((pid, Instant::now()));
@@ -662,14 +664,30 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
             );
         }
 
+        if live_security {
+            let mut sec_paths = HashMap::with_capacity(snap.processes.len());
+            let mut sec_cmds = HashMap::with_capacity(snap.processes.len());
+            for p in &snap.processes {
+                if p.pid <= 4 {
+                    continue;
+                }
+                if let Some(img) = cached_path(&mut paths_cache, p) {
+                    sec_paths.insert((p.pid, p.create_time), img);
+                }
+                if let Some(cmd) = cached_command_line(&mut cmdline_cache, p) {
+                    sec_cmds.insert((p.pid, p.create_time), cmd);
+                }
+            }
+            shared
+                .security
+                .on_tick(true, &snap.processes, &sec_paths, &sec_cmds);
+        }
+
         *shared
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Some(snap.clone());
-        *shared
-            .status
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Status {
+        shared.publish_status(Status {
             config_error: config_error.clone(),
             ..status(
                 &config,
@@ -681,13 +699,14 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                 &game_mode,
                 &power_status,
             )
-        };
+        });
         last_snapshot = Some(snap);
     }
 
     shared
         .events
         .info(None, "stopping; restoring all processes");
+    shared.security.stop();
     shared.hardware.stop();
     executor.restore_all("service stopping");
     *shared

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bellja96/housecat-taskman/releases/latest"><strong>Download Latest Release (v1.0.1)</strong></a>
+  <a href="https://github.com/bellja96/housecat-taskman/releases/latest"><strong>Download Latest Release (v3.0.0)</strong></a>
 </p>
 
 **TaskCat** is a fast, native Windows 10/11 task manager, hardware monitor, resource governor, and real-time Anti-Virus & Security Center written in Rust. Everything ships in one frictionless Windows MSI installer — including the signed **PawnIO** hardware sensor driver, the bundled **Housecat Security Engine** runtime, the elevated background governor service, and a branded borderless auto-updater.
@@ -29,13 +29,15 @@ TaskCat supports 64-bit **Windows 10 (1809+)** and **Windows 11**.
 
 ## Highlights & Features
 
-### 🛡️ Security Center & Real-Time Anti-Virus
-- **Real-Time File & Download Shield**: Continuous native `ReadDirectoryChangesW` monitoring on Smart Protection folders (`Downloads`, `Desktop`, `Documents`, `Temp`, `AppData`, `Programs`, `Startup`) plus optional full-drive (`C:\`) or custom folder watching, download-completion debouncing, and Mark-of-the-Web awareness.
-- **Proactive Execution Blocker**: Inspects newly launched unverified executables via fast suspend → scan → resume/terminate while trusting validly Authenticode-signed apps and system binaries.
-- **Bundled Housecat Security Engine + YARA-X**:
-  - Ships with a resident fast-scan daemon for millisecond real-time scans (plus a **Low-Memory Mode** toggle for YARA-X-only real-time scanning).
-  - Subscribes to **6 curated, low-false-positive Nextron Signature-Base YARA feeds** with strict multi-needle specificity filtering.
-- **Quarantine Vault & Exclusions**: Safely isolates threats as obfuscated `.hckq` blobs with **Restore**, **Restore & Exclude**, **Delete**, and **Empty Quarantine**, plus trusted path, folder, and SHA-256 exclusions.
+### 🛡️ Security Center & Real-Time Anti-Virus (v3.0 Hardened)
+- **24/7 `LocalSystem` Service Security Hub**: Real-Time File Shielding, ETW-accelerated Proactive Execution Blocking, Behavioral Threat Heuristics, and Quarantine enforcement now run 24/7 inside `hck-service.exe` (`HousecatTaskMan`) even when the TaskCat window is closed, synchronized to the GUI over revision-gated delta IPC (`Protocol v21`).
+- **Real-Time File & Download Shield**: Continuous native `ReadDirectoryChangesW` monitoring across Smart Protection folders (`Downloads`, `Desktop`, `Documents`, `Temp`, `AppData`, `Programs`, `Startup`) plus optional full-drive (`C:\`) or custom folder watching, download-completion debouncing, and Mark-of-the-Web awareness.
+- **ETW Sub-Millisecond Proactive Execution Blocker**: Subscribes to `Microsoft-Windows-Kernel-Process` ETW start events to inspect newly launched executables via fast suspend → scan → resume/terminate while verifying path-anchored `InstallDir` trust and OS/Microsoft signatures.
+- **Full Pure-Rust YARA Condition Compiler + PID-Verified Resident Engine**:
+  - Evaluates standard `.yar` rules with `ascii`, `wide` (UTF-16LE), `nocase`, `fullword`, hex wildcards/jumps/alternations (`{ 4D 5A [2-8] ?? }`), `filesize`, PE integer assertions (`uint16(0) == 0x5A4D`), and full boolean `condition:` ASTs across **6 curated Nextron Signature-Base YARA feeds**.
+  - Verifies via `GetExtendedTcpTable` that the resident engine listener on `127.0.0.1:3310` is owned by the canonical `InstallDir` `clamd.exe` binary before trusting any `PONG` or scan verdict.
+- **Authenticated AES-256-GCM Quarantine Vault (`HCKQ\x02`) & Exclusions**: Encrypts isolated threats and the vault index at rest with Windows CNG **AES-256-GCM** and a DPAPI-sealed 256-bit master key (`vault.key`), with backwards-compatible `HCKQ\x01` restoration, **Restore**, **Restore & Exclude**, **Delete**, and **Empty Quarantine**.
+- **TOCTOU-Locked & Publisher-Verified Auto-Updater (`hck-updater.exe`)**: Holds a write-denying `FILE_SHARE_READ` lock on downloaded MSI packages across mandatory SHA-256 verification, Authenticode `publisher_policy` verification, and silent `msiexec.exe` installation, relaunching strictly from `InstallDir`.
 - **Live On-Demand Scanner**: Animated sweeping progress bar, live current-file readout, and instant **Cancel scan** support.
 - **Threat Heuristics (LOLBAS / Sigma / Known-Safe)**:
   - Real-time execution-chain and process-tree analysis with a persistent **24-hour rolling detection log**.
@@ -60,6 +62,9 @@ TaskCat supports 64-bit **Windows 10 (1809+)** and **Windows 11**.
 
 ```powershell
 hck list --sort mem -n 20
+hck av status
+hck posture
+hck heuristics
 hck ports --known
 hck sensors --json
 hck config show

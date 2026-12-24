@@ -30,7 +30,7 @@ impl Severity {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeuristicFinding {
     pub rule_id: String,
     pub category: String,
@@ -417,14 +417,12 @@ fn match_lolbas(name: &str, cmd: &str) -> Option<(&'static str, Severity, &'stat
                 ));
             }
         }
-        "bitsadmin.exe" => {
-            if cmd.contains("/transfer") {
-                return Some((
-                    "LOLBAS-BITSADMIN",
-                    Severity::High,
-                    "bitsadmin.exe background file transfer detected.",
-                ));
-            }
+        "bitsadmin.exe" if cmd.contains("/transfer") => {
+            return Some((
+                "LOLBAS-BITSADMIN",
+                Severity::High,
+                "bitsadmin.exe background file transfer detected.",
+            ));
         }
         _ => {}
     }
@@ -695,35 +693,27 @@ impl HeuristicExceptions {
     }
 }
 
-const OWN_PROCESS_NAMES: &[&str] = &[
-    "housecat-taskman.exe",
-    "hck.exe",
-    "hck-service.exe",
-    "hck-updater.exe",
-    "wtm-hardware.exe",
-    "clamd.exe",
-    "clamscan.exe",
-    "freshclam.exe",
-    "pawnio_setup.exe",
-];
-
-fn is_own_path(path_lc: &str) -> bool {
-    path_lc.contains(r"\program files\housecat taskman\")
-        || path_lc.contains(r"\taskcat-update\")
-        || path_lc.contains(r"\housecattaskman-update\")
+fn is_verified_own_path(path_raw: &str) -> bool {
+    if path_raw.is_empty() {
+        return false;
+    }
+    let p = std::path::Path::new(path_raw);
+    crate::self_defense::is_trusted_own_binary(p)
+        || crate::self_defense::is_trusted_internal_data_path(p)
 }
 
-/// Returns true if `pid` itself or any ancestor in its process tree belongs to
-/// TaskCat / Housecat TaskMan (so our own startup PowerShell tasks, updater,
-/// hardware provider, and engine processes never trigger heuristic alerts).
+/// Returns true if `pid` itself or any ancestor in its process tree is a
+/// path-verified TaskCat binary (preventing impostor `Downloads\hck.exe` files
+/// from bypassing behavioral heuristics while still excluding our own helpers).
 fn is_own_process_or_descendant(
     pid: u32,
-    path_lc: &str,
+    path_raw: &str,
     by_pid: &HashMap<u32, &ProcessInfo>,
     image_paths: &HashMap<(u32, i64), String>,
 ) -> bool {
+    use wtm_sys::control::{Access, ProcessHandle};
     let own_pid = std::process::id();
-    if pid == own_pid || is_own_path(path_lc) {
+    if pid == own_pid || is_verified_own_path(path_raw) {
         return true;
     }
     let mut cur = pid;
@@ -739,12 +729,13 @@ fn is_own_process_or_descendant(
         if cur == own_pid {
             return true;
         }
-        let name_lc = p.name.to_ascii_lowercase();
-        if OWN_PROCESS_NAMES.contains(&name_lc.as_str()) {
-            return true;
-        }
-        if let Some(img) = image_paths.get(&(p.pid, p.create_time))
-            && is_own_path(&img.to_ascii_lowercase())
+        if let Some(img) = image_paths.get(&(p.pid, p.create_time)) {
+            if is_verified_own_path(img) {
+                return true;
+            }
+        } else if let Ok(h) = ProcessHandle::open(p.pid, Access::QUERY)
+            && let Ok(img) = h.image_path()
+            && is_verified_own_path(&img)
         {
             return true;
         }

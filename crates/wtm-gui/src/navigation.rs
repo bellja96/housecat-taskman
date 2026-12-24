@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui};
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub enum Icon {
     Search,
     Cpu,

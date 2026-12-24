@@ -28,6 +28,7 @@ pub struct Draft {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 enum Reason {
     FirstRun,
     Updated,

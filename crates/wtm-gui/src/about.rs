@@ -4,7 +4,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 
 const ACCENT: Color32 = Color32::from_rgb(222, 120, 60);
 
-const HIGHLIGHTS: [(&str, &str); 6] = [
+const HIGHLIGHTS: [(&str, &str); 8] = [
     (
         "Never stuck at 100% CPU",
         "A background governor eases off the heaviest apps step by step — priority, \
@@ -14,6 +14,16 @@ const HIGHLIGHTS: [(&str, &str); 6] = [
         "Budgets per app",
         "Two cores for node.exe, 8 GB for every browser window: limits follow an app and \
          everything it starts, enforced by Windows job objects.",
+    ),
+    (
+        "24/7 LocalSystem Security Center",
+        "Real-Time File Shield, ETW sub-millisecond Execution Blocker, YARA condition scanner, \
+         PID-verified resident AV engine, and two-way Firewall keep protecting your PC even when closed.",
+    ),
+    (
+        "AES-256-GCM Quarantine & Self-Defense",
+        "Threats are encrypted at rest with Windows CNG AES-256-GCM and DPAPI-sealed keys, \
+         guarded by hardened process/service DACLs and the mutual HousecatWatchdog service.",
     ),
     (
         "The app you use stays fast",

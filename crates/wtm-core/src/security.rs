@@ -269,11 +269,7 @@ pub fn audit_posture() -> PostureReport {
         .iter()
         .filter(|c| c.status == PostureStatus::Pass)
         .count();
-    let score_percent = if total == 0 {
-        0
-    } else {
-        ((passed * 100) / total) as u8
-    };
+    let score_percent = (passed * 100).checked_div(total).unwrap_or(0) as u8;
     PostureReport {
         score_percent,
         passed,

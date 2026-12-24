@@ -27,7 +27,7 @@ pub const CONTROL_TOOLS: [&str; 5] = [
 ];
 
 /// The tools the built-in assistant may call: reading only, never control.
-pub const READ_ONLY_TOOLS: [&str; 14] = [
+pub const READ_ONLY_TOOLS: [&str; 18] = [
     "system_overview",
     "list_processes",
     "process_details",
@@ -42,6 +42,10 @@ pub const READ_ONLY_TOOLS: [&str; 14] = [
     "app_history",
     "drives",
     "recent_events",
+    "security_posture",
+    "av_status",
+    "heuristic_findings",
+    "threat_connections",
 ];
 
 /// Said once under a listing whose network rates were not measured.
@@ -202,6 +206,32 @@ impl Toolbox {
                 "recent_events",
                 "What Housecat TaskMan's service did recently (limits, alerts, blocks).",
                 json!({ "type": "object", "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } } }),
+            ),
+            tool(
+                "security_posture",
+                "Audits Windows 10/11 OS security posture (UEFI Secure Boot, HVCI Memory Integrity, \
+                 TPM 2.0, Windows Firewall profiles, SMBv1, RDP exposure, UAC and Windows Real-Time \
+                 Protection) and returns each check with overall score.",
+                none(),
+            ),
+            tool(
+                "av_status",
+                "Housecat Security Engine & YARA-X signature counts, resident engine verification, \
+                 Self-Defense status, quarantine vault items, and 24/7 service protection counters.",
+                none(),
+            ),
+            tool(
+                "heuristic_findings",
+                "Evaluates running processes against behavioral threat heuristics (canonical Windows \
+                 system baselines, masquerading, Office/Browser-to-shell Sigma execution chains, \
+                 LOLBAS command lines, and risky drop folders).",
+                none(),
+            ),
+            tool(
+                "threat_connections",
+                "Matches active TCP/UDP network connections and Windows DNS cache hosts against \
+                 abuse.ch Feodo Tracker botnet C2 IPs and URLhaus malicious domains.",
+                none(),
             ),
         ];
         if self.allow_control {
@@ -451,6 +481,156 @@ impl Toolbox {
                         .join("\n")),
                     Ok(other) => Err(format!("unexpected answer: {other:?}")),
                     Err(e) => Err(e.to_string()),
+                }
+            }
+            "security_posture" => {
+                let report = wtm_core::security::audit_posture();
+                let mut lines = vec![format!(
+                    "OS Security Posture: {}% ({}/{} checks passed)",
+                    report.score_percent, report.passed, report.total
+                )];
+                for c in &report.checks {
+                    lines.push(format!("- [{}] {}: {}", c.status.label(), c.name, c.detail));
+                }
+                Ok(lines.join("\n"))
+            }
+            "av_status" => {
+                let sig = wtm_core::av::current_signature_status();
+                let daemon_owner = wtm_core::av::verify_resident_daemon_owner();
+                let sd = wtm_core::self_defense::SelfDefenseState::load();
+                let (svc_main, svc_wd) = wtm_core::self_defense::service_health();
+                let q_count = wtm_core::quarantine::QuarantineVault::open_default()
+                    .map(|v| v.list().len())
+                    .unwrap_or(0);
+                let mut lines = vec![
+                    format!(
+                        "YARA-X rules loaded: {} ({} built-in, {} community)",
+                        sig.yara_rule_count, sig.yara_builtin_count, sig.yara_community_count
+                    ),
+                    format!(
+                        "Housecat Security Engine runtime present: {} ({} DB files)",
+                        sig.engine_ready,
+                        sig.engine_db_files.len()
+                    ),
+                    format!("Resident engine port 3310 verification: {daemon_owner:?}"),
+                    format!(
+                        "Self-Defense enforcing: {} (HousecatTaskMan={}, HousecatWatchdog={}, tamper_events={})",
+                        sd.is_actively_enforcing(),
+                        svc_main,
+                        svc_wd,
+                        sd.tamper_events
+                    ),
+                    format!("Quarantine Vault items: {q_count}"),
+                ];
+                if let Ok(mut client) = verified_service()
+                    && let Ok(wtm_ipc::Response::SecurityChanged { report, .. }) =
+                        client.call(&wtm_ipc::Request::SecurityIfChanged { since: 0 })
+                    && report.active_in_service
+                {
+                    lines.push(format!(
+                        "24/7 Service AV active: files_scanned={}, processes_inspected={}, threats_blocked={}, pending_holds={}",
+                        report.realtime.files_scanned,
+                        report.realtime.processes_inspected,
+                        report.realtime.threats_blocked,
+                        report.pending_holds.len()
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+            "heuristic_findings" => {
+                let snap = self.snapshot()?;
+                let mut paths = HashMap::new();
+                let mut cmds = HashMap::new();
+                for p in &snap.processes {
+                    if p.pid <= 4 {
+                        continue;
+                    }
+                    let pref = ProcessRef::from(p);
+                    if let Ok(img) = control::image_path(&pref) {
+                        paths.insert((p.pid, p.create_time), img);
+                    }
+                    if self.command_lines
+                        && let Ok(cmd) = control::command_line(&pref)
+                    {
+                        cmds.insert((p.pid, p.create_time), cmd);
+                    }
+                }
+                let findings =
+                    wtm_core::heuristics::analyze_processes(&snap.processes, &paths, &cmds);
+                if findings.is_empty() {
+                    Ok("No active behavioral heuristic findings.".into())
+                } else {
+                    Ok(findings
+                        .iter()
+                        .take(50)
+                        .map(|f| {
+                            format!(
+                                "[{}] {} — {} (PID {}) | chain: {} | {}",
+                                f.severity.label(),
+                                f.rule_id,
+                                f.name,
+                                f.pid,
+                                f.execution_chain.join(" -> "),
+                                f.explanation
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                }
+            }
+            "threat_connections" => {
+                let feed = wtm_core::threat_intel::ThreatIntelFeed::load_cached();
+                let conns = wtm_core::connections().map_err(|e| e.to_string())?;
+                let snap = self.snapshot()?;
+                let names: HashMap<u32, &str> = snap
+                    .processes
+                    .iter()
+                    .map(|p| (p.pid, p.name.as_str()))
+                    .collect();
+                let mut remote_ips = Vec::new();
+                let mut hits = Vec::new();
+                for c in &conns {
+                    if let Some(rem) = c.remote {
+                        let ip_str = rem.ip().to_string();
+                        if let Some(m) = feed.check_ip(&ip_str) {
+                            hits.push(format!(
+                                "IP MATCH [{}]: {} ({}) -> {} ({})",
+                                m.source,
+                                names.get(&c.pid).copied().unwrap_or("?"),
+                                c.pid,
+                                rem,
+                                m.category
+                            ));
+                        }
+                        remote_ips.push(ip_str);
+                    }
+                }
+                let dns = wtm_core::dns_monitor::capture_snapshot(&remote_ips);
+                for (ip, dom) in &dns.ip_to_domain {
+                    if let Some(m) = feed.check_domain(dom) {
+                        hits.push(format!(
+                            "DOMAIN MATCH [{}]: {dom} ({ip}) — {}",
+                            m.source, m.category
+                        ));
+                    }
+                }
+                for dom in &dns.domains {
+                    if let Some(m) = feed.check_domain(dom) {
+                        let line = format!("DNS CACHE MATCH [{}]: {dom} — {}", m.source, m.category);
+                        if !hits.contains(&line) {
+                            hits.push(line);
+                        }
+                    }
+                }
+                if hits.is_empty() {
+                    Ok(format!(
+                        "No malicious IP or domain matches across {} active connections (cached abuse.ch indicators: {} IPs, {} domains).",
+                        conns.len(),
+                        feed.malicious_ips.len(),
+                        feed.malicious_domains.len()
+                    ))
+                } else {
+                    Ok(hits.join("\n"))
                 }
             }
             "end_process" => {

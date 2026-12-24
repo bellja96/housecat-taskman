@@ -41,6 +41,7 @@ mod tree;
 pub mod tweaks;
 pub mod update;
 pub mod virustotal;
+pub mod yara;
 
 pub use model::{
     GpuDetail, GpuEngineUse, IoTotals, MemoryCounters, NetAdapterUsage, ProcessInfo, Snapshot,

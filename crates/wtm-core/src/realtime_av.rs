@@ -1,8 +1,9 @@
 //! Real-Time Anti-Virus Engine for Housecat Security Engine:
 //! - Real-Time File Shield (`ReadDirectoryChangesW` on Smart Protection & custom folders)
-//! - Proactive Execution Blocker (process-start suspend -> scan -> resume/terminate)
-//! - Managed resident fast-scan daemon lifecycle (with Low-Memory Mode toggle)
-//! - Automatic Quarantine Vault isolation + live alert callback for Windows notifications
+//! - Proactive Execution Blocker (real-time ETW `Microsoft-Windows-Kernel-Process`
+//!   + `StartWatcher` reconciliation -> suspend -> scan -> resume/terminate)
+//! - PID-verified resident fast-scan daemon lifecycle (with Low-Memory Mode toggle)
+//! - Automatic AES-256-GCM Quarantine Vault isolation + live alert callback
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -12,24 +13,27 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use wtm_sys::control::{Access, ProcessHandle};
 use wtm_sys::fs_watch::{DirWatcher, FsEvent, has_mark_of_the_web};
-use wtm_sys::modules::{Signature, signature};
+use wtm_sys::proctrace::ProcessStartTracer;
 
 use crate::av::{
-    self, AvDetection, DaemonStatus, SimpleYaraRule, daemon_ping, load_yara_rules,
-    scan_file_via_daemon, scan_single_file_yara, start_resident_daemon, stop_resident_daemon,
+    self, AvDetection, DaemonStatus, ListenerVerification, SimpleYaraRule, daemon_ping,
+    is_trusted_microsoft_signed, load_yara_rules, scan_file_via_daemon, scan_single_file_yara,
+    start_resident_daemon, stop_resident_daemon, verify_resident_daemon_owner,
 };
-use crate::quarantine::{Exclusions, QuarantineVault, default_vault_dir};
+use crate::quarantine::{Exclusions, QuarantineVault};
 use crate::sampler::StartWatcher;
 use crate::security::SecuritySettings;
+use crate::self_defense::{is_trusted_internal_data_path, is_trusted_own_binary};
 use crate::virustotal::file_sha256_hex;
 
 const MAX_RECENT_EVENTS: usize = 100;
 const MAX_CLEAN_CACHE: usize = 4096;
 const MAX_SCAN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeConfig {
     pub file_shield: bool,
     pub execution_blocker: bool,
@@ -38,6 +42,20 @@ pub struct RealtimeConfig {
     pub engine_enabled: bool,
     pub low_memory_mode: bool,
     pub extra_watched_paths: Vec<String>,
+}
+
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self {
+            file_shield: true,
+            execution_blocker: true,
+            auto_quarantine: true,
+            yara_enabled: true,
+            engine_enabled: true,
+            low_memory_mode: false,
+            extra_watched_paths: Vec::new(),
+        }
+    }
 }
 
 impl From<&SecuritySettings> for RealtimeConfig {
@@ -54,7 +72,7 @@ impl From<&SecuritySettings> for RealtimeConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtectionEvent {
     pub detected_at_unix: u64,
     pub kind: String,
@@ -66,7 +84,7 @@ pub struct ProtectionEvent {
     pub motw: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastScanned {
     pub name: String,
     pub path: String,
@@ -74,7 +92,7 @@ pub struct LastScanned {
     pub unix_secs: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeStats {
     pub file_shield_active: bool,
     pub execution_blocker_active: bool,
@@ -88,14 +106,23 @@ pub struct RealtimeStats {
     pub last_scanned_process: Option<LastScanned>,
 }
 
-/// Returns the default Smart Protection watched directories for the current user.
+/// Returns the default Smart Protection watched directories, including active
+/// user profiles under `C:\Users\*` when running as `LocalSystem` in `wtm-service`.
 pub fn default_watched_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(&profile);
-        candidates.push(p.join("Downloads"));
-        candidates.push(p.join("Desktop"));
-        candidates.push(p.join("Documents"));
+        push_profile_dirs(&PathBuf::from(profile), &mut candidates);
+    }
+    // When running inside `wtm-service` as `LocalSystem`, `USERPROFILE` points
+    // to `systemprofile`, so also enumerate real interactive user folders under `C:\Users`.
+    if let Ok(entries) = fs::read_dir(r"C:\Users") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if p.is_dir() && !matches!(name.as_str(), "all users" | "default" | "default user") {
+                push_profile_dirs(&p, &mut candidates);
+            }
+        }
     }
     if let Ok(temp) = std::env::var("TEMP") {
         candidates.push(PathBuf::from(temp));
@@ -128,6 +155,15 @@ pub fn default_watched_paths() -> Vec<PathBuf> {
     out
 }
 
+fn push_profile_dirs(profile: &Path, out: &mut Vec<PathBuf>) {
+    out.push(profile.join("Downloads"));
+    out.push(profile.join("Desktop"));
+    out.push(profile.join("Documents"));
+    out.push(profile.join(r"AppData\Local\Temp"));
+    out.push(profile.join(r"AppData\Local\Programs"));
+    out.push(profile.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"));
+}
+
 fn effective_watched_paths(extra: &[String]) -> Vec<PathBuf> {
     let mut paths = default_watched_paths();
     let mut seen: HashSet<String> = paths
@@ -146,24 +182,6 @@ fn effective_watched_paths(extra: &[String]) -> Vec<PathBuf> {
     paths
 }
 
-fn is_internal_housecat_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if let Some(q) = default_vault_dir()
-        && lower.starts_with(&q.to_string_lossy().to_ascii_lowercase())
-    {
-        return true;
-    }
-    if let Some(s) = av::signatures_dir()
-        && lower.starts_with(&s.to_string_lossy().to_ascii_lowercase())
-    {
-        return true;
-    }
-    lower.contains("\\housecattaskman\\quarantine\\")
-        || lower.contains("\\housecattaskman\\signatures\\")
-        || lower.contains("\\program files\\housecat taskman\\")
-        || lower.contains("\\taskcat-update\\")
-}
-
 fn is_temp_download_in_progress(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -171,24 +189,6 @@ fn is_temp_download_in_progress(path: &Path) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "crdownload" | "part" | "opdownload" | "tmp" | "download"
-    )
-}
-
-fn is_own_engine_exe(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "housecat-taskman.exe"
-            | "hck.exe"
-            | "hck-service.exe"
-            | "hck-updater.exe"
-            | "clamd.exe"
-            | "clamscan.exe"
-            | "freshclam.exe"
-            | "wtm-hardware.exe"
-            | "pawnio_setup.exe"
     )
 }
 
@@ -248,7 +248,7 @@ impl SharedState {
     }
 
     fn scan_file_now(&self, path: &Path, cfg: &RealtimeConfig) -> Option<AvDetection> {
-        // 1. Instant local threat-hash blocklist
+        // 1. Instant local threat-hash blocklist & hash exclusion check
         if let Ok(hash) = file_sha256_hex(path) {
             if let Ok(ex) = self.exclusions.lock()
                 && ex.is_excluded(path, Some(&hash))
@@ -268,22 +268,18 @@ impl SharedState {
         }
 
         // 2. Fast in-memory YARA-X scan (< 2 ms)
-        // Safety guard: never trigger a YARA-X string-pattern block on a validly
-        // Authenticode-signed executable (e.g. Chrome, Edge, system/vendor apps);
-        // signed binaries are still scanned by the full Housecat Security Engine DB.
-        let is_signed_binary = matches!(
-            signature(&path.to_string_lossy()),
-            Signature::Signed { .. }
-        );
+        // Tightened trust guard: only fast-skip YARA on verified Microsoft /
+        // Windows OS catalog-signed binaries (third-party signed binaries are
+        // still scanned by YARA-X!).
         if cfg.yara_enabled
-            && !is_signed_binary
+            && !is_trusted_microsoft_signed(path)
             && let Ok(rules) = self.yara_rules.lock()
             && let Some(hit) = scan_single_file_yara(path, &rules)
         {
             return Some(hit);
         }
 
-        // 3. Resident Housecat Security Engine fast-scan daemon (5-15 ms)
+        // 3. PID-verified resident Housecat Security Engine fast-scan daemon (5-15 ms)
         if cfg.engine_enabled && !cfg.low_memory_mode {
             let daemon_running = self
                 .daemon_status
@@ -351,7 +347,7 @@ impl RealtimeAvEngine {
             }
         }
 
-        // 3. Proactive Execution Blocker
+        // 3. Proactive Execution Blocker (ETW + StartWatcher reconciliation)
         {
             let s = Arc::clone(&shared);
             if let Ok(h) = thread::Builder::new()
@@ -371,6 +367,14 @@ impl RealtimeAvEngine {
         }
     }
 
+    pub fn config(&self) -> RealtimeConfig {
+        self.shared
+            .config
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
     pub fn reload_rules(&self) {
         let rules = load_yara_rules();
         if let Ok(mut r) = self.shared.yara_rules.lock() {
@@ -387,20 +391,7 @@ impl RealtimeAvEngine {
     }
 
     pub fn stats(&self) -> RealtimeStats {
-        let cfg = self
-            .shared
-            .config
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or(RealtimeConfig {
-                file_shield: false,
-                execution_blocker: false,
-                auto_quarantine: true,
-                yara_enabled: true,
-                engine_enabled: true,
-                low_memory_mode: false,
-                extra_watched_paths: Vec::new(),
-            });
+        let cfg = self.config();
         let daemon_status = self
             .shared
             .daemon_status
@@ -419,7 +410,6 @@ impl RealtimeAvEngine {
             .lock()
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
-
         let last_scanned_file = self
             .shared
             .last_scanned_file
@@ -462,8 +452,9 @@ fn daemon_supervisor_loop(shared: Arc<SharedState>) {
     while !shared.stop.load(Ordering::Relaxed) {
         let cfg = shared.config.lock().map(|c| c.clone()).ok();
         if let Some(cfg) = cfg {
-            let want_daemon =
-                cfg.engine_enabled && !cfg.low_memory_mode && (cfg.file_shield || cfg.execution_blocker);
+            let want_daemon = cfg.engine_enabled
+                && !cfg.low_memory_mode
+                && (cfg.file_shield || cfg.execution_blocker);
             let status = if cfg.low_memory_mode {
                 if daemon_ping() {
                     stop_resident_daemon();
@@ -474,16 +465,16 @@ fn daemon_supervisor_loop(shared: Arc<SharedState>) {
                     stop_resident_daemon();
                 }
                 DaemonStatus::Stopped
-            } else if daemon_ping() {
-                DaemonStatus::Running
-            } else if last_launch.elapsed() >= Duration::from_secs(20) {
-                last_launch = Instant::now();
-                match start_resident_daemon() {
-                    Ok(st) => st,
-                    Err(_) => DaemonStatus::Stopped,
-                }
             } else {
-                DaemonStatus::Starting
+                match verify_resident_daemon_owner() {
+                    ListenerVerification::Impostor(_) => DaemonStatus::ImpostorBlocked,
+                    ListenerVerification::Verified(_) if daemon_ping() => DaemonStatus::Running,
+                    _ if last_launch.elapsed() >= Duration::from_secs(20) => {
+                        last_launch = Instant::now();
+                        start_resident_daemon().unwrap_or(DaemonStatus::Stopped)
+                    }
+                    _ => DaemonStatus::Starting,
+                }
             };
             if let Ok(mut st) = shared.daemon_status.lock() {
                 *st = status;
@@ -534,15 +525,14 @@ fn file_shield_loop(shared: Arc<SharedState>) {
             }
         }
 
-        // Drain incoming file system events into a short debounce map so rapid
-        // multi-chunk writes are scanned once writing settles.
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(ev) => {
-                if !is_internal_housecat_path(&ev.path) && !is_temp_download_in_progress(&ev.path) {
+                if !is_trusted_internal_data_path(&ev.path) && !is_temp_download_in_progress(&ev.path)
+                {
                     pending.insert(ev.path, Instant::now());
                 }
                 while let Ok(ev2) = rx.try_recv() {
-                    if !is_internal_housecat_path(&ev2.path)
+                    if !is_trusted_internal_data_path(&ev2.path)
                         && !is_temp_download_in_progress(&ev2.path)
                     {
                         pending.insert(ev2.path, Instant::now());
@@ -575,7 +565,7 @@ fn file_shield_loop(shared: Arc<SharedState>) {
 }
 
 fn inspect_disk_file(shared: &SharedState, path: &Path, cfg: &RealtimeConfig) {
-    if is_internal_housecat_path(path) || is_own_engine_exe(path) {
+    if is_trusted_internal_data_path(path) || is_trusted_own_binary(path) {
         return;
     }
     if let Ok(ex) = shared.exclusions.lock()
@@ -606,9 +596,7 @@ fn inspect_disk_file(shared: &SharedState, path: &Path, cfg: &RealtimeConfig) {
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_owned();
-    let now_s = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now_s = now_unix();
 
     if let Some(hit) = shared.scan_file_now(path, cfg) {
         if let Ok(mut g) = shared.last_scanned_file.lock() {
@@ -626,9 +614,9 @@ fn inspect_disk_file(shared: &SharedState, path: &Path, cfg: &RealtimeConfig) {
             th.insert(sha256.clone(), hit.rule.clone());
         }
         let action = if cfg.auto_quarantine {
-            match QuarantineVault::open_default().and_then(|v| {
-                v.quarantine_file(path, &hit.rule, &hit.engine, "Quarantined")
-            }) {
+            match QuarantineVault::open_default()
+                .and_then(|v| v.quarantine_file(path, &hit.rule, &hit.engine, "Quarantined"))
+            {
                 Ok(_) => "Quarantined".to_owned(),
                 Err(e) => format!("Quarantine failed: {e}"),
             }
@@ -637,7 +625,7 @@ fn inspect_disk_file(shared: &SharedState, path: &Path, cfg: &RealtimeConfig) {
         };
         shared.threats_blocked.fetch_add(1, Ordering::Relaxed);
         shared.record_event(ProtectionEvent {
-            detected_at_unix: now_unix(),
+            detected_at_unix: now_s,
             kind: if motw {
                 "Malicious Download Blocked".into()
             } else {
@@ -668,170 +656,250 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
     // Warm up baseline with already-running processes so we only inspect new launches.
     let _ = watcher.poll();
     let own_pid = std::process::id();
-    let mut trusted_windows_bins: HashSet<String> = HashSet::new();
+    let mut trusted_windows_bins: HashMap<String, FileFingerprint> = HashMap::new();
+    let mut inspected_instances: HashSet<(u32, i64)> = HashSet::new();
+
+    // Real-time sub-millisecond ETW subscription when running elevated / as LocalSystem.
+    let (etw_tx, etw_rx) = mpsc::sync_channel::<u32>(512);
+    let _etw_tracer = ProcessStartTracer::start(etw_tx).ok();
+    let wait_interval = if _etw_tracer.is_some() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(45)
+    };
 
     while !shared.stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(60));
+        let mut fast_etw_pids = Vec::new();
+        match etw_rx.recv_timeout(wait_interval) {
+            Ok(pid) => {
+                if pid > 4 {
+                    fast_etw_pids.push(pid);
+                }
+                while let Ok(more) = etw_rx.try_recv() {
+                    if more > 4 {
+                        fast_etw_pids.push(more);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(Duration::from_millis(45));
+            }
+        }
+
         let cfg = match shared.config.lock() {
             Ok(c) => c.clone(),
             Err(_) => break,
         };
         if !cfg.execution_blocker {
-            // Keep baseline fresh while paused so re-enabling doesn't scan old processes.
             let _ = watcher.poll();
             continue;
         }
-        let Ok(started) = watcher.poll() else {
-            continue;
-        };
-        for proc_info in started {
-            let pid = proc_info.pid;
-            if pid <= 4 || pid == own_pid {
-                continue;
-            }
-            let image_path = if let Ok(p) = ProcessHandle::open(pid, Access::QUERY)
-                && let Ok(img) = p.image_path()
-                && !img.is_empty()
-            {
-                PathBuf::from(img)
-            } else {
-                continue;
-            };
-            if is_own_engine_exe(&image_path) || is_internal_housecat_path(&image_path) {
-                continue;
-            }
-            // Hard-whitelist any child process (e.g. PowerShell / msiexec) spawned by our own executables.
-            if proc_info.parent_pid == own_pid {
-                continue;
-            }
-            if proc_info.parent_pid > 4
-                && let Ok(parent_h) = ProcessHandle::open(proc_info.parent_pid, Access::QUERY)
-                && let Ok(parent_img) = parent_h.image_path()
-            {
-                let parent_path = PathBuf::from(&parent_img);
-                if is_own_engine_exe(&parent_path) || is_internal_housecat_path(&parent_path) {
-                    continue;
-                }
-            }
-            if let Ok(ex) = shared.exclusions.lock()
-                && ex.is_excluded(&image_path, None)
-            {
-                continue;
-            }
 
-            let lower = image_path.to_string_lossy().to_ascii_lowercase();
-            // Fast-path skip Microsoft-signed Windows system executables (< 0.1 ms).
-            if trusted_windows_bins.contains(&lower) {
-                continue;
-            }
-            if (lower.starts_with(r"c:\windows\system32\")
-                || lower.starts_with(r"c:\windows\syswow64\"))
-                && matches!(signature(&image_path.to_string_lossy()), Signature::Signed { .. })
-            {
-                trusted_windows_bins.insert(lower);
-                continue;
-            }
+        if inspected_instances.len() > 8192 {
+            inspected_instances.clear();
+        }
 
-            let Ok(meta) = fs::metadata(&image_path) else {
-                continue;
-            };
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            let fp = (meta.len(), mtime);
-            if shared.is_cached_clean(&image_path, fp) {
-                continue;
-            }
-
-            shared.processes_inspected.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut g) = shared.last_scanned_process.lock() {
-                let pname = image_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("process")
-                    .to_owned();
-                let now_s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                *g = Some(LastScanned {
-                    name: format!("{pname} (PID {pid})"),
-                    path: image_path.display().to_string(),
-                    verdict: "Clean".into(),
-                    unix_secs: now_s,
-                });
-            }
-
-            // Suspend-Scan-Resume/Terminate
-            let handle = ProcessHandle::open(
+        // 1. Immediate sub-millisecond inspection for PIDs delivered by ETW before
+        // even paying for a full system process snapshot!
+        for pid in fast_etw_pids {
+            inspect_newly_started_pid(
+                &shared,
+                &cfg,
                 pid,
-                Access::SUSPEND_RESUME | Access::TERMINATE | Access::QUERY,
-            )
-            .ok();
-            let is_critical = handle
-                .as_ref()
-                .and_then(|p| p.is_critical().ok())
-                .unwrap_or(false);
-            if is_critical {
-                continue;
-            }
-            let suspended = handle.as_ref().is_some_and(|p| p.suspend().is_ok());
+                None,
+                own_pid,
+                &mut trusted_windows_bins,
+                &mut inspected_instances,
+            );
+        }
 
-            let hit = shared.scan_file_now(&image_path, &cfg);
-            if let Some(det) = hit {
-                let terminated = handle.as_ref().is_some_and(|p| p.terminate(1).is_ok());
-                drop(handle);
-                // Give Windows a moment to release the executable image lock before quarantining.
-                thread::sleep(Duration::from_millis(80));
-
-                let sha256 = file_sha256_hex(&image_path).unwrap_or_default();
-                if !sha256.is_empty()
-                    && let Ok(mut th) = shared.threat_hashes.lock()
-                {
-                    th.insert(sha256.clone(), det.rule.clone());
-                }
-                let action = if cfg.auto_quarantine {
-                    match QuarantineVault::open_default().and_then(|v| {
-                        v.quarantine_file(
-                            &image_path,
-                            &det.rule,
-                            &det.engine,
-                            if terminated {
-                                "Terminated & Quarantined"
-                            } else {
-                                "Quarantined"
-                            },
-                        )
-                    }) {
-                        Ok(_) if terminated => "Terminated & Quarantined".to_owned(),
-                        Ok(_) => "Quarantined".to_owned(),
-                        Err(e) if terminated => format!("Terminated (quarantine error: {e})"),
-                        Err(e) => format!("Detection logged (error: {e})"),
-                    }
-                } else if terminated {
-                    "Terminated (Auto-Quarantine Off)".to_owned()
-                } else {
-                    "Detected".to_owned()
-                };
-
-                shared.threats_blocked.fetch_add(1, Ordering::Relaxed);
-                shared.record_event(ProtectionEvent {
-                    detected_at_unix: now_unix(),
-                    kind: "Malicious Execution Blocked".into(),
-                    threat_name: det.rule,
-                    engine: det.engine,
-                    path: image_path.to_string_lossy().into_owned(),
-                    action,
-                    sha256,
-                    motw: has_mark_of_the_web(&image_path),
-                });
-            } else {
-                if suspended && let Some(ref p) = handle {
-                    let _ = p.resume();
-                }
-                shared.mark_cached_clean(&image_path, fp);
+        // 2. Reconcile with StartWatcher so nothing is ever missed.
+        if let Ok(started) = watcher.poll() {
+            for proc_info in started {
+                inspect_newly_started_pid(
+                    &shared,
+                    &cfg,
+                    proc_info.pid,
+                    Some(proc_info.parent_pid),
+                    own_pid,
+                    &mut trusted_windows_bins,
+                    &mut inspected_instances,
+                );
             }
         }
+    }
+}
+
+fn inspect_newly_started_pid(
+    shared: &SharedState,
+    cfg: &RealtimeConfig,
+    pid: u32,
+    known_parent: Option<u32>,
+    own_pid: u32,
+    trusted_windows_bins: &mut HashMap<String, FileFingerprint>,
+    inspected_instances: &mut HashSet<(u32, i64)>,
+) {
+    if pid <= 4 || pid == own_pid {
+        return;
+    }
+    let Ok(query_handle) = ProcessHandle::open(pid, Access::QUERY) else {
+        return;
+    };
+    let create_time = query_handle.create_time().unwrap_or(0);
+    if create_time != 0 && !inspected_instances.insert((pid, create_time)) {
+        return;
+    }
+    let Ok(img) = query_handle.image_path() else {
+        return;
+    };
+    if img.is_empty() {
+        return;
+    }
+    let image_path = PathBuf::from(&img);
+    drop(query_handle);
+
+    // Path-anchored self-exclusion (rejects impostor `Downloads\hck.exe`!).
+    if is_trusted_own_binary(&image_path) || is_trusted_internal_data_path(&image_path) {
+        return;
+    }
+    if known_parent == Some(own_pid) {
+        return;
+    }
+    if let Some(ppid) = known_parent
+        && ppid > 4
+        && let Ok(parent_h) = ProcessHandle::open(ppid, Access::QUERY)
+        && let Ok(parent_img) = parent_h.image_path()
+    {
+        let parent_path = PathBuf::from(&parent_img);
+        if is_trusted_own_binary(&parent_path) {
+            return;
+        }
+    }
+    if let Ok(ex) = shared.exclusions.lock()
+        && ex.is_excluded(&image_path, None)
+    {
+        return;
+    }
+
+    let Ok(meta) = fs::metadata(&image_path) else {
+        return;
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let fp = (meta.len(), mtime);
+
+    let lower = image_path.to_string_lossy().to_ascii_lowercase();
+    // Fast-path skip Microsoft-signed Windows system executables, fingerprinted by (size, mtime).
+    if trusted_windows_bins.get(&lower) == Some(&fp) {
+        return;
+    }
+    if (lower.starts_with(r"c:\windows\system32\") || lower.starts_with(r"c:\windows\syswow64\"))
+        && is_trusted_microsoft_signed(&image_path)
+    {
+        if trusted_windows_bins.len() >= 2048 {
+            trusted_windows_bins.clear();
+        }
+        trusted_windows_bins.insert(lower, fp);
+        return;
+    }
+
+    if shared.is_cached_clean(&image_path, fp) {
+        return;
+    }
+
+    shared.processes_inspected.fetch_add(1, Ordering::Relaxed);
+    let pname = image_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("process")
+        .to_owned();
+    let now_s = now_unix();
+
+    // Suspend-Scan-Resume/Terminate
+    let handle = ProcessHandle::open(
+        pid,
+        Access::SUSPEND_RESUME | Access::TERMINATE | Access::QUERY,
+    )
+    .ok();
+    let is_critical = handle
+        .as_ref()
+        .and_then(|p| p.is_critical().ok())
+        .unwrap_or(false);
+    if is_critical {
+        return;
+    }
+    let suspended = handle.as_ref().is_some_and(|p| p.suspend().is_ok());
+
+    if let Some(det) = shared.scan_file_now(&image_path, cfg) {
+        if let Ok(mut g) = shared.last_scanned_process.lock() {
+            *g = Some(LastScanned {
+                name: format!("{pname} (PID {pid})"),
+                path: image_path.display().to_string(),
+                verdict: format!("Blocked: {}", det.rule),
+                unix_secs: now_s,
+            });
+        }
+        let terminated = handle.as_ref().is_some_and(|p| p.terminate(1).is_ok());
+        drop(handle);
+        thread::sleep(Duration::from_millis(80));
+
+        let sha256 = file_sha256_hex(&image_path).unwrap_or_default();
+        if !sha256.is_empty()
+            && let Ok(mut th) = shared.threat_hashes.lock()
+        {
+            th.insert(sha256.clone(), det.rule.clone());
+        }
+        let action = if cfg.auto_quarantine {
+            match QuarantineVault::open_default().and_then(|v| {
+                v.quarantine_file(
+                    &image_path,
+                    &det.rule,
+                    &det.engine,
+                    if terminated {
+                        "Terminated & Quarantined"
+                    } else {
+                        "Quarantined"
+                    },
+                )
+            }) {
+                Ok(_) if terminated => "Terminated & Quarantined".to_owned(),
+                Ok(_) => "Quarantined".to_owned(),
+                Err(e) if terminated => format!("Terminated (quarantine error: {e})"),
+                Err(e) => format!("Detection logged (error: {e})"),
+            }
+        } else if terminated {
+            "Terminated (Auto-Quarantine Off)".to_owned()
+        } else {
+            "Detected".to_owned()
+        };
+
+        shared.threats_blocked.fetch_add(1, Ordering::Relaxed);
+        shared.record_event(ProtectionEvent {
+            detected_at_unix: now_s,
+            kind: "Malicious Execution Blocked".into(),
+            threat_name: det.rule,
+            engine: det.engine,
+            path: image_path.to_string_lossy().into_owned(),
+            action,
+            sha256,
+            motw: has_mark_of_the_web(&image_path),
+        });
+    } else {
+        if suspended && let Some(ref p) = handle {
+            let _ = p.resume();
+        }
+        if let Ok(mut g) = shared.last_scanned_process.lock() {
+            *g = Some(LastScanned {
+                name: format!("{pname} (PID {pid})"),
+                path: image_path.display().to_string(),
+                verdict: "Clean".into(),
+                unix_secs: now_s,
+            });
+        }
+        shared.mark_cached_clean(&image_path, fp);
     }
 }

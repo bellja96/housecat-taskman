@@ -9,6 +9,7 @@ mod mcp;
 mod parse;
 mod ports;
 mod power;
+mod security;
 mod table;
 mod toolkit;
 mod top;
@@ -91,6 +92,31 @@ enum Command {
     Repair {
         #[command(subcommand)]
         action: toolkit::RepairCommand,
+    },
+    /// Anti-Virus scanner, YARA-X & Housecat Security Engine status, and signature updates
+    Av {
+        #[command(subcommand)]
+        action: security::AvCommand,
+    },
+    /// Audit Windows 10/11 OS security posture (Secure Boot, HVCI, TPM, Firewall, SMBv1, UAC)
+    Posture {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the authenticated AES-256-GCM Quarantine Vault
+    Quarantine {
+        #[command(subcommand)]
+        action: security::QuarantineCommand,
+    },
+    /// Evaluate running processes against behavioral threat heuristics (LOLBAS / Sigma / Baselines)
+    Heuristics {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or control TaskCat Anti-Tamper Self-Defense & mutual watchdog services
+    SelfDefense {
+        #[command(subcommand)]
+        action: security::SelfDefenseCommand,
     },
     /// Print a one-shot process listing
     List {
@@ -510,6 +536,11 @@ fn main() -> anyhow::Result<ExitCode> {
         Command::Risk { action } => Ok(toolkit::run_risk(action)),
         Command::Tweaks { action } => Ok(toolkit::run_tweaks(action)),
         Command::Repair { action } => Ok(toolkit::run_repair(action)),
+        Command::Av { action } => Ok(security::run_av(action)),
+        Command::Posture { json } => Ok(security::run_posture(json)),
+        Command::Quarantine { action } => Ok(security::run_quarantine(action)),
+        Command::Heuristics { json } => Ok(security::run_heuristics(json)),
+        Command::SelfDefense { action } => Ok(security::run_self_defense(action)),
         Command::Sensors { json } => {
             let mut reader = wtm_core::hardware::HardwareReader::new(false);
             let report = reader.sample().map_err(anyhow::Error::msg)?;

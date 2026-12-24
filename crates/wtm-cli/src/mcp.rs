@@ -150,10 +150,12 @@ fn prompt(params: &Value) -> Result<Value, (i64, String)> {
              disk, app_history and startup_items to find what slows this PC down. Give the most \
              useful steps first, and say what each would cost."
             .to_owned(),
-        "security_review" => "Look for anything suspicious on this PC: use list_processes, then \
-             process_report on unfamiliar processes. Warning signs: unsigned executables in user \
-             or temp folders, names imitating Windows processes, odd parent processes, \
-             unexpected listening ports, unknown startup_items. Say how sure you are about each."
+        "security_review" => "Look for anything suspicious on this PC: start with \
+             security_posture, av_status, heuristic_findings, and threat_connections, then use \
+             list_processes and process_report on unfamiliar processes. Warning signs: unsigned \
+             executables in user or temp folders, names imitating Windows processes, odd parent \
+             processes, unexpected listening ports, unknown startup_items, or abuse.ch C2 hits. \
+             Say how sure you are about each."
             .to_owned(),
         _ => return Err((-32602, format!("unknown prompt: {name}"))),
     };

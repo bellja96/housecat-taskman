@@ -1,9 +1,15 @@
-//! Branded, borderless updater for TaskCat (`hck-updater.exe`).
+//! Branded, borderless elevated updater for TaskCat (`hck-updater.exe`).
 //!
-//! Runs elevated, verifies the downloaded MSI's SHA-256, installs silently with
-//! `msiexec.exe /qn /norestart` (no visible MSI wizard), verifies that the
-//! `HousecatTaskMan` governor service is running, launches TaskCat, cleans up
-//! the downloaded installer, and closes cleanly.
+//! Security guarantees (v3.0):
+//! - Requires a mandatory 64-hex-character `--sha256` digest (never optional).
+//! - Holds a write-denying file lock (`FILE_SHARE_READ` only) on the `.msi`
+//!   across SHA-256 verification, Authenticode `publisher_policy` verification,
+//!   and `msiexec.exe /qn /norestart` execution, eliminating TOCTOU races.
+//! - Resolves the post-update executable strictly from the verified MSI
+//!   `InstallDir` (`HKLM\Software\HousecatTaskMan\InstallDir`) rather than
+//!   trusting arbitrary `--relaunch` command-line paths, and launches TaskCat
+//!   de-elevated through the desktop Explorer shell unless administrator
+//!   startup is enabled.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -12,8 +18,9 @@
 #[path = "../../wtm-gui/src/logo.rs"]
 mod logo;
 
+use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +32,7 @@ use wtm_core::{ServiceState, list_services, start_service};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BG_SURFACE: Color32 = Color32::from_rgb(20, 23, 31);
 const BG_BORDER: Color32 = Color32::from_rgb(46, 52, 68);
-const ACCENT: Color32 = Color32::from_rgb(79, 140, 255);
+const ACCENT: Color32 = Color32::from_rgb(249, 115, 22);
 const GOOD: Color32 = Color32::from_rgb(76, 195, 138);
 const BAD: Color32 = Color32::from_rgb(239, 98, 98);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 241, 247);
@@ -37,13 +44,13 @@ struct Args {
     /// Path to the downloaded `.msi` installer.
     #[arg(long)]
     msi: PathBuf,
-    /// Expected lowercase hex SHA-256 of the `.msi`.
-    #[arg(long, default_value = "")]
+    /// Mandatory expected 64-hex-character SHA-256 of the `.msi`.
+    #[arg(long)]
     sha256: String,
-    /// Path to `housecat-taskman.exe` to relaunch once services are verified.
+    /// Installed `housecat-taskman.exe` path (validated against verified `InstallDir`).
     #[arg(long)]
     relaunch: PathBuf,
-    /// Target version label (e.g. `1.0.0`).
+    /// Target version label (e.g. `3.0.0`).
     #[arg(long, default_value = "")]
     version: String,
 }
@@ -61,7 +68,7 @@ impl Default for ProgressState {
     fn default() -> Self {
         Self {
             stage: "Preparing update…".into(),
-            detail: "Verifying installer package integrity".into(),
+            detail: "Verifying installer package integrity & publisher".into(),
             progress: 0.05,
             done: false,
             error: None,
@@ -133,11 +140,7 @@ impl eframe::App for UpdaterApp {
             }
         }
         let ctx = ui.ctx().clone();
-        let snap = self
-            .state
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+        let snap = self.state.lock().map(|s| s.clone()).unwrap_or_default();
 
         if snap.done {
             let started = *self.done_at.get_or_insert_with(Instant::now);
@@ -154,7 +157,6 @@ impl eframe::App for UpdaterApp {
             .inner_margin(egui::Margin::same(22));
 
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            // Allow dragging the borderless window smoothly from its top area.
             let drag = ui.interact(
                 ui.max_rect(),
                 egui::Id::unique("updater-drag"),
@@ -201,7 +203,6 @@ impl eframe::App for UpdaterApp {
 
             ui.add_space(18.0);
 
-            // Smooth animated progress bar with sweeping highlight
             let bar_color = if snap.error.is_some() {
                 BAD
             } else if snap.done {
@@ -293,54 +294,101 @@ fn set_error(state: &Arc<Mutex<ProgressState>>, ctx: &egui::Context, err: String
     ctx.request_repaint();
 }
 
-fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::Context) {
-    // Pause Self-Defense & unlock both service DACLs while the updater is active
-    // so Windows Installer can cleanly upgrade both services without contention.
-    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
+/// Resolves the authoritative installed `housecat-taskman.exe` binary inside
+/// the verified MSI `InstallDir` (`HKLM\Software\HousecatTaskMan\InstallDir`).
+/// Never trusts arbitrary paths outside `InstallDir`.
+fn verified_installed_gui_exe(requested_relaunch: &Path) -> Option<PathBuf> {
+    if let Some(install_dir) = wtm_core::self_defense::verified_install_dir() {
+        let canonical_gui = install_dir.join("housecat-taskman.exe");
+        if canonical_gui.is_file() {
+            return Some(canonical_gui);
+        }
+    }
+    // Accept `requested_relaunch` only if it is `housecat-taskman.exe` inside an
+    // admin/SYSTEM-controlled folder.
+    let is_gui_name = requested_relaunch
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("housecat-taskman.exe"));
+    if is_gui_name
+        && requested_relaunch.is_file()
+        && wtm_sys::security::only_admins_control(requested_relaunch).unwrap_or(false)
+    {
+        return Some(requested_relaunch.to_path_buf());
+    }
+    None
+}
 
-    // 1. Verify MSI SHA-256
+fn parse_expected_sha256(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    wtm_core::update::parse_sha256(trimmed).ok_or_else(|| {
+        "Missing or invalid 64-character SHA-256 checksum; update aborted.".to_owned()
+    })
+}
+
+fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::Context) {
+    // 1. Validate mandatory SHA-256 argument up front before touching Self-Defense.
+    let expected_sha = match parse_expected_sha256(&args.sha256) {
+        Ok(digest) => digest,
+        Err(msg) => {
+            set_error(&state, &ctx, msg);
+            return;
+        }
+    };
+
+    // 2. Open the MSI with `FILE_SHARE_READ` ONLY (denying concurrent writes & deletes)
+    // and keep `msi_lock` open through SHA-256 verification, publisher verification,
+    // AND the entire `msiexec.exe` run so no local process can swap the file (TOCTOU).
     set_state(
         &state,
         &ctx,
         "Verifying installer…",
-        "Checking SHA-256 package integrity",
+        "Locking package and checking SHA-256 & publisher signature",
         0.10,
     );
-    let bytes = match std::fs::read(&args.msi) {
-        Ok(b) => b,
+    let mut msi_lock = match wtm_sys::crypto::open_read_locked(&args.msi) {
+        Ok(f) => f,
         Err(e) => {
-            wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
-            set_error(&state, &ctx, format!("Cannot read installer: {e}"));
+            set_error(&state, &ctx, format!("Cannot lock installer for verification: {e}"));
             return;
         }
     };
-    if !args.sha256.is_empty() {
-        match wtm_sys::http::sha256(&bytes) {
-            Ok(actual) => {
-                let mut hex = String::with_capacity(64);
-                for b in actual {
-                    use std::fmt::Write;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                if !hex.eq_ignore_ascii_case(args.sha256.trim()) {
-                    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
-                    set_error(
-                        &state,
-                        &ctx,
-                        "Installer checksum mismatch; update aborted.".into(),
-                    );
-                    return;
-                }
-            }
-            Err(e) => {
-                wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
-                set_error(&state, &ctx, format!("Checksum verification failed: {e}"));
-                return;
-            }
+    let mut bytes = Vec::new();
+    if let Err(e) = msi_lock.read_to_end(&mut bytes) {
+        set_error(&state, &ctx, format!("Cannot read installer: {e}"));
+        return;
+    }
+    match wtm_sys::http::sha256(&bytes) {
+        Ok(actual) if actual == expected_sha => {}
+        Ok(_) => {
+            set_error(
+                &state,
+                &ctx,
+                "Installer checksum mismatch; update aborted.".into(),
+            );
+            return;
+        }
+        Err(e) => {
+            set_error(&state, &ctx, format!("Checksum verification failed: {e}"));
+            return;
+        }
+    }
+    drop(bytes); // Free buffer while keeping `msi_lock` file handle held!
+
+    // 3. Re-verify Authenticode `publisher_policy` against the currently installed GUI binary.
+    if let Some(installed_gui) = verified_installed_gui_exe(&args.relaunch) {
+        let cur_pub = wtm_core::update::publisher(&installed_gui);
+        let upd_pub = wtm_core::update::publisher(&args.msi);
+        if let Err(policy_err) = wtm_core::update::publisher_policy(&cur_pub, &upd_pub) {
+            set_error(&state, &ctx, policy_err);
+            return;
         }
     }
 
-    // 2. Give the previous TaskCat GUI a brief moment to close cleanly
+    // Pause Self-Defense & unlock both service DACLs only AFTER the locked MSI is verified.
+    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
+
+    // 4. Give the previous TaskCat GUI a brief moment to close cleanly
     set_state(
         &state,
         &ctx,
@@ -350,7 +398,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     );
     std::thread::sleep(Duration::from_millis(600));
 
-    // 3. Run msiexec silently (/qn /norestart) so no MSI wizard appears
+    // 5. Run msiexec silently (/qn /norestart) while `msi_lock` prevents concurrent writes
     let msiexec = wtm_sys::shell::system_directory()
         .map(|d| d.join("msiexec.exe"))
         .unwrap_or_else(|_| PathBuf::from("msiexec.exe"));
@@ -363,6 +411,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     {
         Ok(c) => c,
         Err(e) => {
+            wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
             set_error(&state, &ctx, format!("Could not start Windows Installer: {e}"));
             return;
         }
@@ -373,8 +422,8 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code().unwrap_or(-1);
-                // 0 = success, 3010 = success (reboot recommended)
                 if code != 0 && code != 3010 {
+                    wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
                     set_error(
                         &state,
                         &ctx,
@@ -385,7 +434,6 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
                 break;
             }
             Ok(None) => {
-                // Smoothly advance from 24% -> 78% while msiexec runs
                 let elapsed = install_start.elapsed().as_secs_f32();
                 let p = 0.24 + (0.54 * (1.0 - (-elapsed / 14.0).exp()));
                 set_state(
@@ -398,13 +446,17 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
                 std::thread::sleep(Duration::from_millis(80));
             }
             Err(e) => {
+                wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
                 set_error(&state, &ctx, format!("Installer wait error: {e}"));
                 return;
             }
         }
     }
 
-    // 4. Verify BOTH HousecatTaskMan and HousecatWatchdog services are operational
+    // Release the read lock now that msiexec has completed so we can delete the MSI.
+    drop(msi_lock);
+
+    // 6. Verify BOTH HousecatTaskMan and HousecatWatchdog services are operational
     set_state(
         &state,
         &ctx,
@@ -447,7 +499,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     // Re-engage Self-Defense once services are verified & operational
     wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(false);
 
-    // 5. Relaunch TaskCat and clean up the downloaded MSI
+    // 7. Clean up the downloaded MSI and relaunch ONLY the verified installed GUI
     set_state(
         &state,
         &ctx,
@@ -460,8 +512,13 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
         0.95,
     );
     let _ = std::fs::remove_file(&args.msi);
-    if args.relaunch.is_file() {
-        let _ = Command::new(&args.relaunch).spawn();
+
+    if let Some(verified_gui) = verified_installed_gui_exe(&args.relaunch) {
+        let want_admin = wtm_core::gui_startup::settings().administrator;
+        let gui_str = verified_gui.to_string_lossy();
+        if want_admin || wtm_sys::shell::launch_as_desktop_user(&gui_str, "").is_err() {
+            let _ = Command::new(&verified_gui).spawn();
+        }
     }
 
     if let Ok(mut s) = state.lock() {
@@ -475,8 +532,6 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
 
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
-    // Respect fullscreen / borderless-fullscreen foreground apps: never force
-    // always-on-top, and launch behind the fullscreen window without stealing focus.
     let behind_fullscreen =
         wtm_sys::window::foreground_fullscreen().is_some_and(|(_, fullscreen)| fullscreen);
     let mut viewport = egui::ViewportBuilder::default()
@@ -503,4 +558,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(UpdaterApp::new(cc, args, behind_fullscreen)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_or_malformed_sha256_arguments() {
+        assert!(parse_expected_sha256("").is_err());
+        assert!(parse_expected_sha256("1234").is_err());
+        assert!(parse_expected_sha256(&"z".repeat(64)).is_err());
+        assert_eq!(parse_expected_sha256(&"a".repeat(64)).unwrap(), [0xaa; 32]);
+    }
 }
