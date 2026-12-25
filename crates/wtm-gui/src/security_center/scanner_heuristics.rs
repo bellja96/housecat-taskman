@@ -18,24 +18,24 @@ pub fn show_virus_scanner(
     egui::ScrollArea::vertical()
         .id_salt("anti_virus_scroll")
         .show(ui, |ui| {
-            // 1. Real-Time Protection & Resident Engine
-            crate::theme::card(ui, "Real-Time Protection — Housecat Security Engine", |ui| {
+            // 1. Real-Time Protection
+            crate::theme::card(ui, "Real-Time Protection", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
                         if rt_stats.file_shield_active {
-                            "File Shield: Active"
+                            "File Shield: On"
                         } else {
-                            "File Shield: Paused"
+                            "File Shield: Off"
                         },
                         if rt_stats.file_shield_active { GOOD } else { WARN },
                     );
                     status_badge(
                         ui,
                         if rt_stats.execution_blocker_active {
-                            "Execution Blocker: Active"
+                            "App Guard: On"
                         } else {
-                            "Execution Blocker: Paused"
+                            "App Guard: Off"
                         },
                         if rt_stats.execution_blocker_active {
                             GOOD
@@ -51,17 +51,17 @@ pub fn show_virus_scanner(
                     status_badge(ui, rt_stats.daemon_status.label(), daemon_color);
                     status_badge(
                         ui,
-                        &format!("Files scanned: {}", rt_stats.files_scanned),
+                        &format!("Files checked: {}", rt_stats.files_scanned),
                         ACCENT,
                     );
                     status_badge(
                         ui,
-                        &format!("Processes inspected: {}", rt_stats.processes_inspected),
+                        &format!("Apps checked: {}", rt_stats.processes_inspected),
                         ACCENT,
                     );
                     status_badge(
                         ui,
-                        &format!("Threats blocked: {}", rt_stats.threats_blocked),
+                        &format!("Blocked: {}", rt_stats.threats_blocked),
                         if rt_stats.threats_blocked > 0 {
                             BAD
                         } else {
@@ -71,11 +71,10 @@ pub fn show_virus_scanner(
                 });
 
                 ui.add_space(8.0);
-                // Live "Real-Time Protection in Action" activity strip
                 ui.columns(2, |cols| {
                     crate::theme::panel(&mut cols[0], |ui| {
                         ui.label(
-                            RichText::new("LAST AUTOMATICALLY SCANNED FILE")
+                            RichText::new("LAST FILE CHECKED")
                                 .size(10.5)
                                 .strong()
                                 .color(crate::theme::text_color(ui, ACCENT)),
@@ -90,12 +89,12 @@ pub fn show_virus_scanner(
                             });
                             ui.add(egui::Label::new(RichText::new(&last.path).small().weak()).truncate());
                         } else {
-                            ui.weak("Watching Downloads, Desktop, Documents & Temp — waiting for file activity…");
+                            ui.weak("Waiting for new files in watched folders…");
                         }
                     });
                     crate::theme::panel(&mut cols[1], |ui| {
                         ui.label(
-                            RichText::new("LAST AUTOMATICALLY SCANNED PROCESS")
+                            RichText::new("LAST APP CHECKED")
                                 .size(10.5)
                                 .strong()
                                 .color(crate::theme::text_color(ui, ACCENT)),
@@ -110,12 +109,10 @@ pub fn show_virus_scanner(
                             });
                             ui.add(egui::Label::new(RichText::new(&last.path).small().weak()).truncate());
                         } else {
-                            ui.weak("Monitoring new process launches in real time…");
+                            ui.weak("Watching new app launches…");
                         }
                     });
                 });
-                ui.add_space(4.0);
-                ui.weak("Configure real-time protection toggles and Low-Memory Mode in Security settings.");
 
                 if let Some((color, msg)) = &state.status_notice {
                     ui.add_space(4.0);
@@ -126,26 +123,26 @@ pub fn show_virus_scanner(
             ui.add_space(6.0);
 
             // 2. On-Demand Scanner
-            crate::theme::card(ui, "On-Demand Anti-Virus Scanner", |ui| {
+            crate::theme::card(ui, "Scan Files or Folders", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
                         if state.settings.clamav_enabled {
-                            "Housecat Security Engine: On"
+                            "Deep Scanner: On"
                         } else {
-                            "Housecat Security Engine: Off"
+                            "Deep Scanner: Off"
                         },
                         if state.settings.clamav_enabled { GOOD } else { WARN },
                     );
                     status_badge(
                         ui,
-                        &format!("YARA-X Rules: {}", state.sig_status.yara_rule_count),
+                        &format!("YARA Rules: {}", state.sig_status.yara_rule_count),
                         if state.settings.yara_enabled { GOOD } else { WARN },
                     );
                     status_badge(
                         ui,
                         &format!(
-                            "Signature DB files: {}",
+                            "Definitions: {}",
                             state.sig_status.engine_db_files.len()
                         ),
                         if state.sig_status.engine_db_files.is_empty() {
@@ -364,12 +361,12 @@ pub fn show_virus_scanner(
 
             ui.add_space(6.0);
 
-            // 3. Quarantine Vault
-            crate::theme::card(ui, "Quarantine Vault", |ui| {
+            // 3. Quarantine
+            crate::theme::card(ui, "Quarantine", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
-                        &format!("Isolated threats: {}", state.quarantine_items.len()),
+                        &format!("Items: {}", state.quarantine_items.len()),
                         if state.quarantine_items.is_empty() {
                             GOOD
                         } else {
@@ -388,14 +385,14 @@ pub fn show_virus_scanner(
                                 .pending_ipc_actions
                                 .push(wtm_ipc::SecurityAction::QuarantineEmpty);
                             state.status_notice =
-                                Some((GOOD, "Emptying quarantine vault…".into()));
+                                Some((GOOD, "Emptying quarantine…".into()));
                         } else {
                             match QuarantineVault::open_default().and_then(|v| v.empty()) {
                                 Ok(n) => {
                                     state.refresh_quarantine(ui.ctx());
                                     state.status_notice = Some((
                                         GOOD,
-                                        format!("Permanently deleted {n} quarantined item(s)."),
+                                        format!("Deleted {n} quarantined item(s)."),
                                     ));
                                 }
                                 Err(e) => {
@@ -408,7 +405,7 @@ pub fn show_virus_scanner(
                 });
                 ui.add_space(4.0);
                 if state.quarantine_items.is_empty() {
-                    ui.weak("Quarantine Vault is empty. Threats blocked by real-time protection or on-demand scans are safely isolated here.");
+                    ui.weak("No quarantined files.");
                 } else {
                     let mut restore_id: Option<(String, bool, String)> = None;
                     let mut delete_id: Option<String> = None;
@@ -526,12 +523,12 @@ pub fn show_virus_scanner(
 
             // 4. Watched Folders & Exclusions
             crate::theme::card(ui, "Watched Folders & Exclusions", |ui| {
-                ui.strong("Smart Protection Watched Folders");
+                ui.strong("Watched Folders");
                 ui.weak(format!(
-                    "Monitoring {} folder(s): {}",
+                    "Watching {} folder(s): {}",
                     rt_stats.watched_folders.len(),
                     if rt_stats.watched_folders.is_empty() {
-                        "None (File Shield paused)".to_owned()
+                        "None (File Shield off)".to_owned()
                     } else {
                         rt_stats.watched_folders.join(" · ")
                     }
@@ -601,11 +598,11 @@ pub fn show_virus_scanner(
                 }
 
                 ui.add_space(8.0);
-                ui.strong("Trusted Exclusions (Paths, Folders, or SHA-256)");
+                ui.strong("Exclusions");
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.new_excl_input)
-                            .hint_text("File path, folder path, or 64-char SHA-256…")
+                            .hint_text("File path, folder, or SHA-256 hash…")
                             .desired_width(320.0),
                     );
                     if ui.button("Add exclusion").clicked() {
@@ -661,10 +658,10 @@ pub fn show_virus_scanner(
 
             ui.add_space(6.0);
 
-            // 5. Recent Protection Activity
-            crate::theme::card(ui, "Recent Real-Time Protection Activity", |ui| {
+            // 5. Recent Detections
+            crate::theme::card(ui, "Recent Detections", |ui| {
                 if rt_stats.recent_events.is_empty() {
-                    ui.weak("No threats blocked during this session. Real-Time File Shield and Execution Blocker are actively monitoring in the background.");
+                    ui.weak("No threats blocked in this session.");
                 } else {
                     egui::Grid::new("realtime_activity_grid")
                         .num_columns(5)
@@ -702,15 +699,15 @@ pub fn show_virus_scanner(
             } else {
                 BAD
             };
-            let score_badge = format!("{score}% ({passed}/{total} checks passed)");
+            let score_badge = format!("{score}% ({passed}/{total})");
             crate::theme::card_with(
                 ui,
-                "OS Security Posture Audit",
+                "Windows Security Check",
                 &[(&score_badge, score_color)],
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.weak("Informational Windows 11 / 10 security baseline (excluded from overall Security overview status).");
-                        if ui.small_button("Re-run audit").clicked() {
+                        ui.weak("Read-only check of core Windows security settings.");
+                        if ui.small_button("Check again").clicked() {
                             state.start_posture_audit(ui.ctx());
                         }
                     });
@@ -758,7 +755,7 @@ pub fn show_security_updates(
         .id_salt("security_updates_scroll")
         .show(ui, |ui| {
             // Master Update Controls
-            crate::theme::card(ui, "Security Definition & Rule Updates", |ui| {
+            crate::theme::card(ui, "Signature & Blocklist Updates", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let busy = state.sig_busy || state.feed_busy;
                     if ui
@@ -766,9 +763,9 @@ pub fn show_security_updates(
                             !busy,
                             egui::Button::new(
                                 RichText::new(if busy {
-                                    "Updating signatures & threat feeds…"
+                                    "Updating…"
                                 } else {
-                                    "Update all signatures now"
+                                    "Update now"
                                 })
                                 .strong(),
                             ),
@@ -782,7 +779,7 @@ pub fn show_security_updates(
                     }
                     let mut auto = state.settings.auto_update_signatures_hourly;
                     if ui
-                        .checkbox(&mut auto, "Automatically check & update every hour")
+                        .checkbox(&mut auto, "Check for updates every hour")
                         .changed()
                     {
                         state.settings.auto_update_signatures_hourly = auto;
@@ -801,17 +798,17 @@ pub fn show_security_updates(
 
             ui.add_space(6.0);
 
-            // Housecat Security Engine Signatures
-            crate::theme::card(ui, "Housecat Security Engine Signatures", |ui| {
+            // Malware Signatures
+            crate::theme::card(ui, "Malware Signatures", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
                         if !state.settings.clamav_enabled {
-                            "Engine: Disabled in Settings"
+                            "Scanner: Off"
                         } else if state.sig_status.engine_ready {
-                            "Engine: Bundled & Ready"
+                            "Scanner: Ready"
                         } else {
-                            "Engine: Runtime Missing"
+                            "Scanner: Missing runtime"
                         },
                         if state.settings.clamav_enabled && state.sig_status.engine_ready {
                             GOOD
@@ -828,7 +825,7 @@ pub fn show_security_updates(
                     status_badge(
                         ui,
                         &format!(
-                            "Database: {} files ({})",
+                            "Files: {} ({})",
                             state.sig_status.engine_db_files.len(),
                             format_bytes(total_bytes as f64)
                         ),
@@ -841,11 +838,11 @@ pub fn show_security_updates(
                 });
                 ui.add_space(4.0);
                 if let Some(db_dir) = wtm_core::av::engine_db_dir() {
-                    ui.weak(format!("Database folder: {}", db_dir.display()));
+                    ui.weak(format!("Folder: {}", db_dir.display()));
                 }
                 if state.sig_status.engine_db_files.is_empty() {
                     ui.add_space(4.0);
-                    ui.weak("No signature database files downloaded yet. Click 'Update all signatures now' to fetch the latest definitions.");
+                    ui.weak("No definitions downloaded yet. Click 'Update now' above.");
                 } else {
                     ui.add_space(4.0);
                     egui::Grid::new("engine_db_files_grid")
@@ -867,21 +864,21 @@ pub fn show_security_updates(
 
             ui.add_space(6.0);
 
-            // YARA-X Signatures
-            crate::theme::card(ui, "YARA-X Behavioral & Script Signatures", |ui| {
+            // Behavior & Script Rules
+            crate::theme::card(ui, "Behavior & Script Rules", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
                         if state.settings.yara_enabled {
-                            "YARA-X: Active"
+                            "YARA: On"
                         } else {
-                            "YARA-X: Disabled"
+                            "YARA: Off"
                         },
                         if state.settings.yara_enabled { GOOD } else { WARN },
                     );
                     status_badge(
                         ui,
-                        &format!("Total rules: {}", state.sig_status.yara_rule_count),
+                        &format!("Rules: {}", state.sig_status.yara_rule_count),
                         GOOD,
                     );
                     status_badge(
@@ -891,7 +888,7 @@ pub fn show_security_updates(
                     );
                     status_badge(
                         ui,
-                        &format!("Community feed: {}", state.sig_status.yara_community_count),
+                        &format!("Downloaded: {}", state.sig_status.yara_community_count),
                         if state.sig_status.yara_community_count > 0 {
                             GOOD
                         } else {
@@ -901,9 +898,9 @@ pub fn show_security_updates(
                 });
                 ui.add_space(4.0);
                 if let Some(dir) = wtm_core::av::signatures_dir().map(|d| d.join("yara")) {
-                    ui.weak(format!("Rules folder: {}", dir.display()));
+                    ui.weak(format!("Folder: {}", dir.display()));
                 }
-                ui.weak("Subscribes to 6 curated, low-false-positive Nextron Signature-Base feeds updated automatically every hour.");
+                ui.weak("6 curated rule feeds updated hourly.");
                 if !state.sig_status.yara_feeds.is_empty() {
                     ui.add_space(6.0);
                     egui::Grid::new("yara_feeds_grid")
@@ -933,12 +930,12 @@ pub fn show_security_updates(
 
             ui.add_space(6.0);
 
-            // abuse.ch Threat-Intel Feed
-            crate::theme::card(ui, "abuse.ch Threat-Intel Network Feed", |ui| {
+            // Network Blocklist
+            crate::theme::card(ui, "Network Blocklist", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
-                        &format!("C2 IPs: {}", state.threat_feed.malicious_ips.len()),
+                        &format!("Blocked IPs: {}", state.threat_feed.malicious_ips.len()),
                         if state.threat_feed.malicious_ips.is_empty() {
                             WARN
                         } else {
@@ -948,7 +945,7 @@ pub fn show_security_updates(
                     status_badge(
                         ui,
                         &format!(
-                            "Malicious domains: {}",
+                            "Blocked domains: {}",
                             state.threat_feed.malicious_domains.len()
                         ),
                         if state.threat_feed.malicious_domains.is_empty() {
@@ -961,9 +958,9 @@ pub fn show_security_updates(
                         .add_enabled(
                             !state.feed_busy,
                             egui::Button::new(if state.feed_busy {
-                                "Refreshing…"
+                                "Updating…"
                             } else {
-                                "Refresh feed"
+                                "Update list"
                             }),
                         )
                         .clicked()
@@ -972,7 +969,7 @@ pub fn show_security_updates(
                     }
                 });
                 ui.add_space(4.0);
-                ui.weak("Combines Feodo Tracker botnet C2 IPs and URLhaus malicious domains for local Firewall matching.");
+                ui.weak("Known botnet servers and harmful websites blocked by the firewall.");
             });
         });
 }
@@ -993,13 +990,13 @@ pub fn show_threat_heuristics(
     egui::ScrollArea::vertical()
         .id_salt("heuristics_page_scroll")
         .show(ui, |ui| {
-            // 1. Halted HIGH/CRITICAL Process Trees Awaiting User Decision
+            // 1. Paused Suspicious Apps
             if !state.pending_holds.is_empty() {
                 let mut decision_req: Option<(String, HeuristicDecision)> = None;
-                crate::theme::card(ui, "Halted Processes — Action Required", |ui| {
+                crate::theme::card(ui, "Paused Suspicious Apps", |ui| {
                     ui.colored_label(
                         crate::theme::text_color(ui, BAD),
-                        "HIGH / CRITICAL behavioral detections have been suspended in memory (parent & children) pending your decision:",
+                        "These apps were paused because of suspicious behavior. Choose whether to allow or stop them:",
                     );
                     ui.add_space(6.0);
                     for hold in &state.pending_holds {
@@ -1062,25 +1059,25 @@ pub fn show_threat_heuristics(
                 ui.add_space(6.0);
             }
 
-            // 2. Live Execution-Chain & Process-Tree Heuristics
+            // 2. Behavior Monitor
             crate::theme::card(
                 ui,
-                "Live Execution-Chain & Process-Tree Heuristics (LOLBAS / Sigma / Known-Safe)",
+                "Behavior Monitor",
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut state.heuristics_filter)
-                                .hint_text("Filter by process, rule, chain, or command line…")
+                                .hint_text("Filter by app, rule, or command…")
                                 .desired_width(300.0),
                         );
                         status_badge(
                             ui,
-                            &format!("{} active behavioral findings", findings.len()),
+                            &format!("{} active alert(s)", findings.len()),
                             if findings.is_empty() { GOOD } else { WARN },
                         );
                         status_badge(
                             ui,
-                            &format!("{} halted in memory", state.pending_holds.len()),
+                            &format!("{} paused", state.pending_holds.len()),
                             if state.pending_holds.is_empty() {
                                 GOOD
                             } else {
@@ -1157,7 +1154,7 @@ pub fn show_threat_heuristics(
                         ui.add_space(4.0);
                     }
                     if shown == 0 {
-                        ui.weak("No suspicious process execution chains or LOLBAS/Sigma patterns detected right now.");
+                        ui.weak("No suspicious app behavior right now.");
                     }
 
                     if let Some(path) = vt_request {
@@ -1168,15 +1165,15 @@ pub fn show_threat_heuristics(
 
             ui.add_space(6.0);
 
-            // 3. Last 24 Hours Detections Log
+            // 3. 24-Hour History
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             state.heuristic_log.prune_older_than_24h(now);
-            crate::theme::card(ui, "Behavioral Detections — Last 24 Hours", |ui| {
+            crate::theme::card(ui, "24-Hour History", |ui| {
                 status_badge(
                     ui,
-                    &format!("{} detection(s) in last 24h", state.heuristic_log.entries.len()),
+                    &format!("{} in last 24h", state.heuristic_log.entries.len()),
                     if state.heuristic_log.entries.is_empty() {
                         GOOD
                     } else {
@@ -1185,7 +1182,7 @@ pub fn show_threat_heuristics(
                 );
                 ui.add_space(4.0);
                 if state.heuristic_log.entries.is_empty() {
-                    ui.weak("No behavioral detections logged in the past 24 hours.");
+                    ui.weak("No detections in the past 24 hours.");
                 } else {
                     egui::Grid::new("heuristics_24h_log_grid")
                         .num_columns(6)

@@ -7,41 +7,35 @@ const ACCENT: Color32 = Color32::from_rgb(222, 120, 60);
 const HIGHLIGHTS: [(&str, &str); 8] = [
     (
         "Never stuck at 100% CPU",
-        "A background governor eases off the heaviest apps step by step — priority, \
-         efficiency mode, then hard caps — and gives everything back once the machine recovers.",
+        "Automatically eases off runaway background apps and restores full speed once your PC recovers.",
     ),
     (
         "Budgets per app",
-        "Two cores for node.exe, 8 GB for every browser window: limits follow an app and \
-         everything it starts, enforced by Windows job objects.",
+        "Set clear CPU and memory limits that follow an app and every helper process it starts.",
     ),
     (
-        "24/7 LocalSystem Security Center",
-        "Real-Time File Shield, ETW sub-millisecond Execution Blocker, YARA condition scanner, \
-         PID-verified resident AV engine, and two-way Firewall keep protecting your PC even when closed.",
+        "24/7 Background Security",
+        "File shield, app launch guard, malware scanner, and firewall keep protecting your PC even when closed.",
     ),
     (
-        "AES-256-GCM Quarantine & Self-Defense",
-        "Threats are encrypted at rest with Windows CNG AES-256-GCM and DPAPI-sealed keys, \
-         guarded by SCM stop-withdrawal, protected service/process DACLs, and sub-ms HousecatWatchdog resurrection.",
+        "Encrypted Quarantine & Self-Defense",
+        "Isolates blocked threats in an encrypted vault while tamper defense keeps protection services running.",
     ),
     (
         "The app you use stays fast",
-        "The window in front of you is never throttled, so protection never gets in your way.",
+        "The window in front of you is never slowed down, so background protection stays out of your way.",
     ),
     (
         "Learns from history",
-        "Per-minute usage is kept for weeks; chronic hogs and memory leaks are found and \
-         handled automatically.",
+        "Tracks usage over weeks to spot memory leaks and repeat resource hogs automatically.",
     ),
     (
         "Stops what must not run",
-        "Blocked programs never start; rules end, suspend or cap anything you describe.",
+        "Custom rules can cap, pause, or close unwanted background programs automatically.",
     ),
     (
         "Safe by design",
-        "Dry-run first, core Windows processes are untouchable, and every change is rolled \
-         back when the service stops.",
+        "Core Windows processes are never touched, and temporary changes roll back cleanly.",
     ),
 ];
 

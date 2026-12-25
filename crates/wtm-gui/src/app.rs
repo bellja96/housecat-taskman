@@ -961,26 +961,41 @@ impl eframe::App for App {
             && state
                 .inspector_mode
                 .visible(window_width, state.processes.selected.is_some());
-        // Narrow windows get the icon-only rail unless the user chose, and
-        // whenever the labels would leave the process table too little room
-        // beside the inspector.
+        // Concept A ("Obsidian Command Deck"): fixed 56px left icon pillar dock
+        // gives the workspace and process table ~200px more horizontal room.
         let budget = workspace_budget(
             window_width,
-            state.nav_collapsed,
+            Some(true),
             inspector,
-            nav_width(&ctx),
+            NAV_RAIL,
         );
-        let collapsed = budget.nav_collapsed;
         custom_titlebar(ui, &ctx, &data, state);
         custom_window_chrome_overlay(&ctx);
+        let dock_fill = if crate::theme::is_oled(&ctx) {
+            Color32::from_rgb(9, 9, 11)
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(27, 27, 30)
+        } else {
+            Color32::WHITE
+        };
+        let dock_border = if crate::theme::is_oled(&ctx) {
+            Color32::from_rgb(36, 36, 43)
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(47, 47, 55)
+        } else {
+            Color32::from_rgb(218, 222, 230)
+        };
         egui::Panel::left("nav")
-            .frame(crate::theme::surface(ui))
+            .frame(egui::Frame::new().fill(dock_fill).inner_margin(0.0))
             .resizable(false)
-            .exact_size(if collapsed { NAV_RAIL } else { nav_width(&ctx) })
+            .exact_size(NAV_RAIL)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("nav_scroll")
-                    .show(ui, |ui| nav(ui, state, collapsed));
+                let r = ui.max_rect();
+                ui.painter().line_segment(
+                    [r.right_top(), r.right_bottom()],
+                    egui::Stroke::new(1.0, dock_border),
+                );
+                pillar_dock(ui, &data, state);
             });
         egui::Panel::bottom("status")
             .frame(crate::theme::surface(ui).inner_margin(egui::Margin::symmetric(10, 4)))
@@ -1200,6 +1215,8 @@ impl eframe::App for App {
                         .on_hover_text(text);
                 }
             });
+        sub_tab_bar(ui, &data, state);
+
         // Only the process table shows them; rebuilt once per data update.
         let labels_key = (data.revision, state.language);
         let (managed, labels_valid): (ManagedMap, bool) = match state.limit_labels.take() {
@@ -1714,21 +1731,6 @@ impl eframe::App for App {
                         if !is_intel && state.toolkit_section == ToolkitSection::Intel {
                             state.toolkit_section = ToolkitSection::Optimizer;
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            let mut tabs = vec![
-                                (ToolkitSection::Optimizer, "Optimizer & Cleanup"),
-                                (ToolkitSection::Startup, "Startup apps"),
-                                (ToolkitSection::InstalledApps, "Installed apps"),
-                                (ToolkitSection::Users, "Users"),
-                            ];
-                            if is_intel {
-                                tabs.push((ToolkitSection::Intel, "Intel"));
-                            }
-                            for (sec, label) in tabs {
-                                crate::theme::choice(ui, &mut state.toolkit_section, sec, label);
-                            }
-                        });
-                        ui.add_space(6.0);
                         match state.toolkit_section {
                             ToolkitSection::Optimizer => {
                                 let procs = data

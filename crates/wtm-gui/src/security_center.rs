@@ -507,11 +507,10 @@ impl SecurityCenterState {
             }
         }
         let _ = self.settings.save();
-        self.status_notice = Some((GOOD, "All protection modules & Self-Defense resumed.".into()));
+        self.status_notice = Some((GOOD, "Protection resumed.".into()));
     }
 
-    /// Computes the dynamic Green ("All good") / Red ("At risk") security bar
-    /// displayed on the Overview page directly underneath the system health bar.
+    /// Computes the concise security summary displayed in the Overview hero strip.
     pub fn overview_banner(&self) -> crate::overview::SecurityBanner {
         if let Some(until) = self.protection_paused_until {
             let rem_secs = until.saturating_duration_since(Instant::now()).as_secs();
@@ -519,9 +518,7 @@ impl SecurityCenterState {
             return crate::overview::SecurityBanner {
                 at_risk: true,
                 paused: true,
-                detail: format!(
-                    "All protection modules paused · auto-resumes in {rem_mins} min"
-                ),
+                detail: format!("Paused · resumes in {rem_mins}m"),
             };
         }
         let pending = self.pending_holds.len();
@@ -529,25 +526,21 @@ impl SecurityCenterState {
             return crate::overview::SecurityBanner {
                 at_risk: true,
                 paused: false,
-                detail: format!(
-                    "{pending} halted behavioral threat(s) awaiting your decision in Threat heuristics"
-                ),
+                detail: format!("{pending} suspicious app(s) paused for review"),
             };
         }
         if !self.settings.realtime_file_shield || !self.settings.execution_blocker {
             return crate::overview::SecurityBanner {
                 at_risk: true,
                 paused: false,
-                detail: "Real-Time Anti-Virus protection is partially or fully paused".into(),
+                detail: "Real-time file or app protection is turned off".into(),
             };
         }
         let isolated = self.quarantine_items.len();
         let detail = if isolated > 0 {
-            format!(
-                "Real-time protection active · {isolated} blocked threat(s) safely isolated in Quarantine"
-            )
+            format!("Active · {isolated} item(s) in quarantine")
         } else {
-            "Real-time protection active · No pending threats".into()
+            "Active · No threats found".into()
         };
         crate::overview::SecurityBanner {
             at_risk: false,
@@ -653,12 +646,12 @@ impl SecurityCenterState {
                     self.last_fw_conns_sig = (0, 0);
                     self.status_notice = Some((
                         GOOD,
-                        format!("abuse.ch threat feed updated ({ips} C2 IPs, {domains} malicious domains)."),
+                        format!("Blocklist updated ({ips} IPs, {domains} domains)."),
                     ));
                 }
                 WorkerEvent::FeedUpdated(Err(e)) => {
                     self.feed_busy = false;
-                    self.status_notice = Some((WARN, format!("abuse.ch feed update failed: {e}")));
+                    self.status_notice = Some((WARN, format!("Blocklist update failed: {e}")));
                 }
                 WorkerEvent::SignaturesUpdated(status) => {
                     self.sig_busy = false;
@@ -1306,19 +1299,19 @@ fn severity_color(sev: Severity) -> Color32 {
 
 fn service_privilege_banner(ui: &mut Ui, data: &Data, cmds: &mut Vec<UiCommand>) {
     let service_running = matches!(data.mode, Mode::Service { .. });
+    if service_running && data.elevated {
+        return;
+    }
     crate::theme::panel(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            if service_running {
-                status_badge(ui, "Backend service: Elevated (LocalSystem)", GOOD);
-            } else {
-                status_badge(ui, "Backend service: Not connected", WARN);
+            if !service_running {
+                status_badge(ui, "Background service offline", WARN);
+                ui.weak("Protection is active while this window stays open.");
             }
-            if data.elevated {
-                status_badge(ui, "Frontend: Administrator", ACCENT);
-            } else {
-                status_badge(ui, "Frontend: Standard User", GOOD);
-                ui.weak("System-level actions will request elevation only when needed.");
-                if ui.small_button("Elevate now").clicked() {
+            if !data.elevated {
+                status_badge(ui, "Standard user", GOOD);
+                ui.weak("Some security changes require admin access.");
+                if ui.small_button("Unlock admin controls").clicked() {
                     cmds.push(UiCommand::RestartElevated);
                 }
             }

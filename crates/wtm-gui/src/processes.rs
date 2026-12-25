@@ -1501,6 +1501,7 @@ fn tree_order_by(
 /// Background of a heat-map cell for a share `load` (0..=1) of the machine;
 /// `None` for (almost) idle cells. Small loads stay visible, as in Task
 /// Manager: the square root spreads them out.
+#[allow(dead_code)]
 pub fn heat_color(load: f64) -> Option<Color32> {
     // Also rejects NaN.
     if load.is_nan() || load < 0.002 {
@@ -2168,21 +2169,48 @@ impl ProcessView {
 
                             for (col, ..) in &columns {
                                 row.col(|ui| crate::theme::table_cell(ui, |ui| {
-                                    let load = match col {
-                                        Col::Cpu if p.pid != 0 => f64::from(p.cpu_percent) / 100.0,
-                                        Col::Memory => p.private_working_set as f64 / memory_total,
-                                        Col::Disk => p.io_rate() / DISK_HEAT_FULL,
-                                        Col::Network => p.net_rate() / DISK_HEAT_FULL,
-                                        Col::Gpu => f64::from(p.gpu_percent) / 100.0,
-                                        _ => 0.0,
+                                    let (load, bar_color) = match col {
+                                        Col::Cpu if p.pid != 0 => (
+                                            f64::from(p.cpu_percent) / 100.0,
+                                            crate::theme::load_color(p.cpu_percent),
+                                        ),
+                                        Col::Memory => (
+                                            p.private_working_set as f64 / memory_total,
+                                            crate::theme::MEMORY,
+                                        ),
+                                        Col::Disk => (
+                                            p.io_rate() / DISK_HEAT_FULL,
+                                            crate::theme::DISK_READ,
+                                        ),
+                                        Col::Network => (
+                                            p.net_rate() / DISK_HEAT_FULL,
+                                            crate::theme::NET_RX,
+                                        ),
+                                        Col::Gpu => (
+                                            f64::from(p.gpu_percent) / 100.0,
+                                            crate::theme::GPU,
+                                        ),
+                                        _ => (0.0, Color32::TRANSPARENT),
                                     };
-                                    if self.heat
-                                        && let Some(color) = heat_color(load)
-                                    {
-                                        ui.painter().rect_filled(
-                                            ui.max_rect().expand2(egui::vec2(6.0, 0.0)).shrink(0.5), 0.0,
-                                            color,
+                                    if self.heat && load.is_finite() && load >= 0.004 {
+                                        let cell = ui.max_rect();
+                                        let frac = (load.clamp(0.0, 1.0).sqrt() as f32).clamp(0.08, 1.0);
+                                        let max_w = (cell.width() - 4.0).clamp(12.0, 56.0);
+                                        let track = egui::Rect::from_min_max(
+                                            egui::pos2(cell.right() - max_w, cell.bottom() - 3.2),
+                                            egui::pos2(cell.right(), cell.bottom() - 1.0),
                                         );
+                                        let fill_w = (max_w * frac).max(3.0);
+                                        let filled = egui::Rect::from_min_max(
+                                            egui::pos2(track.right() - fill_w, track.top()),
+                                            track.max,
+                                        );
+                                        ui.painter().rect_filled(
+                                            track,
+                                            1.2,
+                                            crate::theme::track_color(ui).gamma_multiply(0.7),
+                                        );
+                                        ui.painter().rect_filled(filled, 1.2, bar_color);
                                     }
                                     match col {
                                         Col::Name if user_row => {

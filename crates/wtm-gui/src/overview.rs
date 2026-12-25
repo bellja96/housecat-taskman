@@ -438,6 +438,11 @@ fn stat_card(ui: &mut Ui, s: &Stat<'_>) -> egui::Response {
             fill,
         ),
     );
+    crate::theme::paint_specular_top_edge(
+        ui,
+        frame.response.rect,
+        f32::from(crate::theme::SURFACE_RADIUS.nw),
+    );
     // A distinct id keeps the frame's hover-only response from relinquishing
     // the button's keyboard focus at the beginning of the next frame.
     let response = ui.interact(
@@ -769,61 +774,67 @@ fn vital(ui: &mut Ui, v: &Vital) {
     }
 }
 
-fn security_status_bar(ui: &mut Ui, security: &SecurityBanner) -> SecurityBarAction {
-    let color = if security.at_risk { BAD } else { GOOD };
-    let glyph = if security.at_risk { "!" } else { "✔" };
-    let headline = if security.at_risk {
-        "Security: At risk"
+/// Unified Command Deck Hero Strip combining the system responsiveness verdict,
+/// live Security Shield status pill, and vital process/thread/handle counts
+/// into a single calm banner instead of two separate stacked frames.
+fn command_hero_strip(
+    ui: &mut Ui,
+    sys_color: Color32,
+    sys_text: &str,
+    security: &SecurityBanner,
+    vitals: &[Vital],
+) -> SecurityBarAction {
+    let sec_color = if security.at_risk && !security.paused {
+        BAD
+    } else if security.paused {
+        WARN
     } else {
-        "Security: All good"
+        GOOD
     };
-    tinted(ui, color, |ui| {
-        ui.horizontal(|ui| {
-            disc(ui, color, glyph, 30.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width().max(0.0), 38.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        RichText::new(headline)
-                            .size(17.0)
-                            .color(crate::theme::text_color(ui, color)),
-                    );
-                    ui.add_space(10.0);
-                    ui.weak(&security.detail);
-                },
-            );
-        });
-    });
-    SecurityBarAction::None
-}
+    let strip_color = if sys_color == BAD || sec_color == BAD {
+        BAD
+    } else if sys_color == WARN || sec_color == WARN {
+        WARN
+    } else {
+        GOOD
+    };
+    let glyph = if strip_color == GOOD { "✔" } else { "!" };
+    let sec_badge = if security.at_risk && !security.paused {
+        "Security: Action needed"
+    } else if security.paused {
+        "Security: Paused"
+    } else {
+        "Security: Protected"
+    };
 
-/// The verdict as the page's headline, with the machine's vital counts
-/// beside it, or below it on a narrow window.
-fn hero(ui: &mut Ui, color: Color32, text: &str, vitals: &[Vital]) {
-    tinted(ui, color, |ui| {
-        let glyph = if color == GOOD { "✔" } else { "!" };
+    tinted(ui, strip_color, |ui| {
         let chips: f32 = vitals.iter().map(|v| vital_width(ui, v) + VITAL_GAP).sum();
         let disc_width = 40.0 + ui.spacing().item_spacing.x;
-        let one_row = ui.available_width() - disc_width - chips >= 280.0;
+        let one_row = ui.available_width() - disc_width - chips >= 300.0;
         ui.horizontal(|ui| {
-            disc(ui, color, glyph, 30.0);
+            disc(ui, strip_color, glyph, 30.0);
             let width = if one_row {
                 ui.available_width() - chips
             } else {
                 ui.available_width()
             };
             ui.allocate_ui_with_layout(
-                egui::vec2(width.max(0.0), 38.0),
-                egui::Layout::left_to_right(egui::Align::Center),
+                egui::vec2(width.max(0.0), 40.0),
+                egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(sys_text)
+                                .size(15.5)
+                                .strong()
+                                .color(crate::theme::text_color(ui, sys_color)),
+                        );
+                        crate::theme::pill(ui, sec_color, sec_badge);
+                    });
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(text)
-                                .size(17.0)
-                                .color(crate::theme::text_color(ui, color)),
-                        )
-                        .wrap(),
+                        egui::Label::new(RichText::new(&security.detail).size(12.0).weak())
+                            .truncate(),
                     );
                 },
             );
@@ -845,6 +856,7 @@ fn hero(ui: &mut Ui, color: Color32, text: &str, vitals: &[Vital]) {
             });
         }
     });
+    SecurityBarAction::None
 }
 
 /// Processes, threads and handles.
@@ -1352,11 +1364,9 @@ pub fn overview(
             stat_row(ui, &shown, &mut intents);
         }
         if let Some((color, text)) = verdict_of(data, &apps, &swarm_list) {
-            ui.add_space(0.0);
-            hero(ui, color, &text, &vitals(data, s));
+            ui.add_space(2.0);
+            sec_action = command_hero_strip(ui, color, &text, security, &vitals(data, s));
         }
-        ui.add_space(6.0);
-        sec_action = security_status_bar(ui, security);
         if basic_mode {
             return (commands, intents, sec_action);
         }

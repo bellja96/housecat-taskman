@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] - 2026-12-25
+
+### Changed
+
+- **Obsidian Command Deck 2-Tier Navigation**: Replaced the scrolling 24-item flat left sidebar with a compact `56px` Left Icon Pillar Dock (**Monitor**, **Security**, **Toolkit & Optimizer**, **Governor**, plus quick **Ctrl+K** search, **Basic / Adv** view switch, **Settings**, and **About**) paired with a `36px` contextual horizontal sub-navigation strip at the top of the workspace — reclaiming over `180px` of horizontal room for tables, charts, and inspectors while preserving Dark Charcoal & Housecat Orange, OLED true-black, and Light themes.
+- **Unified Overview Command Hero Strip**: Consolidated the stacked system responsiveness verdict banner and Security Center status banner on **Overview** into a single cohesive Command Hero strip displaying system responsiveness, live protection state, and **Processes / Threads / Handles** vitals side by side.
+- **Elevated Surface Depth, Sparklines & Inline Process Micro-Bars**: Refined window chrome with a subtle neutral perimeter border and top-left Housecat Orange accent mark, added `1px` specular top-edge highlights across cards and panels, upgraded telemetry sparklines with smooth vertical gradient fills and soft endpoint halos, and replaced full-cell background heat washes in the **Processes** table with crisp inline resource progress micro-bars.
+- **Plain-English Security & Interface Copy**: Rewrote verbose, acronym-heavy titles, banners, toggle descriptions, and **About** highlights across **Security Overview**, **Firewall**, **Anti-Virus**, **Threat Heuristics**, **Security Updates**, and **Security Settings** into concise, plain-English 1-liners, and hid redundant privilege banners when connected normally to the background service.
+
+### Fixed
+
+- **Standard-User Process DACL Restore on Self-Defense Unlock**: Restored the owning user SID's full process access rights when unlocking `set_current_process_dacl(false)` in non-`LocalSystem` user processes and isolated process-wide DACL round-trip testing from concurrent sibling test threads.
+
 ## [3.0.1] - 2026-12-24
 
 ### Security

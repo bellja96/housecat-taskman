@@ -226,6 +226,7 @@ pub(super) fn workspace_budget(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn nav_width(ctx: &egui::Context) -> f32 {
     ctx.fonts_mut(|fonts| {
         let brand = fonts
@@ -258,7 +259,59 @@ pub(super) fn nav_width(ctx: &egui::Context) -> f32 {
     })
 }
 
+/// Top-level Command Deck pillars shown in the 56px left icon dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pillar {
+    Monitor,
+    Security,
+    Optimize,
+    Governor,
+    Housecat,
+}
+
+impl Pillar {
+    pub(super) fn kicker(self) -> &'static str {
+        match self {
+            Self::Monitor => "MONITOR",
+            Self::Security => "SECURITY",
+            Self::Optimize => "OPTIMIZE",
+            Self::Governor => "GOVERNOR",
+            Self::Housecat => "TASKCAT",
+        }
+    }
+}
+
 impl Tab {
+    pub(super) fn pillar(self) -> Pillar {
+        match self {
+            Self::Overview
+            | Self::Processes
+            | Self::Performance
+            | Self::Disks
+            | Self::Hardware
+            | Self::Services
+            | Self::History
+            | Self::Containers
+            | Self::Sensors => Pillar::Monitor,
+            Self::SecurityOverview
+            | Self::PacketTrace
+            | Self::VirusScanner
+            | Self::ThreatHeuristics
+            | Self::SecurityUpdates
+            | Self::SecuritySettings => Pillar::Security,
+            Self::Toolkit | Self::Startup | Self::InstalledApps | Self::Users => Pillar::Optimize,
+            Self::Governor
+            | Self::Limits
+            | Self::Cores
+            | Self::AppPower
+            | Self::KillList
+            | Self::Events
+            | Self::Network
+            | Self::Ports => Pillar::Governor,
+            Self::Settings | Self::About => Pillar::Housecat,
+        }
+    }
+
     pub(super) fn label(self) -> &'static str {
         crate::i18n::tr(NAV.iter().find(|n| n.0 == self).map_or("TaskCat", |n| n.2))
     }
@@ -291,59 +344,35 @@ impl Tab {
             Self::Users => crate::i18n::tr("Sessions and the people using this machine"),
             Self::Network => crate::i18n::tr("Connections and the processes behind them"),
             Self::Ports => crate::i18n::tr("Find listeners, developer tools and available ports"),
-            Self::Toolkit => crate::i18n::tr(
-                "Scan risks, clean caches, apply reversible tweaks and repair Windows",
-            ),
-            Self::SecurityOverview => {
-                "OS security posture, active AV & threat feeds, VirusTotal, and quiet alerts"
-            }
-            Self::PacketTrace => {
-                "Live kernel ETW TCP/UDP & DNS flow tracing with abuse.ch threat intelligence"
-            }
-            Self::VirusScanner => {
-                "Real-time file shield, proactive execution blocker, on-demand scanner, and Quarantine Vault"
-            }
-            Self::ThreatHeuristics => {
-                "Execution-chain and process-tree behavioral analysis against LOLBAS & Sigma"
-            }
-            Self::SecurityUpdates => {
-                "Housecat Security Engine signatures, YARA-X rules, and abuse.ch threat-intel updates"
-            }
-            Self::SecuritySettings => {
-                "Self-Defense, active engines, quiet alerts, and optional VirusTotal integration"
-            }
+            Self::Toolkit => "Clean caches, free memory, manage startup apps and tune Windows",
+            Self::SecurityOverview => "Protection summary and quick security controls",
+            Self::PacketTrace => "Active app connections, domains, and firewall rules",
+            Self::VirusScanner => "Real-time file shield, folder scanner, and quarantine",
+            Self::ThreatHeuristics => "Suspicious app behavior monitor and 24-hour log",
+            Self::SecurityUpdates => "Virus definitions, rule feeds, and network blocklists",
+            Self::SecuritySettings => "Protection toggles, tamper defense, and alert options",
             Self::Settings => crate::i18n::tr("Make TaskCat work the way you do"),
             Self::About => crate::i18n::tr("Built for a responsive Windows PC"),
         }
     }
 }
 
-pub(super) fn nav_toggle(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
-    let (arrow, hint) = if collapsed {
-        ("»", crate::i18n::tr("Show labels"))
-    } else {
-        ("«", crate::i18n::tr("Icons only"))
-    };
-    if ui
-        .add_sized([24.0, 24.0], egui::Button::new(arrow).frame(false))
-        .on_hover_text(hint)
-        .clicked()
-    {
-        state.nav_collapsed = Some(!collapsed);
-    }
-}
-
-/// Custom integrated Dark Gray & Orange titlebar with drag, double-click
+/// Custom integrated Obsidian & Housecat Orange titlebar with drag, double-click
 /// maximize, live telemetry pills, quick jump, and native-style window controls.
 pub(super) fn custom_titlebar(ui: &mut Ui, ctx: &egui::Context, data: &Data, state: &mut UiState) {
     let dark = ui.visuals().dark_mode;
-    let bar_fill = if dark {
-        egui::Color32::from_rgb(30, 30, 33)
+    let is_oled = crate::theme::is_oled(ctx);
+    let bar_fill = if is_oled {
+        egui::Color32::from_rgb(9, 9, 11)
+    } else if dark {
+        egui::Color32::from_rgb(27, 27, 30)
     } else {
         egui::Color32::WHITE
     };
-    let bar_border = if dark {
-        egui::Color32::from_rgb(52, 52, 59)
+    let bar_border = if is_oled {
+        egui::Color32::from_rgb(36, 36, 43)
+    } else if dark {
+        egui::Color32::from_rgb(47, 47, 55)
     } else {
         egui::Color32::from_rgb(218, 222, 230)
     };
@@ -620,31 +649,42 @@ pub(super) fn custom_titlebar(ui: &mut Ui, ctx: &egui::Context, data: &Data, sta
         });
 }
 
-/// Paints the Housecat Orange accent glow window border on the foreground layer
-/// and handles 8-direction perimeter resize for the borderless window.
+/// Paints a refined neutral window perimeter frame (reserving Housecat Orange
+/// for active Command Deck accents and alerts) and handles 8-direction resize.
 pub(super) fn custom_window_chrome_overlay(ctx: &egui::Context) {
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     if is_maximized {
         return;
     }
     let rect = ctx.content_rect();
+    let dark = ctx.global_style().visuals.dark_mode;
+    let is_oled = crate::theme::is_oled(ctx);
+    let border_col = if is_oled {
+        egui::Color32::from_rgb(38, 38, 46)
+    } else if dark {
+        egui::Color32::from_rgb(50, 50, 58)
+    } else {
+        egui::Color32::from_rgb(206, 210, 220)
+    };
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::unique("taskcat-window-accent-border"),
     ));
-    // Soft inner accent glow ring + crisp outer Housecat Orange frame
-    painter.rect_stroke(
-        rect.shrink(2.0),
-        8.0,
-        egui::Stroke::new(2.0, crate::theme::ACCENT.gamma_multiply(0.20)),
-        egui::StrokeKind::Inside,
-    );
     painter.rect_stroke(
         rect.shrink(0.5),
         8.0,
-        egui::Stroke::new(1.5, crate::theme::ACCENT.gamma_multiply(0.78)),
+        egui::Stroke::new(1.0, border_col),
         egui::StrokeKind::Inside,
     );
+    if dark && rect.width() > 32.0 {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 10.0, rect.top() + 1.0),
+                egui::pos2((rect.left() + 96.0).min(rect.right() - 10.0), rect.top() + 1.0),
+            ],
+            egui::Stroke::new(1.5, crate::theme::ACCENT.gamma_multiply(0.55)),
+        );
+    }
 
     // 8-direction edge/corner resize handling
     const EDGE: f32 = 5.0;
@@ -698,151 +738,381 @@ pub(super) fn custom_window_chrome_overlay(ctx: &egui::Context) {
     }
 }
 
-pub(super) fn nav(ui: &mut Ui, state: &mut UiState, collapsed: bool) {
-    ui.spacing_mut().item_spacing.y = 2.0;
-    ui.add_space(0.0);
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let id = egui::Id::unique("nav-logo-texture");
-                let logo = ui
-                    .data(|d| d.get_temp::<egui::TextureHandle>(id))
-                    .unwrap_or_else(|| {
-                        let texture = ui.ctx().load_texture(
-                            "nav-logo",
-                            egui::ColorImage::from_rgba_unmultiplied(
-                                [32, 32],
-                                &crate::logo::rgba(32),
-                            ),
-                            egui::TextureOptions::LINEAR,
-                        );
-                        ui.data_mut(|d| d.insert_temp(id, texture.clone()));
-                        texture
-                    });
-                ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(28.0, 28.0)));
-                if !collapsed {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("TaskCat").size(18.0).strong());
-                        ui.label(
-                            RichText::new(crate::i18n::tr("SYSTEM MONITOR"))
-                                .size(9.0)
-                                .weak(),
-                        );
-                    });
-                    nav_toggle(ui, state, collapsed);
-                }
+/// Concept A ("Obsidian Command Deck") 56px Left Icon Pillar Dock.
+pub(super) fn pillar_dock(ui: &mut Ui, _data: &Data, state: &mut UiState) {
+    use crate::navigation::{Icon, dock_pillar};
+
+    let active_pillar = state.tab.pillar();
+    let sec = state.security_center.overview_banner();
+    let sec_dot = if sec.at_risk && !sec.paused {
+        crate::theme::BAD
+    } else if sec.paused {
+        crate::theme::WARN
+    } else {
+        crate::theme::GOOD
+    };
+
+    ui.set_width(ui.available_width());
+    ui.spacing_mut().item_spacing.y = 4.0;
+
+    // Top group: Brand mark + Quick Search + 4 primary pillars
+    ui.add_space(6.0);
+    ui.vertical_centered(|ui| {
+        let id = egui::Id::unique("nav-logo-texture");
+        let logo = ui
+            .data(|d| d.get_temp::<egui::TextureHandle>(id))
+            .unwrap_or_else(|| {
+                let texture = ui.ctx().load_texture(
+                    "nav-logo",
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [32, 32],
+                        &crate::logo::rgba(32),
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+                texture
             });
-            if collapsed {
-                nav_toggle(ui, state, collapsed);
-            }
-            ui.add_space(6.0);
-            if collapsed {
-                let is_adv = state.ui_mode == UiMode::Advanced;
-                if ui
-                    .add_sized(
-                        [28.0, 22.0],
-                        egui::Button::new(if is_adv { "A" } else { "B" }),
-                    )
-                    .on_hover_text(if is_adv {
-                        "Advanced mode (click for Basic)"
-                    } else {
-                        "Basic mode (click for Advanced)"
-                    })
-                    .clicked()
-                {
-                    state.ui_mode = if is_adv {
-                        UiMode::Basic
-                    } else {
-                        UiMode::Advanced
-                    };
-                    if state.ui_mode == UiMode::Basic && !state.tab.visible_in_basic() {
-                        state.tab = Tab::Overview;
-                    }
-                }
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui
-                        .selectable_label(state.ui_mode == UiMode::Basic, "Basic")
-                        .on_hover_text("Streamlined sidebar and Overview")
-                        .clicked()
-                    {
-                        state.ui_mode = UiMode::Basic;
-                        if !state.tab.visible_in_basic() {
-                            state.tab = Tab::Overview;
-                        }
-                    }
-                    if ui
-                        .selectable_label(state.ui_mode == UiMode::Advanced, "Advanced")
-                        .on_hover_text("Show all sidebar items and Overview cards")
-                        .clicked()
-                    {
-                        state.ui_mode = UiMode::Advanced;
-                    }
-                });
-            }
-        });
-    if crate::navigation::row(
+        ui.add(egui::Image::new(&logo).fit_to_exact_size(egui::vec2(26.0, 26.0)));
+    });
+    ui.add_space(4.0);
+
+    if dock_pillar(
         ui,
-        crate::navigation::Icon::Search,
+        Icon::Search,
         crate::i18n::tr("Quick navigation"),
-        false,
-        collapsed,
+        state.quick_navigation.open,
+        None,
     )
     .on_hover_text("Ctrl+K")
     .clicked()
     {
         state.quick_navigation.show();
     }
-    let basic = state.ui_mode == UiMode::Basic;
-    for (tab, icon, label) in &NAV {
-        if basic && !tab.visible_in_basic() {
-            continue;
-        }
-        let group = match tab {
-            Tab::Overview => Some("MONITOR"),
-            Tab::SecurityOverview => Some("SECURE"),
-            Tab::Toolkit => Some("OPTIMIZE"),
-            Tab::Settings => Some("HOUSECAT"),
-            _ => None,
-        };
-        if let Some(group) = group {
-            ui.add_space(0.0);
-            if collapsed {
-                crate::theme::divider(ui);
-            } else {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 8,
-                        top: 10,
-                        bottom: 4,
-                    })
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(group).size(10.0).weak());
-                    });
-            }
-        }
-        let row = crate::navigation::row(
-            ui,
-            *icon,
-            crate::i18n::tr(label),
-            state.tab == *tab,
-            collapsed,
+
+    // Subtle 28px centered hairline separator
+    {
+        let (sep, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+        let y = sep.center().y;
+        ui.painter().line_segment(
+            [
+                egui::pos2(sep.center().x - 14.0, y),
+                egui::pos2(sep.center().x + 14.0, y),
+            ],
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
         );
-        // In a short window the rail scrolls: bring the current page's entry
-        // into view when the page changes (and on first show), but leave the
-        // rail where the user scrolled it otherwise.
-        if state.tab == *tab {
-            let shown = egui::Id::unique("nav_shown_tab");
-            if ui.data(|d| d.get_temp::<Tab>(shown)) != Some(*tab) {
-                row.scroll_to_me(None);
-                ui.data_mut(|d| d.insert_temp(shown, *tab));
+    }
+
+    if dock_pillar(
+        ui,
+        Icon::Overview,
+        "Monitor",
+        active_pillar == Pillar::Monitor,
+        None,
+    )
+    .clicked()
+        && active_pillar != Pillar::Monitor
+    {
+        state.tab = Tab::Overview;
+    }
+
+    if dock_pillar(
+        ui,
+        Icon::Shield,
+        "Security Center",
+        active_pillar == Pillar::Security,
+        Some(sec_dot),
+    )
+    .clicked()
+        && active_pillar != Pillar::Security
+    {
+        state.tab = Tab::SecurityOverview;
+    }
+
+    if dock_pillar(
+        ui,
+        Icon::Toolkit,
+        "Toolkit & Optimizer",
+        active_pillar == Pillar::Optimize,
+        None,
+    )
+    .clicked()
+    {
+        state.tab = Tab::Toolkit;
+    }
+
+    if dock_pillar(
+        ui,
+        Icon::Limits,
+        crate::i18n::tr("Governor"),
+        active_pillar == Pillar::Governor,
+        None,
+    )
+    .clicked()
+        && active_pillar != Pillar::Governor
+    {
+        state.tab = Tab::Governor;
+    }
+
+    // Bottom-anchored group: Basic/Adv mode pill + Settings + About
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+        ui.add_space(6.0);
+        if dock_pillar(
+            ui,
+            Icon::About,
+            crate::i18n::tr("About"),
+            state.tab == Tab::About,
+            None,
+        )
+        .clicked()
+        {
+            state.tab = Tab::About;
+        }
+        if dock_pillar(
+            ui,
+            Icon::Settings,
+            crate::i18n::tr("Settings"),
+            state.tab == Tab::Settings,
+            None,
+        )
+        .clicked()
+        {
+            state.tab = Tab::Settings;
+        }
+
+        let is_adv = state.ui_mode == UiMode::Advanced;
+        let mode_btn = ui.add_sized(
+            [40.0, 22.0],
+            egui::Button::new(
+                RichText::new(if is_adv { "Adv" } else { "Basic" })
+                    .size(10.5)
+                    .strong()
+                    .color(if is_adv {
+                        crate::theme::text_color(ui, crate::theme::ACCENT)
+                    } else {
+                        ui.visuals().weak_text_color()
+                    }),
+            )
+            .corner_radius(6.0),
+        );
+        if mode_btn
+            .on_hover_text(if is_adv {
+                "Advanced view (click for Basic)"
+            } else {
+                "Basic view (click for Advanced)"
+            })
+            .clicked()
+        {
+            state.ui_mode = if is_adv {
+                UiMode::Basic
+            } else {
+                UiMode::Advanced
+            };
+            if state.ui_mode == UiMode::Basic
+                && !state.tab.visible_in_basic()
+                && state.tab.pillar() != Pillar::Governor
+            {
+                state.tab = match state.tab.pillar() {
+                    Pillar::Security => Tab::SecurityOverview,
+                    _ => Tab::Overview,
+                };
             }
         }
-        if row.clicked() {
-            state.tab = *tab;
-        }
+    });
+}
+
+fn sub_tab_pill(ui: &mut Ui, label: &str, badge: Option<&str>, active: bool) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let fill = if active {
+        crate::theme::chip_fill(ui)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if active {
+        egui::Stroke::new(
+            1.0,
+            if dark {
+                Color32::from_rgb(58, 58, 68)
+            } else {
+                Color32::from_rgb(214, 218, 226)
+            },
+        )
+    } else {
+        egui::Stroke::NONE
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let fg = if active {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: fg,
+            ..Default::default()
+        },
+    );
+    if let Some(b) = badge {
+        job.append(
+            &format!("  {b}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(11.0),
+                color: if active {
+                    crate::theme::text_color(ui, crate::theme::ACCENT)
+                } else {
+                    ui.visuals().weak_text_color().gamma_multiply(0.8)
+                },
+                ..Default::default()
+            },
+        );
     }
+    let resp = ui.add(
+        egui::Button::new(job)
+            .selected(active)
+            .fill(fill)
+            .stroke(border)
+            .corner_radius(6.0),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, active, label)
+    });
+    if active || resp.has_focus() {
+        let r = resp.rect;
+        let mark = egui::Rect::from_center_size(
+            egui::pos2(r.center().x, r.bottom() - 1.5),
+            egui::vec2((r.width() * 0.45).clamp(12.0, 28.0), 2.0),
+        );
+        ui.painter().rect_filled(mark, 1.0, crate::theme::ACCENT);
+    }
+    resp
+}
+
+/// Contextual horizontal sub-navigation header strip for Concept A ("Command Deck").
+pub(super) fn sub_tab_bar(ui: &mut Ui, data: &Data, state: &mut UiState) {
+    let pillar = state.tab.pillar();
+    if pillar == Pillar::Housecat {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    let is_oled = crate::theme::is_oled(ui.ctx());
+    let strip_fill = if is_oled {
+        Color32::from_rgb(7, 7, 9)
+    } else if dark {
+        Color32::from_rgb(24, 24, 28)
+    } else {
+        Color32::from_rgb(247, 248, 250)
+    };
+    let strip_border = if is_oled {
+        Color32::from_rgb(32, 32, 38)
+    } else if dark {
+        Color32::from_rgb(43, 43, 50)
+    } else {
+        Color32::from_rgb(222, 225, 232)
+    };
+
+    egui::Panel::top("command_deck_subtabs")
+        .exact_size(36.0)
+        .frame(
+            egui::Frame::new()
+                .fill(strip_fill)
+                .inner_margin(egui::Margin::symmetric(14, 0)),
+        )
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter().line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                egui::Stroke::new(1.0, strip_border),
+            );
+
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(pillar.kicker())
+                        .size(10.5)
+                        .strong()
+                        .color(crate::theme::text_color(ui, crate::theme::ACCENT)),
+                );
+                ui.add_space(4.0);
+
+                egui::ScrollArea::horizontal()
+                    .id_salt(("command_deck_subtabs_scroll", pillar as u8))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let basic = state.ui_mode == UiMode::Basic;
+
+                            if pillar == Pillar::Optimize && state.tab == Tab::Toolkit {
+                                let is_intel = data
+                                    .hardware
+                                    .bd_prochot
+                                    .as_ref()
+                                    .is_some_and(|b| b.intel_cpu);
+                                if !is_intel && state.toolkit_section == ToolkitSection::Intel {
+                                    state.toolkit_section = ToolkitSection::Optimizer;
+                                }
+                                let mut secs = vec![
+                                    (ToolkitSection::Optimizer, "Cleanup & Tools"),
+                                    (ToolkitSection::Startup, "Startup apps"),
+                                    (ToolkitSection::InstalledApps, "Installed apps"),
+                                    (ToolkitSection::Users, "Users"),
+                                ];
+                                if is_intel {
+                                    secs.push((ToolkitSection::Intel, "Intel"));
+                                }
+                                for (sec, label) in secs {
+                                    if sub_tab_pill(
+                                        ui,
+                                        label,
+                                        None,
+                                        state.toolkit_section == sec,
+                                    )
+                                    .clicked()
+                                    {
+                                        state.toolkit_section = sec;
+                                    }
+                                }
+                                return;
+                            }
+
+                            let proc_count = data
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.processes.len().to_string());
+
+                            for (tab, _, label) in &NAV {
+                                if tab.pillar() != pillar {
+                                    continue;
+                                }
+                                if basic
+                                    && pillar != Pillar::Governor
+                                    && !tab.visible_in_basic()
+                                    && state.tab != *tab
+                                {
+                                    continue;
+                                }
+                                let badge = match tab {
+                                    Tab::Processes => proc_count.as_deref(),
+                                    _ => None,
+                                };
+                                if sub_tab_pill(
+                                    ui,
+                                    crate::i18n::tr(label),
+                                    badge,
+                                    state.tab == *tab,
+                                )
+                                .clicked()
+                                {
+                                    state.tab = *tab;
+                                }
+                            }
+                        });
+                    });
+            });
+        });
 }

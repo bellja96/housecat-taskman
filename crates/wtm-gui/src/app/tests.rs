@@ -1351,13 +1351,13 @@
             h.run_steps(3);
             let card = h.get_by_label_contains("CPU: 42%").rect();
             assert!(
-                (card.left() - nav_width(&h.ctx) - 16.0).abs() < 2.0,
+                (card.left() - NAV_RAIL - 16.0).abs() < 2.0,
                 "{tab:?}: resource card follows the workspace gutter: {card:?}"
             );
-            let max_top = if tab == Tab::Overview { 230.0 } else { 68.0 };
+            let max_top = if tab == Tab::Overview { 266.0 } else { 108.0 };
             assert!(
                 card.top() < max_top,
-                "{tab:?}: resource content starts directly below the custom titlebar: {card:?}"
+                "{tab:?}: resource content starts directly below the titlebar and sub-tab strip: {card:?}"
             );
             assert!(h.query_by_label(tab.subtitle()).is_none());
         }
@@ -1545,8 +1545,8 @@
         h.set_size(egui::vec2(820.0, 700.0));
         h.run_steps(4);
         assert!(
-            h.query_by_label("»").is_some(),
-            "icon rail beside the inspector"
+            h.query_by_label("Monitor").is_some(),
+            "pillar dock beside the inspector"
         );
         let width = inspector_width(&h);
         let widest = 820.0 - NAV_RAIL - PROCESS_TABLE_MIN;
@@ -3662,20 +3662,50 @@
         assert_eq!(UiState::restored(Some(&storage)).prefs(), saved);
     }
 
-    /// Clicks the navigation entry ending with `label` (entries carry an icon).
+    /// Navigates via Concept A's 2-tier Command Deck (56px pillar dock + sub-tab strip).
     fn nav_to(h: &mut Harness<'_, App>, label: &str) {
         use egui_kittest::kittest::NodeT;
+        let target_tab = NAV
+            .iter()
+            .find(|(_, _, key)| *key == label || crate::i18n::tr(key) == label)
+            .map(|(t, _, _)| *t);
+
+        if let Some(target) = target_tab {
+            let pillar = target.pillar();
+            if h.state().state.tab.pillar() != pillar || pillar == Pillar::Housecat {
+                let pillar_label = match pillar {
+                    Pillar::Monitor => "Monitor",
+                    Pillar::Security => "Security Center",
+                    Pillar::Optimize => "Toolkit & Optimizer",
+                    Pillar::Governor => crate::i18n::tr("Governor"),
+                    Pillar::Housecat => label,
+                };
+                h.get_all_by_role(egui::accesskit::Role::Button)
+                    .find(|n| {
+                        n.accesskit_node()
+                            .label()
+                            .is_some_and(|l| l.ends_with(pillar_label))
+                    })
+                    .unwrap_or_else(|| panic!("no pillar dock entry {pillar_label}"))
+                    .click();
+                h.run_steps(2);
+            }
+            if h.state().state.tab == target {
+                return;
+            }
+        }
+
         h.get_all_by_role(egui::accesskit::Role::Button)
-            .find(|n| {
+            .rfind(|n| {
                 n.accesskit_node()
                     .label()
                     .is_some_and(|l| l.ends_with(label))
             })
             .unwrap_or_else(|| panic!("no navigation entry {label}"))
             .scroll_to_me();
-        h.run_steps(4);
+        h.run_steps(2);
         h.get_all_by_role(egui::accesskit::Role::Button)
-            .find(|n| {
+            .rfind(|n| {
                 n.accesskit_node()
                     .label()
                     .is_some_and(|l| l.ends_with(label))
@@ -6380,6 +6410,8 @@ o-such-folder",
         assert_eq!(
             s,
             [
+                "load Config",
+                "load Sensors",
                 "load Services",
                 "service Spooler Stop",
                 "service Spooler StartType(Disabled)",
@@ -7416,24 +7448,27 @@ o-such-folder",
     #[test]
     fn navigation_collapses_to_icons_by_choice_or_on_narrow_windows() {
         let (mut h, _rx) = overview_app(data());
-        assert!(
-            h.query_all_by_label("TaskCat").count() >= 2,
-            "labels shown on wide windows"
-        );
-        h.get_by_label("«").click();
+        // Command Deck pillar icons carry full accessible names on both wide and narrow windows.
+        for pillar in [
+            "Monitor",
+            "Security Center",
+            "Toolkit & Optimizer",
+            "Governor",
+            "Settings",
+            "About",
+        ] {
+            assert!(h.query_by_label(pillar).is_some(), "missing pillar {pillar}");
+        }
+        nav_to(&mut h, "Firewall");
         h.run_steps(2);
-        assert_eq!(h.state().state.nav_collapsed, Some(true));
-        // Painted icons retain their full accessible names when collapsed.
+        assert_eq!(h.state().state.tab, Tab::PacketTrace);
         nav_to(&mut h, "Settings");
         h.run_steps(2);
         assert_eq!(h.state().state.tab, Tab::Settings);
-        h.get_by_label("»").click();
-        h.run_steps(2);
-        assert_eq!(h.state().state.nav_collapsed, Some(false));
         drop(h);
 
         let (backend, _rx) = Backend::offline(data());
-        let h = Harness::builder()
+        let mut h = Harness::builder()
             .allow_missing_glyphs()
             .with_size([900.0, 700.0])
             .build_eframe(|_| App {
@@ -7442,11 +7477,10 @@ o-such-folder",
                 tray: None,
                 frames: Default::default(),
             });
-        let mut h = h;
         h.run_steps(2);
         assert!(
-            h.query_by_label("»").is_some(),
-            "narrow windows start collapsed"
+            h.query_by_label("Monitor").is_some(),
+            "compact pillar dock remains accessible on narrow windows"
         );
     }
 
@@ -9301,10 +9335,10 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.1");
-        assert!(h.query_by_label("Version 3.0.1").is_some());
-        assert!(h.query_by_label("What's new in 3.0.1").is_some());
-        assert!(h.query_by_label("24/7 LocalSystem Security Center").is_some());
-        assert!(h.query_by_label("AES-256-GCM Quarantine & Self-Defense").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.0");
+        assert!(h.query_by_label("Version 3.1.0").is_some());
+        assert!(h.query_by_label("What's new in 3.1.0").is_some());
+        assert!(h.query_by_label("24/7 Background Security").is_some());
+        assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
     }

@@ -253,7 +253,9 @@ fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
 }
 
 /// Where a row's label starts, and the space kept free after it.
+#[allow(dead_code)]
 pub const LABEL_LEFT: f32 = 38.0;
+#[allow(dead_code)]
 pub const LABEL_RIGHT_GAP: f32 = 10.0;
 
 /// Decorative vector badge; the adjacent text carries its accessible name.
@@ -264,6 +266,76 @@ pub fn badge(ui: &mut Ui, icon: Icon, color: Color32) {
     paint(ui, rect, icon, color);
 }
 
+/// 40x40 rounded Command Deck pillar tile for the 56px left icon dock.
+pub fn dock_pillar(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    status_dot: Option<Color32>,
+) -> egui::Response {
+    let full_w = ui.available_width().max(44.0);
+    let (outer, response) = ui.allocate_exact_size(egui::vec2(full_w, 42.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let tile = Rect::from_center_size(outer.center(), egui::vec2(38.0, 38.0));
+    let v = ui.visuals();
+    if selected {
+        ui.painter().rect(
+            tile,
+            10.0,
+            crate::theme::ACCENT.gamma_multiply(0.16),
+            Stroke::new(1.0, crate::theme::ACCENT.gamma_multiply(0.48)),
+            egui::StrokeKind::Inside,
+        );
+        // Glowing left-edge active pillar indicator bar
+        let bar = Rect::from_min_size(
+            Pos2::new(outer.left() + 1.0, outer.center().y - 10.0),
+            egui::vec2(3.0, 20.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, crate::theme::ACCENT);
+    } else if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(tile, 10.0, v.widgets.hovered.bg_fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            tile,
+            10.0,
+            Stroke::new(1.5, crate::theme::text_color(ui, crate::theme::ACCENT)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_color = if selected {
+        crate::theme::text_color(ui, crate::theme::ACCENT)
+    } else if response.hovered() {
+        v.strong_text_color()
+    } else {
+        v.weak_text_color()
+    };
+    paint(
+        ui,
+        Rect::from_center_size(tile.center(), egui::vec2(19.0, 19.0)),
+        icon,
+        icon_color,
+    );
+    if let Some(dot_col) = status_dot {
+        let dot_pos = Pos2::new(tile.right() - 7.0, tile.top() + 7.0);
+        ui.painter().circle_filled(dot_pos, 4.2, v.panel_fill);
+        ui.painter().circle_filled(dot_pos, 2.8, dot_col);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+#[allow(dead_code)]
 pub fn row(
     ui: &mut Ui,
     icon: Icon,

@@ -74,16 +74,15 @@ pub fn show_packet_trace(
             None => (
                 GOOD,
                 "✔",
-                "Firewall: Scanning active connections…",
-                "Checking live TCP/UDP connections and DNS lookups against threat intelligence."
-                    .to_owned(),
+                "Firewall: Checking connections…",
+                "Inspecting active apps and recent DNS lookups.".to_owned(),
                 0usize,
             ),
             Some(Err(e)) => (
                 BAD,
                 "!",
-                "Firewall: Attention required",
-                format!("Unable to inspect live connections ({e})."),
+                "Firewall: Check needed",
+                format!("Could not read live connections ({e})."),
                 0usize,
             ),
             Some(Ok(conns)) => {
@@ -115,9 +114,9 @@ pub fn show_packet_trace(
                     (
                         BAD,
                         "!",
-                        "Firewall: Attention required",
+                        "Firewall: Threats found",
                         format!(
-                            "{conn_threats} flagged connection(s) · {dns_hits} malicious DNS domain(s) · {yara_hits} YARA-blocked app(s)"
+                            "{conn_threats} flagged connection(s) · {dns_hits} harmful domain(s) · {yara_hits} blocked app(s)"
                         ),
                         total_alerts,
                     )
@@ -126,10 +125,8 @@ pub fn show_packet_trace(
                     (
                         GOOD,
                         "✔",
-                        "Firewall: All connections safe",
-                        format!(
-                            "{total} active connections · {dom_count} cached DNS domains checked — clear of known threats."
-                        ),
+                        "Firewall: Safe",
+                        format!("{total} active connections · {dom_count} domains checked"),
                         0,
                     )
                 }
@@ -181,10 +178,7 @@ pub fn show_packet_trace(
             if state.coexistence.has_third_party_firewall() {
                 status_badge(
                     ui,
-                    &format!(
-                        "Coexistence: {} firewall active (passive DNS/IP monitoring + Windows Firewall rules)",
-                        state.coexistence.firewall_summary()
-                    ),
+                    &format!("Shared with {}", state.coexistence.firewall_summary()),
                     ACCENT,
                 );
             }
@@ -196,7 +190,7 @@ pub fn show_packet_trace(
                     .collect();
                 status_badge(
                     ui,
-                    &format!("Malicious DNS cached: {}", sample.join(", ")),
+                    &format!("Harmful DNS seen: {}", sample.join(", ")),
                     BAD,
                 );
             }
@@ -204,7 +198,7 @@ pub fn show_packet_trace(
         ui.add_space(4.0);
     }
 
-    crate::theme::card(ui, "Two-Way Firewall — Apps, DNS & Windows Firewall Rules", |ui| {
+    crate::theme::card(ui, "Network Connections & Rules", |ui| {
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
                 (FirewallTab::Apps, "Apps"),
@@ -235,9 +229,9 @@ pub fn show_packet_trace(
                 .add_enabled(
                     !state.feed_busy,
                     egui::Button::new(if state.feed_busy {
-                        "Updating abuse.ch…"
+                        "Updating…"
                     } else {
-                        "Refresh threat feed"
+                        "Update blocklist"
                     }),
                 )
                 .clicked()
@@ -246,7 +240,7 @@ pub fn show_packet_trace(
                 state.start_dns_refresh(active_remote_ips.clone(), ui.ctx());
             }
             let feed_label = format!(
-                "abuse.ch: {} IPs · {} domains",
+                "Blocklist: {} IPs · {} domains",
                 state.threat_feed.malicious_ips.len(),
                 state.threat_feed.malicious_domains.len()
             );
@@ -264,7 +258,7 @@ pub fn show_packet_trace(
                 status_badge(
                     ui,
                     if any_on {
-                        "Windows Firewall: Active"
+                        "Windows Firewall: On"
                     } else {
                         "Windows Firewall: Off"
                     },
@@ -272,9 +266,6 @@ pub fn show_packet_trace(
                 );
             }
         });
-        ui.weak(
-            "Quiet protection: clean apps connect without prompts; outbound apps matching YARA-X rules or abuse.ch C2 IPs are blocked automatically.",
-        );
         ui.add_space(6.0);
 
         let proc_map: HashMap<u32, (&str, f64, f64, Option<&str>)> = data

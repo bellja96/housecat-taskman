@@ -312,11 +312,11 @@ pub fn apply(ctx: &egui::Context) {
             };
             if dark {
                 v.panel_fill = Color32::from_rgb(22, 22, 24);
-                v.window_fill = Color32::from_rgb(34, 34, 38);
-                v.extreme_bg_color = Color32::from_rgb(26, 26, 29);
-                v.faint_bg_color = Color32::from_rgb(42, 42, 48);
+                v.window_fill = Color32::from_rgb(31, 31, 35);
+                v.extreme_bg_color = Color32::from_rgb(17, 17, 20);
+                v.faint_bg_color = Color32::from_rgb(36, 36, 42);
                 v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(238, 240, 244);
-                v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(52, 52, 59);
+                v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(47, 47, 55);
                 v.weak_text_color = Some(Color32::from_rgb(166, 170, 180));
             } else {
                 v.panel_fill = Color32::from_rgb(243, 243, 243);
@@ -437,9 +437,9 @@ fn apply_oled(ctx: &egui::Context) {
 /// The hairline around controls and selected choices.
 fn control_border(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(64, 64, 64)
+        Color32::from_rgb(54, 54, 63)
     } else {
-        Color32::from_rgb(222, 222, 222)
+        Color32::from_rgb(218, 221, 228)
     }
 }
 
@@ -722,9 +722,9 @@ pub fn choice<T: PartialEq>(
 /// The raised chip of a selected segmented choice.
 pub fn chip_fill(ui: &Ui) -> Color32 {
     if is_oled(ui.ctx()) {
-        Color32::from_rgb(30, 30, 30)
+        Color32::from_rgb(26, 26, 30)
     } else if ui.visuals().dark_mode {
-        Color32::from_rgb(64, 64, 64)
+        Color32::from_rgb(42, 42, 49)
     } else {
         Color32::WHITE
     }
@@ -1038,17 +1038,32 @@ pub fn track_color(ui: &Ui) -> Color32 {
 /// themes.
 pub fn tile_fill(ui: &Ui) -> Color32 {
     if is_oled(ui.ctx()) {
-        Color32::from_rgb(12, 12, 12)
+        Color32::from_rgb(14, 14, 17)
     } else if ui.visuals().dark_mode {
-        Color32::from_rgb(35, 41, 50)
+        Color32::from_rgb(25, 25, 29)
     } else {
         FIELD_LIGHT
     }
 }
 
+/// Paints a crisp 1px specular top-edge highlight on elevated dark-mode cards.
+pub fn paint_specular_top_edge(ui: &Ui, rect: Rect, inset: f32) {
+    if !ui.visuals().dark_mode || rect.width() <= inset * 2.0 + 4.0 {
+        return;
+    }
+    let y = rect.top() + 0.75;
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + inset, y),
+            egui::pos2(rect.right() - inset, y),
+        ],
+        Stroke::new(1.0, Color32::from_white_alpha(18)),
+    );
+}
+
 /// A [`card`] without a title, for a page that is one section.
 pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
+    let shown = egui::Frame::new()
         .fill(card_fill(ui))
         .stroke(Stroke::new(
             1.0,
@@ -1061,8 +1076,9 @@ pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
             ui.spacing_mut().item_spacing = CONTENT_SPACING;
             ui.set_width(ui.available_width());
             add(ui)
-        })
-        .inner
+        });
+    paint_specular_top_edge(ui, shown.response.rect, f32::from(SURFACE_RADIUS.nw));
+    shown.inner
 }
 
 /// A large working surface (a table, a list): the raised fill of a panel
@@ -1172,8 +1188,8 @@ pub fn sparkline(
         .collect();
     // The area below the line, as one quad per segment.
     let mut mesh = epaint::Mesh::default();
-    let fill = color.gamma_multiply(0.30);
-    let clear = color.gamma_multiply(0.015);
+    let fill = color.gamma_multiply(0.32);
+    let clear = color.gamma_multiply(0.0);
     for w in points.windows(2) {
         let base = mesh.vertices.len() as u32;
         for (p, tint) in [
@@ -1189,10 +1205,11 @@ pub fn sparkline(
     }
     painter.add(Shape::mesh(mesh));
     let last = points.last().copied();
-    painter.add(Shape::line(points, Stroke::new(1.75, color)));
+    painter.add(Shape::line(points, Stroke::new(1.8, color)));
     if rect.height() >= 24.0
         && let Some(last) = last
     {
+        painter.circle_filled(last, 4.2, color.gamma_multiply(0.22));
         painter.circle_filled(last, 2.25, color);
     }
 }
@@ -1582,11 +1599,11 @@ fn more_right_in<R>(
 /// Background of a [`card`].
 pub fn card_fill(ui: &Ui) -> Color32 {
     if is_oled(ui.ctx()) {
-        Color32::from_rgb(8, 8, 8)
+        Color32::from_rgb(10, 10, 13)
     } else if ui.visuals().dark_mode {
-        Color32::from_rgb(43, 43, 43)
+        Color32::from_rgb(31, 31, 35)
     } else {
-        Color32::from_rgb(251, 251, 251)
+        Color32::WHITE
     }
 }
 
@@ -1804,7 +1821,7 @@ pub fn modern_section_card(
     } else {
         Color32::from_rgb(220, 224, 232)
     };
-    egui::Frame::new()
+    let shown = egui::Frame::new()
         .fill(card_bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(10.0)
@@ -1848,6 +1865,7 @@ pub fn modern_section_card(
             );
             body(ui);
         });
+    paint_specular_top_edge(ui, shown.response.rect, 10.0);
 }
 
 /// A heading above a group of option rows.

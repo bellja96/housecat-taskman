@@ -156,11 +156,19 @@ pub fn is_local_system() -> Result<bool> {
 /// non-SYSTEM processes without `SeDebugPrivilege` from terminating, suspending,
 /// modifying DACLs, or injecting into it.
 pub fn set_current_process_dacl(locked: bool) -> Result<()> {
-    let sd = OwnedSd::from_sddl(if locked {
+    let unlocked_with_owner;
+    let sddl = if locked {
         PROCESS_LOCKED_SDDL
+    } else if !is_local_system().unwrap_or(false)
+        && let Ok(uid) = crate::security::current_user_sid()
+    {
+        unlocked_with_owner =
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{uid})(A;;0x00101000;;;AU)");
+        unlocked_with_owner.as_str()
     } else {
         PROCESS_UNLOCKED_SDDL
-    })?;
+    };
+    let sd = OwnedSd::from_sddl(sddl)?;
     let dacl = sd.dacl()?;
     // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle,
     // and `dacl` remains valid for the duration of `SetSecurityInfo`.
@@ -342,6 +350,21 @@ mod tests {
     fn current_process_dacl_round_trips_and_checks_local_system() {
         let sys = is_local_system().unwrap();
         assert!(!sys);
+        // Run process-wide DACL mutation in an isolated child test process so
+        // concurrent sibling tests (e.g. spawn::tests) never race a locked DACL.
+        if std::env::var_os("WTM_SELF_DEFENSE_DACL_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "self_defense::tests::current_process_dacl_round_trips_and_checks_local_system",
+                    "--nocapture",
+                ])
+                .env("WTM_SELF_DEFENSE_DACL_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         set_current_process_dacl(true).unwrap();
         set_current_process_dacl(false).unwrap();
     }
