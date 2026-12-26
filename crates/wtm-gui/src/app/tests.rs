@@ -9335,10 +9335,54 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.0");
-        assert!(h.query_by_label("Version 3.1.0").is_some());
-        assert!(h.query_by_label("What's new in 3.1.0").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.1");
+        assert!(h.query_by_label("Version 3.1.1").is_some());
+        assert!(h.query_by_label("What's new in 3.1.1").is_some());
         assert!(h.query_by_label("24/7 Background Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
+    }
+
+    #[test]
+    fn firewall_status_badges_stay_single_line_and_keep_connections_visible_across_widths() {
+        let mut d = data();
+        d.connections = Some(Ok(vec![wtm_core::Connection {
+            protocol: wtm_core::Protocol::Tcp,
+            local: std::net::SocketAddr::from(([127, 0, 0, 1], 52100)),
+            remote: Some(std::net::SocketAddr::from(([93, 184, 216, 34], 443))),
+            state: Some(wtm_core::TcpState::Established),
+            pid: 100,
+        }]));
+        let (mut h, _rx) = overview_app(d);
+        h.state_mut().state.tab = Tab::PacketTrace;
+
+        for width in [820.0, 960.0, 1120.0, 1240.0, 1600.0] {
+            h.set_size(egui::vec2(width, 780.0));
+            h.state_mut().state.security_center.fw_profiles = Some((true, true, true));
+            h.state_mut().state.security_center.coexistence.third_party_firewall =
+                vec!["Bitdefender".into()];
+            h.run_steps(3);
+
+            for badge in [
+                "Windows Firewall: On",
+                "Shared with Bitdefender",
+            ] {
+                let rect = h.get_by_label(badge).rect();
+                assert!(
+                    rect.height() <= 28.0 && rect.width() >= 90.0,
+                    "width={width}: badge {badge:?} wrapped vertically into {rect:?}"
+                );
+            }
+            let blocklist = h.get_by_label_contains("Blocklist:").rect();
+            assert!(
+                blocklist.height() <= 28.0 && blocklist.width() >= 90.0,
+                "width={width}: blocklist badge wrapped vertically into {blocklist:?}"
+            );
+            let app_row = h.get_by_label("alpha.exe").rect();
+            let max_top = if width >= 1240.0 { 320.0 } else { 410.0 };
+            assert!(
+                app_row.top() < max_top,
+                "width={width}: connection rows pushed down off-screen ({app_row:?})"
+            );
+        }
     }

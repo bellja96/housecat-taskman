@@ -842,16 +842,65 @@ pub fn colored(ui: &mut Ui, color: Color32, text: impl Into<String>) -> egui::Re
 }
 
 /// A compact tinted status pill (e.g. `Running`, `High`, `Bloatware`, `DHCP`).
+///
+/// Measures its single-line text up front and allocates an atomic rectangle so
+/// `horizontal_wrapped` wraps the entire pill intact onto the next row when
+/// horizontal room runs out instead of squeezing text into vertical 1-char lines.
 pub fn pill(ui: &mut Ui, color: Color32, text: &str) -> egui::Response {
+    pill_sized(ui, color, text, 11.5, egui::vec2(7.5, 2.5), 6)
+}
+
+fn pill_sized(
+    ui: &mut Ui,
+    color: Color32,
+    text: &str,
+    font_size: f32,
+    pad: egui::Vec2,
+    radius: u8,
+) -> egui::Response {
     let fg = text_color(ui, color);
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.16))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).strong().color(fg))
-        })
-        .inner
+    let max_pill_w = if ui.is_sizing_pass() {
+        f32::INFINITY
+    } else if ui.layout().main_wrap() {
+        ui.max_rect().width().max(80.0)
+    } else {
+        ui.available_width().max(80.0)
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::FontId::proportional(font_size),
+        fg,
+    );
+    let max_text_w = (max_pill_w - pad.x * 2.0).max(24.0);
+    if max_pill_w.is_finite() {
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let truncated = galley
+        .rows
+        .first()
+        .and_then(|r| r.glyphs.last())
+        .is_some_and(|g| g.chr == '…');
+    let size = egui::vec2(
+        (galley.size().x + pad.x * 2.0).ceil(),
+        (galley.size().y + pad.y * 2.0).ceil().max(19.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius), color.gamma_multiply(0.16));
+        let pos = egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, fg);
+    }
+    if truncated {
+        response.on_hover_text(text)
+    } else {
+        response
+    }
 }
 
 /// A spinner and what is being loaded, centred below the controls.
@@ -1764,18 +1813,7 @@ pub fn ios_toggle_row(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(title).size(13.5).strong());
                         if let Some((b_text, b_color)) = badge {
-                            egui::Frame::new()
-                                .fill(b_color.gamma_multiply(0.18))
-                                .corner_radius(9.0)
-                                .inner_margin(Margin::symmetric(7, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(b_text)
-                                            .size(10.5)
-                                            .strong()
-                                            .color(text_color(ui, b_color)),
-                                    );
-                                });
+                            pill_sized(ui, b_color, b_text, 10.5, egui::vec2(7.0, 1.5), 9);
                         }
                     });
                     if !description.is_empty() {

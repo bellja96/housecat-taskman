@@ -141,6 +141,7 @@ pub fn show_packet_trace(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                     ui.painter().circle_filled(rect.center(), 11.0, bar_color);
@@ -151,55 +152,70 @@ pub fn show_packet_trace(
                         egui::FontId::proportional(14.0),
                         Color32::WHITE,
                     );
-                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(headline)
                             .size(15.0)
                             .strong()
                             .color(crate::theme::text_color(ui, bar_color)),
                     );
-                    ui.add_space(8.0);
                     ui.weak(detail);
-                    if threat_count > 0 && !state.threats_only {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Show threats only").clicked() {
-                                state.threats_only = true;
-                            }
-                        });
+
+                    let feed_label = format!(
+                        "Blocklist: {} IPs · {} domains",
+                        state.threat_feed.malicious_ips.len(),
+                        state.threat_feed.malicious_domains.len()
+                    );
+                    status_badge(
+                        ui,
+                        &feed_label,
+                        if state.threat_feed.malicious_ips.is_empty() {
+                            WARN
+                        } else {
+                            GOOD
+                        },
+                    );
+                    if let Some((dom, priv_p, pub_p)) = state.fw_profiles {
+                        let any_on = dom || priv_p || pub_p;
+                        status_badge(
+                            ui,
+                            if any_on {
+                                "Windows Firewall: On"
+                            } else {
+                                "Windows Firewall: Off"
+                            },
+                            if any_on { GOOD } else { WARN },
+                        );
+                    }
+                    if state.coexistence.has_third_party_firewall() {
+                        status_badge(
+                            ui,
+                            &format!("Shared with {}", state.coexistence.firewall_summary()),
+                            ACCENT,
+                        );
+                    }
+                    if !malicious_dns_domains.is_empty() {
+                        let sample: Vec<&str> = malicious_dns_domains
+                            .iter()
+                            .take(3)
+                            .map(String::as_str)
+                            .collect();
+                        status_badge(
+                            ui,
+                            &format!("Harmful DNS seen: {}", sample.join(", ")),
+                            BAD,
+                        );
+                    }
+                    if threat_count > 0 && !state.threats_only && ui.button("Show threats only").clicked() {
+                        state.threats_only = true;
                     }
                 });
             });
     }
     ui.add_space(6.0);
 
-    // Coexistence / Windows Firewall profile strip
-    if state.coexistence.has_third_party_firewall() || !malicious_dns_domains.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            if state.coexistence.has_third_party_firewall() {
-                status_badge(
-                    ui,
-                    &format!("Shared with {}", state.coexistence.firewall_summary()),
-                    ACCENT,
-                );
-            }
-            if !malicious_dns_domains.is_empty() {
-                let sample: Vec<&str> = malicious_dns_domains
-                    .iter()
-                    .take(3)
-                    .map(String::as_str)
-                    .collect();
-                status_badge(
-                    ui,
-                    &format!("Harmful DNS seen: {}", sample.join(", ")),
-                    BAD,
-                );
-            }
-        });
-        ui.add_space(4.0);
-    }
-
     crate::theme::card(ui, "Network Connections & Rules", |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             for (tab, label) in [
                 (FirewallTab::Apps, "Apps"),
                 (FirewallTab::Connections, "All connections"),
@@ -217,10 +233,21 @@ pub fn show_packet_trace(
                 }
             }
             ui.separator();
+            let trailing_w = if state.firewall_tab != FirewallTab::Rules {
+                240.0
+            } else {
+                136.0
+            };
+            let rem = ui.available_width();
+            let filter_w = if rem >= trailing_w + 150.0 {
+                (rem - trailing_w).clamp(150.0, 320.0)
+            } else {
+                (ui.max_rect().width() - trailing_w).clamp(140.0, 300.0)
+            };
             ui.add(
                 egui::TextEdit::singleline(&mut state.packet_filter)
                     .hint_text("Filter by app, domain, IP, or port…")
-                    .desired_width(220.0),
+                    .desired_width(filter_w),
             );
             if state.firewall_tab != FirewallTab::Rules {
                 ui.checkbox(&mut state.threats_only, "Threats only");
@@ -238,32 +265,6 @@ pub fn show_packet_trace(
             {
                 state.start_feed_update(ui.ctx());
                 state.start_dns_refresh(active_remote_ips.clone(), ui.ctx());
-            }
-            let feed_label = format!(
-                "Blocklist: {} IPs · {} domains",
-                state.threat_feed.malicious_ips.len(),
-                state.threat_feed.malicious_domains.len()
-            );
-            status_badge(
-                ui,
-                &feed_label,
-                if state.threat_feed.malicious_ips.is_empty() {
-                    WARN
-                } else {
-                    GOOD
-                },
-            );
-            if let Some((dom, priv_p, pub_p)) = state.fw_profiles {
-                let any_on = dom || priv_p || pub_p;
-                status_badge(
-                    ui,
-                    if any_on {
-                        "Windows Firewall: On"
-                    } else {
-                        "Windows Firewall: Off"
-                    },
-                    if any_on { GOOD } else { WARN },
-                );
             }
         });
         ui.add_space(6.0);
@@ -291,6 +292,7 @@ pub fn show_packet_trace(
             FirewallTab::Apps => {
                 egui::ScrollArea::vertical()
                     .id_salt("firewall_apps_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| match &data.connections {
                         None => {
                             ui.weak("Loading live TCP/UDP connections…");
@@ -433,49 +435,66 @@ pub fn show_packet_trace(
                                 let expanded = state.fw_expanded_apps.contains(&app.key);
 
                                 crate::theme::panel(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let arrow = if expanded { "▾" } else { "▸" };
-                                        if ui
-                                            .small_button(arrow)
-                                            .on_hover_text("Show active connections & domains")
-                                            .clicked()
-                                        {
-                                            if expanded {
-                                                state.fw_expanded_apps.remove(&app.key);
-                                            } else {
-                                                state.fw_expanded_apps.insert(app.key.clone());
-                                            }
-                                        }
-                                        draw_app_icon(ui, data, app.path);
-                                        ui.strong(app.name);
-                                        ui.weak(format!(
-                                            "{} conn · {} PID · ↓{}/s ↑{}/s",
-                                            app.conn_count,
-                                            app.pids.len(),
-                                            format_bytes(app.rx_rate),
-                                            format_bytes(app.tx_rate),
-                                        ));
-                                        if !app.domains.is_empty() {
-                                            let preview: Vec<&str> = app
-                                                .domains
-                                                .iter()
-                                                .take(2)
-                                                .map(String::as_str)
-                                                .collect();
-                                            let extra = if app.domains.len() > 2 {
-                                                format!(" +{}", app.domains.len() - 2)
-                                            } else {
-                                                String::new()
-                                            };
-                                            ui.weak(format!("DNS: {}{extra}", preview.join(", ")));
-                                        }
-                                        if !app.threats.is_empty() {
-                                            status_badge(ui, &app.threats.join(" · "), BAD);
-                                        } else if is_blocked {
-                                            status_badge(ui, "Blocked", WARN);
-                                        } else {
-                                            status_badge(ui, "Allowed", GOOD);
-                                        }
+                                    ui.horizontal(|ui| {
+                                        let left_max = (ui.available_width() - 92.0).max(120.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(left_max);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let arrow = if expanded { "▾" } else { "▸" };
+                                                if ui
+                                                    .small_button(arrow)
+                                                    .on_hover_text(
+                                                        "Show active connections & domains",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if expanded {
+                                                        state.fw_expanded_apps.remove(&app.key);
+                                                    } else {
+                                                        state
+                                                            .fw_expanded_apps
+                                                            .insert(app.key.clone());
+                                                    }
+                                                }
+                                                draw_app_icon(ui, data, app.path);
+                                                ui.strong(app.name);
+                                                ui.weak(format!(
+                                                    "{} conn · {} PID · ↓{}/s ↑{}/s",
+                                                    app.conn_count,
+                                                    app.pids.len(),
+                                                    format_bytes(app.rx_rate),
+                                                    format_bytes(app.tx_rate),
+                                                ));
+                                                if !app.domains.is_empty() {
+                                                    let preview: Vec<&str> = app
+                                                        .domains
+                                                        .iter()
+                                                        .take(2)
+                                                        .map(String::as_str)
+                                                        .collect();
+                                                    let extra = if app.domains.len() > 2 {
+                                                        format!(" +{}", app.domains.len() - 2)
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    ui.weak(format!(
+                                                        "DNS: {}{extra}",
+                                                        preview.join(", ")
+                                                    ));
+                                                }
+                                                if !app.threats.is_empty() {
+                                                    status_badge(
+                                                        ui,
+                                                        &app.threats.join(" · "),
+                                                        BAD,
+                                                    );
+                                                } else if is_blocked {
+                                                    status_badge(ui, "Blocked", WARN);
+                                                } else {
+                                                    status_badge(ui, "Allowed", GOOD);
+                                                }
+                                            });
+                                        });
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -555,6 +574,7 @@ pub fn show_packet_trace(
             FirewallTab::Connections => {
                 egui::ScrollArea::vertical()
                     .id_salt("packet_trace_table_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| match &data.connections {
                         None => {
                             ui.weak("Loading live TCP/UDP connections…");
@@ -691,6 +711,7 @@ pub fn show_packet_trace(
             FirewallTab::Ports => {
                 egui::ScrollArea::vertical()
                     .id_salt("firewall_ports_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| match &data.connections {
                         None => {
                             ui.weak("Loading listening ports…");
@@ -788,10 +809,11 @@ pub fn show_packet_trace(
                         state.start_fw_rules_refresh(ui.ctx());
                     }
                     ui.separator();
+                    let ip_w = (ui.available_width() - 96.0).clamp(150.0, 260.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.fw_custom_ip)
                             .hint_text("Block IP address (e.g. 203.0.113.5)…")
-                            .desired_width(210.0),
+                            .desired_width(ip_w),
                     );
                     if ui.button("Block IP").clicked() {
                         let ip = state.fw_custom_ip.trim().to_owned();
@@ -815,6 +837,7 @@ pub fn show_packet_trace(
                 let mut remove_name: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("firewall_rules_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let filtered: Vec<&wtm_core::firewall::FirewallRuleInfo> = state
                             .fw_rules

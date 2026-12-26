@@ -1278,14 +1278,7 @@ impl SecurityCenterState {
 }
 
 fn status_badge(ui: &mut Ui, label: &str, color: Color32) {
-    let text_color = crate::theme::text_color(ui, color);
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.16))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).small().strong().color(text_color));
-        });
+    crate::theme::pill(ui, color, label);
 }
 
 fn severity_color(sev: Severity) -> Color32 {

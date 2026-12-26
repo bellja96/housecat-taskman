@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.1] - 2026-12-26
+
+### Fixed
+
+- **Dynamic Single-Line Status Badges & Responsive Firewall Layout**: Replaced `egui::Frame`-wrapped status pills in `theme::pill`, `theme::ios_toggle_row`, and `security_center::status_badge` with pre-measured atomic single-line pill geometry so badges wrap intact onto a new row instead of collapsing into vertical 1-letter-per-line columns at the right edge of the window and pushing connection rows out of view.
+- **Consolidated Firewall Status Strip & Dynamic Filter Sizing**: Moved **Blocklist**, **Windows Firewall**, and **Shared Firewall** status pills into the top Firewall status banner, gave the **Network Connections & Rules** filter bar and IP block field dynamic widths across narrow and wide windows, pinned per-app **Allow / Block** actions cleanly to the right edge, and expanded connection tables to fill the available card space.
+
 ## [3.1.0] - 2026-12-25
 
 ### Changed
