@@ -416,7 +416,7 @@ const BUILTIN_VAULTS: &[BuiltinSpec] = &[
         allowed_exes: &["steam.exe", "steamwebhelper.exe", "steamservice.exe"],
         allowed_publishers: &["valve corp", "valve"],
         allowed_path_hints: &[r"\steam\"],
-        allowed_summary: "steam.exe (Valve)",
+        allowed_summary: "steam.exe (Valve) · Discord (read-only)",
         guard_all_files: true,
     },
     BuiltinSpec {
@@ -818,6 +818,57 @@ fn is_authorized_vault_owner(
             .iter()
             .any(|hint| ident.exe_path_lower.contains(hint));
     publisher_ok || path_ok
+}
+
+/// Verifies that `ident` is an official Authenticode-signed Discord client or
+/// helper binary running from Discord's legitimate install directory (never an
+/// unsigned impostor or a binary placed in Temp/Downloads/Public).
+fn is_verified_discord_reader(ident: &PidIdentity) -> bool {
+    if is_abused_lolbin_or_script_engine(&ident.exe_name_lower) {
+        return false;
+    }
+    let signed_by_discord = ident.signer_lower.contains("discord inc");
+    if !signed_by_discord {
+        return false;
+    }
+    let untrusted_staging = ident.exe_path_lower.contains(r"\appdata\local\temp\")
+        || ident.exe_path_lower.contains(r"\downloads\")
+        || ident.exe_path_lower.contains(r"\users\public\");
+    if untrusted_staging {
+        return false;
+    }
+    ident.exe_path_lower.contains(r"\appdata\local\discord")
+        || ident.exe_path_lower.contains(r"\program files\discord")
+        || ident
+            .exe_path_lower
+            .contains(r"\program files (x86)\discord")
+        || ident
+            .exe_path_lower
+            .contains(r"\program files\common files\discord\")
+}
+
+/// Evaluates whether `ident` is permitted to perform the requested read or
+/// write operation (`is_write`) against `vault`.
+///
+/// Built-in cross-app policy:
+/// - Official Authenticode-signed **Discord** binaries are allowed **read-only**
+///   access to **Steam** (`vault.id == "steam"`) so Discord's on-launch Steam
+///   account/library integration works seamlessly without false holds, while any
+///   write, creation, overwrite, rename, or deletion by Discord inside Steam's
+///   vault is still caught and halted for user approval.
+fn is_authorized_vault_access(
+    ident: &PidIdentity,
+    vault: &ActiveVaultRule,
+    is_write: bool,
+    exceptions: &[TrustedVaultException],
+) -> bool {
+    if is_authorized_vault_owner(ident, vault, exceptions) {
+        return true;
+    }
+    if !is_write && vault.id == "steam" && is_verified_discord_reader(ident) {
+        return true;
+    }
+    false
 }
 
 fn now_unix() -> u64 {
@@ -1261,7 +1312,7 @@ fn vault_worker_loop(shared: Arc<SharedVaultState>, rx: mpsc::Receiver<FileOpenE
             .map(|p| p.trusted_exceptions.clone())
             .unwrap_or_default();
 
-        if is_authorized_vault_owner(&ident, &vault, &exceptions) {
+        if is_authorized_vault_access(&ident, &vault, ev.is_write, &exceptions) {
             continue;
         }
 
@@ -1275,12 +1326,18 @@ fn vault_worker_loop(shared: Arc<SharedVaultState>, rx: mpsc::Receiver<FileOpenE
             continue;
         }
 
+        let is_readonly_peer_write =
+            ev.is_write && vault.id == "steam" && is_verified_discord_reader(&ident);
+
         // UNAUTHORIZED ACCESS TO PROTECTED VAULT DETECTED:
         // 1. Immediately suspend the offending process in memory.
         let held_pids = suspend_pids(&[ev.pid]);
         // 2. Block outbound network access for non-Windows binaries so stolen
-        //    cookies/tokens cannot be exfiltrated even by sibling processes.
-        let can_fw_block = !ident.exe_path.is_empty()
+        //    cookies/tokens cannot be exfiltrated (skip pre-blocking signed
+        //    read-only-allowed peers like Discord on a write-approval hold so
+        //    allowing/denying the write doesn't disrupt voice/chat rules).
+        let can_fw_block = !is_readonly_peer_write
+            && !ident.exe_path.is_empty()
             && !ident.exe_path_lower.starts_with(r"c:\windows\");
         let fw_blocked = if can_fw_block {
             wtm_sys::firewall::block(&ident.exe_path).is_ok()
@@ -1291,11 +1348,20 @@ fn vault_worker_loop(shared: Arc<SharedVaultState>, rx: mpsc::Receiver<FileOpenE
         shared.attacks_blocked.fetch_add(1, Ordering::Relaxed);
         let ts = now_unix();
         let hold_id = format!("vault-{ts}-{}-{}", ev.pid, vault.id);
-        let action = match (!held_pids.is_empty(), fw_blocked) {
-            (true, true) => "Paused & Firewall Blocked".to_owned(),
-            (true, false) => "Paused in Memory".to_owned(),
-            (false, true) => "Detected & Firewall Blocked".to_owned(),
-            (false, false) => "Unauthorized Access Detected".to_owned(),
+        let action = if ev.is_write {
+            match (!held_pids.is_empty(), fw_blocked) {
+                (true, true) => "Write Paused & Firewall Blocked".to_owned(),
+                (true, false) => "Write Paused for Approval".to_owned(),
+                (false, true) => "Write Detected & Firewall Blocked".to_owned(),
+                (false, false) => "Unauthorized Write Detected".to_owned(),
+            }
+        } else {
+            match (!held_pids.is_empty(), fw_blocked) {
+                (true, true) => "Paused & Firewall Blocked".to_owned(),
+                (true, false) => "Paused in Memory".to_owned(),
+                (false, true) => "Detected & Firewall Blocked".to_owned(),
+                (false, false) => "Unauthorized Access Detected".to_owned(),
+            }
         };
 
         let proc_display = Path::new(&ident.exe_path)
@@ -1424,5 +1490,65 @@ mod tests {
             catalog_or_ms_os: false,
         };
         assert!(is_authorized_vault_owner(&bitdefender, &rule, &[]));
+    }
+
+    #[test]
+    fn signed_discord_has_read_only_steam_exception_while_writes_and_impostors_are_blocked() {
+        let steam = ActiveVaultRule {
+            id: "steam".into(),
+            label: "Steam".into(),
+            category: "Game Launcher".into(),
+            folder: r"C:\Program Files (x86)\Steam\config".into(),
+            folder_lower: r"c:\program files (x86)\steam\config\".into(),
+            allowed_exes: vec!["steam.exe".into(), "steamwebhelper.exe".into()],
+            allowed_publishers: vec!["valve".into()],
+            allowed_path_hints: vec![r"\steam\".into()],
+            allowed_summary: "steam.exe (Valve) · Discord (read-only)".into(),
+            guard_all_files: true,
+            custom: false,
+        };
+        let chrome = chrome_rule();
+
+        let signed_discord = PidIdentity {
+            exe_name_lower: "discord.exe".into(),
+            exe_path: r"C:\Users\login\AppData\Local\Discord\phoenix-2.0.102170\Discord.exe".into(),
+            exe_path_lower:
+                r"c:\users\login\appdata\local\discord\phoenix-2.0.102170\discord.exe".into(),
+            signer: Some("Discord Inc.".into()),
+            signer_lower: "discord inc.".into(),
+            catalog_or_ms_os: false,
+        };
+
+        // 1. Signed Discord reading Steam files (`is_write == false`) is allowed!
+        assert!(is_authorized_vault_access(&signed_discord, &steam, false, &[]));
+
+        // 2. Signed Discord writing/modifying Steam files (`is_write == true`) MUST be caught and halted!
+        assert!(!is_authorized_vault_access(&signed_discord, &steam, true, &[]));
+
+        // 3. Signed Discord reading Chrome cookies (`chrome`) MUST still be blocked!
+        assert!(!is_authorized_vault_access(&signed_discord, &chrome, false, &[]));
+
+        // 4. Unsigned impostor `Discord.exe` reading Steam MUST be blocked!
+        let fake_discord = PidIdentity {
+            exe_name_lower: "discord.exe".into(),
+            exe_path: r"C:\Users\login\AppData\Local\Discord\app-1.0\Discord.exe".into(),
+            exe_path_lower: r"c:\users\login\appdata\local\discord\app-1.0\discord.exe".into(),
+            signer: None,
+            signer_lower: String::new(),
+            catalog_or_ms_os: false,
+        };
+        assert!(!is_authorized_vault_access(&fake_discord, &steam, false, &[]));
+
+        // 5. Real Steam owner (`steam.exe`) can both read and write Steam files!
+        let real_steam = PidIdentity {
+            exe_name_lower: "steam.exe".into(),
+            exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            exe_path_lower: r"c:\program files (x86)\steam\steam.exe".into(),
+            signer: Some("Valve Corp.".into()),
+            signer_lower: "valve corp.".into(),
+            catalog_or_ms_os: false,
+        };
+        assert!(is_authorized_vault_access(&real_steam, &steam, false, &[]));
+        assert!(is_authorized_vault_access(&real_steam, &steam, true, &[]));
     }
 }

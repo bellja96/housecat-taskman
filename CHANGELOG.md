@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.2] - 2026-12-26
+
+### Changed
+
+- **Read-Only Discord → Steam Vault Guard Exception & Kernel Write Detection**: Extended `FileOpenTracer` (`Microsoft-Windows-Kernel-File`) to distinguish read-only file opens (`FILE_OPEN`) from creations, overwrites, truncations, delete-on-close, `CreateNewFile`, `DeletePath`, `RenamePath`, and `Write` operations on watched vault `FileObject` handles, and added a built-in read-only exception allowing official Authenticode-signed **Discord** binaries (`Discord Inc.`) to read **Steam** configuration/library files on launch without triggering false holds — while still catching and pausing any write, modification, rename, or deletion attempt to Steam's files for user approval.
+
 ## [3.2.1] - 2026-12-26
 
 ### Fixed
