@@ -8,10 +8,10 @@ use core::ffi::c_void;
 use windows::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::core::PCWSTR;
@@ -62,7 +62,28 @@ pub fn get(url: &str, user_agent: &str) -> Result<(u16, Vec<u8>)> {
         bytes: 512 << 20,
         time: std::time::Duration::from_secs(15 * 60),
     };
-    request("GET", url, &[], None, user_agent, 30_000, limit, true)
+    let (status, body, _) = request_with_etag("GET", url, &[], None, user_agent, 30_000, limit, true)?;
+    Ok((status, body))
+}
+
+/// Conditional GET with bounded response size (`max_bytes`) and optional
+/// `If-None-Match` ETag header (following CDN redirects). Returns
+/// `(status, body, etag)` where `status == 304` yields an empty `body`.
+pub fn get_conditional(
+    url: &str,
+    if_none_match: Option<&str>,
+    user_agent: &str,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>, Option<String>)> {
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(tag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("If-None-Match", tag));
+    }
+    let limit = Limit {
+        bytes: max_bytes,
+        time: std::time::Duration::from_secs(120),
+    };
+    request_with_etag("GET", url, &headers, None, user_agent, 30_000, limit, true)
 }
 
 /// Bounded update metadata: one MiB, with a 15-second overall deadline and
@@ -148,6 +169,30 @@ fn request(
     limit: Limit,
     follow_redirects: bool,
 ) -> Result<(u16, Vec<u8>)> {
+    let (status, out, _) = request_with_etag(
+        method,
+        url,
+        extra_headers,
+        body,
+        user_agent,
+        timeout_ms,
+        limit,
+        follow_redirects,
+    )?;
+    Ok((status, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_with_etag(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<(&str, &[u8])>,
+    user_agent: &str,
+    timeout_ms: i32,
+    limit: Limit,
+    follow_redirects: bool,
+) -> Result<(u16, Vec<u8>, Option<String>)> {
     if let Some((name, _)) = extra_headers.iter().find(|(n, v)| !header_ok(n, v)) {
         return Err(windows::core::Error::new(
             windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult(),
@@ -250,6 +295,44 @@ fn request(
             &mut len,
             std::ptr::null_mut(),
         )?;
+        let mut etag_bytes = 0u32;
+        let _ = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_ETAG,
+            PCWSTR::null(),
+            None,
+            &mut etag_bytes,
+            std::ptr::null_mut(),
+        );
+        let etag = if etag_bytes > 0 && etag_bytes <= 1024 {
+            let mut wbuf = vec![0u16; (etag_bytes as usize).div_ceil(2) + 1];
+            let mut actual = (wbuf.len() * 2) as u32;
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_ETAG,
+                PCWSTR::null(),
+                Some(wbuf.as_mut_ptr().cast()),
+                &mut actual,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+            {
+                let units = (actual as usize) / 2;
+                let trimmed = wbuf[..units.min(wbuf.len())]
+                    .split(|&c| c == 0)
+                    .next()
+                    .unwrap_or(&[]);
+                let s = String::from_utf16_lossy(trimmed).trim().to_owned();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if status == 304 {
+            return Ok((304, Vec::new(), etag));
+        }
         let mut body = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -279,7 +362,7 @@ fn request(
                 .into());
             }
         }
-        Ok((status as u16, body))
+        Ok((status as u16, body, etag))
     }
 }
 
@@ -507,5 +590,27 @@ Content-Length: 100
             hex(sha256(b"abc").unwrap()),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn conditional_get_sends_if_none_match_and_reads_etag() {
+        let (port, server) = serve(vec![
+            "HTTP/1.1 200 OK\r\nETag: \"forge-v1\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            "HTTP/1.1 304 Not Modified\r\nETag: \"forge-v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let url = format!("http://127.0.0.1:{port}/core.zip");
+        let (s1, b1, tag1) = get_conditional(&url, None, "wtm-test", 1024).unwrap();
+        assert_eq!(s1, 200);
+        assert_eq!(b1, b"hello");
+        assert_eq!(tag1.as_deref(), Some("\"forge-v1\""));
+
+        let (s2, b2, tag2) = get_conditional(&url, tag1.as_deref(), "wtm-test", 1024).unwrap();
+        assert_eq!(s2, 304);
+        assert!(b2.is_empty());
+        assert_eq!(tag2.as_deref(), Some("\"forge-v1\""));
+
+        let reqs = server.join().unwrap();
+        assert!(!reqs[0].contains("If-None-Match"));
+        assert!(reqs[1].contains("If-None-Match: \"forge-v1\""));
     }
 }

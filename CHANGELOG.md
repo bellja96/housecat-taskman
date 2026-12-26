@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.3] - 2026-12-26
+
+### Added
+
+- **YARA-Forge Core Ruleset Integration & Auto-Update**: Added automatic downloading, `ETag` (`If-None-Match` / `304 Not Modified`) caching, and in-memory CRC-32-verified `.zip` unpacking of **`YARA-Forge: Core Ruleset`** (`yara-forge-rules-core.zip`) alongside the 6 curated Nextron `Signature-Base` feeds in **Housecat Security Updates**, with strict compressed (`16 MiB`) and decompressed (`32 MiB`) safety caps and path-free extraction.
+- **Single-Pass 24-Bit Trigram YARA Index (`CompiledYaraRuleSet`)**: Added a compiled multi-pattern trigram pre-filter index, cross-feed rule-name deduplication, fingerprint-cached `Arc<CompiledYaraRuleSet>` sharing, `$var in (low..high)` range conditions, and offset arithmetic so Real-Time File Shield, App Launch Guard, Firewall app inspection, and On-Demand scans evaluate thousands of YARA-Forge Core rules in a single memory pass.
+
+### Security
+
+- **Strict Whole-Rule YARA Compiler Guard**: Hardened `compile_yara_rules` to reject any rule containing unparsed regex/base64/xor string modifiers, undefined string references, or external module/filepath variables in its entirety rather than evaluating a partial rule subset, preventing false positives across large multi-source community bundles.
+
 ## [3.1.2] - 2026-12-26
 
 ### Added

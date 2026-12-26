@@ -4,6 +4,7 @@
 //! - PID- and path-verified loopback resident daemon client (`127.0.0.1:3310`)
 //! - HTTPS-verified, atomic hourly & on-demand signature updater
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -11,6 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -18,13 +20,23 @@ use wtm_sys::control::{Access, ProcessHandle};
 use wtm_sys::modules::{Signature, signature};
 use wtm_sys::net::{Protocol, TcpState, connections};
 
-pub use crate::yara::{CompiledYaraRule as SimpleYaraRule, compile_yara_rules};
+pub use crate::yara::{
+    CompiledYaraRule as SimpleYaraRule, CompiledYaraRuleSet, compile_yara_rules,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const USER_AGENT: &str = concat!("HousecatTaskMan/", env!("CARGO_PKG_VERSION"));
 const MAX_YARA_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_YARA_FEED_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_YARA_FORGE_ZIP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_YARA_FORGE_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const RESIDENT_ENGINE_PORT: u16 = 3310;
+
+pub const YARA_FORGE_CORE_ID: &str = "yara_forge_core";
+pub const YARA_FORGE_CORE_LABEL: &str = "YARA-Forge: Core Ruleset";
+pub const YARA_FORGE_CORE_CATEGORY: &str = "Multi-Source Core (Low-FP)";
+pub const YARA_FORGE_CORE_ZIP_URL: &str =
+    "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip";
 
 /// Specification for a curated, low-false-positive open-source YARA rule feed.
 #[derive(Debug, Clone, Copy)]
@@ -398,48 +410,323 @@ fn find_yara_feed_file(feed_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn inspect_yara_feeds() -> (Vec<YaraFeedStatus>, usize) {
-    let mut statuses = Vec::with_capacity(YARA_COMMUNITY_FEEDS.len());
-    let mut total = 0usize;
-    for feed in YARA_COMMUNITY_FEEDS {
+#[derive(Clone)]
+struct CachedYaraState {
+    fingerprint: Vec<(PathBuf, u64, u64)>,
+    ruleset: Arc<CompiledYaraRuleSet>,
+    feeds: Vec<YaraFeedStatus>,
+    builtin_count: usize,
+    community_count: usize,
+}
+
+fn yara_cache() -> &'static Mutex<Option<CachedYaraState>> {
+    static CACHE: OnceLock<Mutex<Option<CachedYaraState>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn all_yara_feed_specs() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut specs: Vec<(&'static str, &'static str, &'static str)> = YARA_COMMUNITY_FEEDS
+        .iter()
+        .map(|f| (f.id, f.label, f.category))
+        .collect();
+    specs.push((
+        YARA_FORGE_CORE_ID,
+        YARA_FORGE_CORE_LABEL,
+        YARA_FORGE_CORE_CATEGORY,
+    ));
+    specs
+}
+
+fn compute_yara_disk_fingerprint() -> Vec<(PathBuf, u64, u64)> {
+    let mut fp = Vec::new();
+    for (id, _, _) in all_yara_feed_specs() {
+        if let Some(p) = find_yara_feed_file(id)
+            && let Ok(meta) = fs::metadata(&p)
+        {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            fp.push((p, meta.len(), mtime));
+        }
+    }
+    fp
+}
+
+fn load_or_compile_yara_state() -> CachedYaraState {
+    let fp = compute_yara_disk_fingerprint();
+    if let Ok(guard) = yara_cache().lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.fingerprint == fp
+    {
+        return cached.clone();
+    }
+
+    let builtins = builtin_yara_rules();
+    let builtin_count = builtins.len();
+    let mut seen_names: HashSet<String> = builtins.iter().map(|r| r.name.clone()).collect();
+    let mut all_rules = builtins;
+    let mut feeds = Vec::new();
+
+    for (id, label, category) in all_yara_feed_specs() {
         let mut count = 0usize;
         let mut downloaded = false;
-        if let Some(path) = find_yara_feed_file(feed.id)
+        if let Some(path) = find_yara_feed_file(id)
             && let Ok(text) = fs::read_to_string(&path)
         {
             downloaded = true;
-            count = compile_yara_rules(&text).len();
+            let parsed = compile_yara_rules(&text);
+            count = parsed.len();
+            for rule in parsed {
+                if seen_names.insert(rule.name.clone()) {
+                    all_rules.push(rule);
+                }
+            }
         }
-        total += count;
-        statuses.push(YaraFeedStatus {
-            id: feed.id.to_owned(),
-            label: feed.label.to_owned(),
-            category: feed.category.to_owned(),
+        feeds.push(YaraFeedStatus {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            category: category.to_owned(),
             rule_count: count,
             downloaded,
         });
     }
-    (statuses, total)
+
+    let ruleset = Arc::new(CompiledYaraRuleSet::from_rules(all_rules));
+    let community_count = ruleset.len().saturating_sub(builtin_count);
+    let state = CachedYaraState {
+        fingerprint: fp,
+        ruleset,
+        feeds,
+        builtin_count,
+        community_count,
+    };
+    if let Ok(mut guard) = yara_cache().lock() {
+        *guard = Some(state.clone());
+    }
+    state
 }
 
-fn load_community_yara_rules() -> Vec<SimpleYaraRule> {
-    let mut rules = Vec::new();
-    for feed in YARA_COMMUNITY_FEEDS {
-        if let Some(path) = find_yara_feed_file(feed.id)
-            && let Ok(text) = fs::read_to_string(&path)
-        {
-            rules.extend(compile_yara_rules(&text));
+/// Returns the deduplicated, multi-pattern indexed YARA ruleset (built-in core
+/// rules + 6 Signature-Base feeds + YARA-Forge Core ruleset), cached in memory
+/// by on-disk file fingerprint so reloads and scans stay instantaneous.
+pub fn load_yara_ruleset() -> Arc<CompiledYaraRuleSet> {
+    load_or_compile_yara_state().ruleset
+}
+
+/// Built-in high-signal YARA rules (always loaded even offline), plus any
+/// downloaded community & YARA-Forge Core `.yar` rules (deduplicated by name).
+pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
+    load_yara_ruleset().rules().to_vec()
+}
+
+/// Safely extracts the `.yar` ruleset in memory from a ZIP archive (such as
+/// `yara-forge-rules-core.zip`) with zero filesystem extraction, Zip-Slip
+/// immunity, strict `max_uncompressed_bytes` zip-bomb protection, and CRC-32
+/// verification.
+pub fn extract_yar_from_zip(
+    zip_bytes: &[u8],
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if zip_bytes.len() < 22 {
+        return Err("archive too small to be a valid ZIP".into());
+    }
+    let min_eocd = zip_bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    for pos in (min_eocd..=zip_bytes.len() - 22).rev() {
+        if zip_bytes[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
+            let comment_len =
+                usize::from(u16::from_le_bytes([zip_bytes[pos + 20], zip_bytes[pos + 21]]));
+            if pos + 22 + comment_len == zip_bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
         }
     }
-    rules
-}
+    let eocd = eocd_pos.ok_or_else(|| "ZIP End of Central Directory not found".to_owned())?;
+    let total_entries = usize::from(u16::from_le_bytes([
+        zip_bytes[eocd + 10],
+        zip_bytes[eocd + 11],
+    ]));
+    let cd_size = u32::from_le_bytes([
+        zip_bytes[eocd + 12],
+        zip_bytes[eocd + 13],
+        zip_bytes[eocd + 14],
+        zip_bytes[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        zip_bytes[eocd + 16],
+        zip_bytes[eocd + 17],
+        zip_bytes[eocd + 18],
+        zip_bytes[eocd + 19],
+    ]) as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd)
+        .ok_or_else(|| "ZIP Central Directory bounds invalid".to_owned())?;
 
-/// Built-in high-signal YARA-X rules (always loaded even offline), plus any
-/// downloaded community `.yar` rules.
-pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
-    let mut rules = builtin_yara_rules();
-    rules.extend(load_community_yara_rules());
-    rules
+    struct Candidate {
+        preferred: bool,
+        method: u16,
+        crc32: u32,
+        comp_size: usize,
+        uncomp_size: usize,
+        local_off: usize,
+    }
+
+    let mut chosen: Option<Candidate> = None;
+    let mut cur = cd_offset;
+    for _ in 0..total_entries {
+        if cur + 46 > cd_end {
+            return Err("truncated ZIP Central Directory entry".into());
+        }
+        if zip_bytes[cur..cur + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            return Err("invalid ZIP Central Directory signature".into());
+        }
+        let gp_flags = u16::from_le_bytes([zip_bytes[cur + 8], zip_bytes[cur + 9]]);
+        let method = u16::from_le_bytes([zip_bytes[cur + 10], zip_bytes[cur + 11]]);
+        let crc32 = u32::from_le_bytes([
+            zip_bytes[cur + 16],
+            zip_bytes[cur + 17],
+            zip_bytes[cur + 18],
+            zip_bytes[cur + 19],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            zip_bytes[cur + 20],
+            zip_bytes[cur + 21],
+            zip_bytes[cur + 22],
+            zip_bytes[cur + 23],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            zip_bytes[cur + 24],
+            zip_bytes[cur + 25],
+            zip_bytes[cur + 26],
+            zip_bytes[cur + 27],
+        ]) as usize;
+        let name_len = usize::from(u16::from_le_bytes([zip_bytes[cur + 28], zip_bytes[cur + 29]]));
+        let extra_len = usize::from(u16::from_le_bytes([zip_bytes[cur + 30], zip_bytes[cur + 31]]));
+        let comment_len =
+            usize::from(u16::from_le_bytes([zip_bytes[cur + 32], zip_bytes[cur + 33]]));
+        let local_off = u32::from_le_bytes([
+            zip_bytes[cur + 42],
+            zip_bytes[cur + 43],
+            zip_bytes[cur + 44],
+            zip_bytes[cur + 45],
+        ]) as usize;
+
+        let name_end = cur
+            .checked_add(46)
+            .and_then(|x| x.checked_add(name_len))
+            .filter(|&e| e <= cd_end)
+            .ok_or_else(|| "ZIP entry name exceeds Central Directory".to_owned())?;
+        let raw_name = String::from_utf8_lossy(&zip_bytes[cur + 46..name_end]);
+        cur = name_end
+            .checked_add(extra_len)
+            .and_then(|x| x.checked_add(comment_len))
+            .filter(|&e| e <= cd_end)
+            .ok_or_else(|| "ZIP entry metadata exceeds Central Directory".to_owned())?;
+
+        // Ignore directory paths completely (immune to `../` Zip-Slip traversal).
+        let base = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let base_lo = base.to_ascii_lowercase();
+        if base.is_empty() || !(base_lo.ends_with(".yar") || base_lo.ends_with(".yara")) {
+            continue;
+        }
+        if (gp_flags & 0x01) != 0 {
+            return Err("encrypted ZIP entries are not supported".into());
+        }
+        let preferred = base_lo == "yara-rules-core.yar";
+        if chosen.as_ref().is_none_or(|prev| preferred && !prev.preferred) {
+            chosen = Some(Candidate {
+                preferred,
+                method,
+                crc32,
+                comp_size,
+                uncomp_size,
+                local_off,
+            });
+        }
+    }
+
+    let cand = chosen.ok_or_else(|| "no .yar file found inside ZIP archive".to_owned())?;
+    if cand.uncomp_size > max_uncompressed_bytes {
+        return Err(format!(
+            "uncompressed .yar size ({}) exceeds safety cap ({max_uncompressed_bytes})",
+            cand.uncomp_size
+        ));
+    }
+    if cand
+        .local_off
+        .checked_add(30)
+        .is_none_or(|end| end > cd_offset)
+    {
+        return Err("ZIP Local File Header offset out of bounds".into());
+    }
+    if zip_bytes[cand.local_off..cand.local_off + 4] != [0x50, 0x4B, 0x03, 0x04] {
+        return Err("invalid ZIP Local File Header signature".into());
+    }
+    let lfh_name_len = usize::from(u16::from_le_bytes([
+        zip_bytes[cand.local_off + 26],
+        zip_bytes[cand.local_off + 27],
+    ]));
+    let lfh_extra_len = usize::from(u16::from_le_bytes([
+        zip_bytes[cand.local_off + 28],
+        zip_bytes[cand.local_off + 29],
+    ]));
+    let data_start = cand
+        .local_off
+        .checked_add(30)
+        .and_then(|x| x.checked_add(lfh_name_len))
+        .and_then(|x| x.checked_add(lfh_extra_len))
+        .ok_or_else(|| "ZIP Local File Header overflow".to_owned())?;
+    let data_end = data_start
+        .checked_add(cand.comp_size)
+        .filter(|&end| end <= cd_offset)
+        .ok_or_else(|| "ZIP compressed data slice out of bounds".to_owned())?;
+    let compressed = &zip_bytes[data_start..data_end];
+
+    let out = match cand.method {
+        0 => {
+            if compressed.len() > max_uncompressed_bytes {
+                return Err("stored ZIP entry exceeds safety cap".into());
+            }
+            compressed.to_vec()
+        }
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed)
+                .take((max_uncompressed_bytes + 1) as u64);
+            let mut buf = Vec::with_capacity(cand.uncomp_size.min(max_uncompressed_bytes));
+            decoder
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("ZIP deflate error: {e}"))?;
+            if buf.len() > max_uncompressed_bytes {
+                return Err("decompressed ZIP payload exceeded safety cap".into());
+            }
+            buf
+        }
+        other => return Err(format!("unsupported ZIP compression method {other}")),
+    };
+
+    if out.len() != cand.uncomp_size {
+        return Err(format!(
+            "ZIP uncompressed length mismatch ({} != {})",
+            out.len(),
+            cand.uncomp_size
+        ));
+    }
+    let actual_crc = crc32fast::hash(&out);
+    if actual_crc != cand.crc32 {
+        return Err(format!(
+            "ZIP CRC-32 mismatch ({actual_crc:#010x} != {:#010x})",
+            cand.crc32
+        ));
+    }
+    Ok(out)
 }
 
 fn newest_mtime_in(dir: &Path, exts: &[&str]) -> u64 {
@@ -470,8 +757,7 @@ fn newest_mtime_in(dir: &Path, exts: &[&str]) -> u64 {
 
 /// Inspects current signature counts and local database files without network I/O.
 pub fn current_signature_status() -> SignatureStatus {
-    let builtin = builtin_yara_rules().len();
-    let (yara_feeds, community) = inspect_yara_feeds();
+    let state = load_or_compile_yara_state();
     let yara_mtime = candidate_signature_dirs()
         .into_iter()
         .map(|d| newest_mtime_in(&d.join("yara"), &["yar"]))
@@ -481,10 +767,10 @@ pub fn current_signature_status() -> SignatureStatus {
         .map(|db| newest_mtime_in(&db, &["cvd", "cld", "cud"]))
         .unwrap_or(0);
     SignatureStatus {
-        yara_rule_count: builtin + community,
-        yara_builtin_count: builtin,
-        yara_community_count: community,
-        yara_feeds,
+        yara_rule_count: state.ruleset.len(),
+        yara_builtin_count: state.builtin_count,
+        yara_community_count: state.community_count,
+        yara_feeds: state.feeds,
         yara_updated_at_unix: yara_mtime,
         engine_ready: find_engine_bin("clamscan.exe").is_some(),
         engine_db_files: list_engine_db_files(),
@@ -518,12 +804,13 @@ pub fn update_signatures_with_progress(
     let mut yara_updated = 0u64;
     let mut engine_updated = 0u64;
 
-    let feed_total = YARA_COMMUNITY_FEEDS.len();
-    let total_steps = feed_total + if engine_enabled { 2 } else { 1 };
+    let sig_base_total = YARA_COMMUNITY_FEEDS.len();
+    let yara_feed_total = sig_base_total + 1; // +1 for YARA-Forge Core
+    let total_steps = yara_feed_total + if engine_enabled { 2 } else { 1 };
 
     on_progress(SignatureUpdateProgress {
         stage: "Checking YARA rule feeds…".into(),
-        detail: format!("0 / {feed_total} rule feeds synced"),
+        detail: format!("0 / {yara_feed_total} rule feeds synced"),
         step: 0,
         total_steps,
         fraction: 0.04,
@@ -536,7 +823,7 @@ pub fn update_signatures_with_progress(
         for (idx, feed) in YARA_COMMUNITY_FEEDS.iter().enumerate() {
             let step = idx + 1;
             on_progress(SignatureUpdateProgress {
-                stage: format!("Downloading YARA rules ({step}/{feed_total})…"),
+                stage: format!("Downloading YARA rules ({step}/{yara_feed_total})…"),
                 detail: feed.label.to_owned(),
                 step,
                 total_steps,
@@ -572,19 +859,106 @@ pub fn update_signatures_with_progress(
                 _ => failed_feeds += 1,
             }
             on_progress(SignatureUpdateProgress {
-                stage: format!("Synced YARA rules ({step}/{feed_total})"),
+                stage: format!("Synced YARA rules ({step}/{yara_feed_total})"),
                 detail: feed.label.to_owned(),
                 step,
                 total_steps,
                 fraction: (step as f32 / total_steps as f32).clamp(0.08, 0.92),
             });
         }
+
+        // Step 7: YARA-Forge Core (`yara-forge-rules-core.zip`) with conditional ETag caching
+        // and bounded in-memory ZIP extraction + CRC-32 verification.
+        let forge_step = sig_base_total + 1;
+        let forge_target = dir.join(format!("{YARA_FORGE_CORE_ID}.yar"));
+        let forge_etag_path = dir.join(format!("{YARA_FORGE_CORE_ID}.etag"));
+        let cached_etag = if forge_target.is_file() {
+            fs::read_to_string(&forge_etag_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        on_progress(SignatureUpdateProgress {
+            stage: format!("Checking YARA-Forge Core ({forge_step}/{yara_feed_total})…"),
+            detail: YARA_FORGE_CORE_LABEL.to_owned(),
+            step: forge_step,
+            total_steps,
+            fraction: ((sig_base_total as f32 + 0.25) / total_steps as f32).clamp(0.1, 0.92),
+        });
+        match wtm_sys::http::get_conditional(
+            YARA_FORGE_CORE_ZIP_URL,
+            cached_etag.as_deref(),
+            USER_AGENT,
+            MAX_YARA_FORGE_ZIP_BYTES,
+        ) {
+            Ok((304, _, new_etag)) if forge_target.is_file() => {
+                if let Some(tag) = new_etag {
+                    let _ = fs::write(&forge_etag_path, tag);
+                }
+                ok_feeds += 1;
+                on_progress(SignatureUpdateProgress {
+                    stage: format!("YARA-Forge Core up to date ({forge_step}/{yara_feed_total})"),
+                    detail: "Cached Core ruleset matches latest upstream release".into(),
+                    step: forge_step,
+                    total_steps,
+                    fraction: (forge_step as f32 / total_steps as f32).clamp(0.1, 0.92),
+                });
+            }
+            Ok((200, zip_body, new_etag)) if !zip_body.is_empty() => {
+                on_progress(SignatureUpdateProgress {
+                    stage: format!("Extracting YARA-Forge Core ({forge_step}/{yara_feed_total})…"),
+                    detail: format!(
+                        "Verifying & unpacking {:.1} MiB Core archive…",
+                        zip_body.len() as f64 / (1024.0 * 1024.0)
+                    ),
+                    step: forge_step,
+                    total_steps,
+                    fraction: ((sig_base_total as f32 + 0.7) / total_steps as f32).clamp(0.1, 0.92),
+                });
+                match extract_yar_from_zip(&zip_body, MAX_YARA_FORGE_UNCOMPRESSED_BYTES) {
+                    Ok(yar_bytes) => {
+                        let text = String::from_utf8_lossy(&yar_bytes);
+                        if compile_yara_rules(&text).is_empty() {
+                            failed_feeds += 1;
+                        } else {
+                            let tmp = dir.join(format!("{YARA_FORGE_CORE_ID}.yar.tmp"));
+                            if fs::write(&tmp, &yar_bytes)
+                                .and_then(|()| fs::rename(&tmp, &forge_target))
+                                .is_ok()
+                            {
+                                if let Some(tag) = new_etag {
+                                    let _ = fs::write(&forge_etag_path, tag);
+                                }
+                                ok_feeds += 1;
+                            } else {
+                                let _ = fs::remove_file(&tmp);
+                                failed_feeds += 1;
+                            }
+                        }
+                    }
+                    Err(_) => failed_feeds += 1,
+                }
+                on_progress(SignatureUpdateProgress {
+                    stage: format!("Synced YARA-Forge Core ({forge_step}/{yara_feed_total})"),
+                    detail: YARA_FORGE_CORE_LABEL.to_owned(),
+                    step: forge_step,
+                    total_steps,
+                    fraction: (forge_step as f32 / total_steps as f32).clamp(0.1, 0.92),
+                });
+            }
+            _ => failed_feeds += 1,
+        }
+
         if ok_feeds > 0 {
             yara_updated = now;
             if failed_feeds == 0 {
-                messages.push(format!("YARA rules updated (all {ok_feeds} feeds)"));
+                messages.push(format!(
+                    "YARA rules + YARA-Forge Core updated (all {ok_feeds} feeds)"
+                ));
             } else {
-                messages.push(format!("YARA rules updated ({ok_feeds}/{feed_total} feeds)"));
+                messages.push(format!("YARA rules updated ({ok_feeds}/{yara_feed_total} feeds)"));
             }
         } else {
             messages.push("YARA feeds offline (using cached & built-in rules)".to_owned());
@@ -594,8 +968,8 @@ pub fn update_signatures_with_progress(
     let scanner = find_engine_bin("clamscan.exe");
     let updater = find_engine_bin("freshclam.exe");
     if engine_enabled {
-        let db_step = feed_total + 1;
-        let base_frac = feed_total as f32 / total_steps as f32;
+        let db_step = yara_feed_total + 1;
+        let base_frac = yara_feed_total as f32 / total_steps as f32;
         let end_frac = db_step as f32 / total_steps as f32;
         on_progress(SignatureUpdateProgress {
             stage: "Downloading signature database…".into(),
@@ -697,8 +1071,7 @@ pub fn update_signatures_with_progress(
         fraction: 0.97,
     });
 
-    let builtin = builtin_yara_rules().len();
-    let (yara_feeds, community) = inspect_yara_feeds();
+    let compiled_state = load_or_compile_yara_state();
     let yara_mtime = if yara_updated > 0 {
         yara_updated
     } else {
@@ -723,10 +1096,10 @@ pub fn update_signatures_with_progress(
         fraction: 1.0,
     });
     SignatureStatus {
-        yara_rule_count: builtin + community,
-        yara_builtin_count: builtin,
-        yara_community_count: community,
-        yara_feeds,
+        yara_rule_count: compiled_state.ruleset.len(),
+        yara_builtin_count: compiled_state.builtin_count,
+        yara_community_count: compiled_state.community_count,
+        yara_feeds: compiled_state.feeds,
         yara_updated_at_unix: yara_mtime,
         engine_ready: scanner.is_some(),
         engine_db_files: list_engine_db_files(),
@@ -777,12 +1150,12 @@ pub fn scan_path_with_progress(
 
     let total_files = files.len();
     let use_daemon = engine_enabled && daemon_ping();
-    let rules = if yara_enabled {
-        let r = load_yara_rules();
-        report.yara_rules_loaded = r.len();
-        r
+    let ruleset = if yara_enabled {
+        let rs = load_yara_ruleset();
+        report.yara_rules_loaded = rs.len();
+        Some(rs)
     } else {
-        Vec::new()
+        None
     };
 
     if use_daemon {
@@ -817,20 +1190,18 @@ pub fn scan_path_with_progress(
         }
         report.files_scanned += 1;
 
-        if yara_enabled
+        if let Some(rs) = &ruleset
             && meta.len() <= MAX_YARA_FILE_BYTES
             && !is_trusted_microsoft_signed(file)
             && let Ok(bytes) = fs::read(file)
         {
-            for rule in &rules {
-                if rule.matches(&bytes) {
-                    report.detections.push(AvDetection {
-                        engine: "YARA-X".into(),
-                        rule: rule.name.clone(),
-                        path: file.to_string_lossy().into_owned(),
-                        detail: "Matched YARA-X signature rule".into(),
-                    });
-                }
+            for rule in rs.matching_rules(&bytes) {
+                report.detections.push(AvDetection {
+                    engine: "YARA-X".into(),
+                    rule: rule.name.clone(),
+                    path: file.to_string_lossy().into_owned(),
+                    detail: "Matched YARA-X signature rule".into(),
+                });
             }
         }
 
@@ -954,7 +1325,30 @@ fn collect_files_cancellable(
     }
 }
 
-/// Fast single-file YARA-X scan using preloaded compiled rules.
+/// Fast single-file YARA scan using the multi-pattern indexed ruleset
+/// (scans 5,000+ YARA-Forge Core + Signature-Base rules in a single pass).
+pub fn scan_single_file_yara_set(
+    path: &Path,
+    ruleset: &CompiledYaraRuleSet,
+) -> Option<AvDetection> {
+    if ruleset.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_YARA_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let rule = ruleset.first_match(&bytes)?;
+    Some(AvDetection {
+        engine: "YARA-X".into(),
+        rule: rule.name.clone(),
+        path: path.to_string_lossy().into_owned(),
+        detail: "Matched real-time YARA-X signature".into(),
+    })
+}
+
+/// Single-file YARA scan over a raw rule slice.
 pub fn scan_single_file_yara(path: &Path, rules: &[SimpleYaraRule]) -> Option<AvDetection> {
     if rules.is_empty() {
         return None;
@@ -1237,5 +1631,101 @@ rule Demo_Suspicious_Script {
         assert!(text.contains("DatabaseDirectory"));
         assert!(text.contains("DatabaseMirror database.clamav.net"));
         assert!(!text.contains("Example"));
+    }
+
+    #[test]
+    fn extract_yar_from_zip_verifies_crc_ignores_traversal_and_blocks_zip_bombs() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut zip = Vec::new();
+            let mut cd = Vec::new();
+            for &(name, data) in entries {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(data).unwrap();
+                let comp = enc.finish().unwrap();
+                let crc = crc32fast::hash(data);
+                let lfh_off = zip.len() as u32;
+                let nb = name.as_bytes();
+
+                // Local File Header (30 bytes)
+                zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+                zip.extend_from_slice(&20u16.to_le_bytes());
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(&8u16.to_le_bytes()); // Deflate
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(&crc.to_le_bytes());
+                zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                zip.extend_from_slice(&0u16.to_le_bytes());
+                zip.extend_from_slice(nb);
+                zip.extend_from_slice(&comp);
+
+                // Central Directory Header (46 bytes)
+                cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&8u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&lfh_off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = zip.len() as u32;
+            let cd_len = cd.len() as u32;
+            zip.extend_from_slice(&cd);
+
+            // End of Central Directory (22 bytes)
+            zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&cd_len.to_le_bytes());
+            zip.extend_from_slice(&cd_off.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip
+        }
+
+        let core_yar = br#"
+rule YARA_Forge_Core_Sample {
+    strings:
+        $a = "YaraForgeCoreZipVerifiedIndicator" ascii wide
+    condition:
+        $a
+}
+"#;
+        let archive = build_zip(&[
+            ("../../README.md", b"ignored non-yar"),
+            ("packages/core/yara-rules-core.yar", core_yar),
+        ]);
+        let extracted = extract_yar_from_zip(&archive, 64 * 1024).unwrap();
+        assert_eq!(extracted, core_yar);
+        let compiled = compile_yara_rules(&String::from_utf8_lossy(&extracted));
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].name, "YARA_Forge_Core_Sample");
+
+        // Enforce uncompressed byte cap (anti-zip-bomb)
+        let err = extract_yar_from_zip(&archive, 16).unwrap_err();
+        assert!(err.contains("exceeds safety cap"), "{err}");
+
+        // Enforce CRC-32 integrity check
+        let mut corrupted = archive;
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xFF;
+        assert!(extract_yar_from_zip(&corrupted, 64 * 1024).is_err());
     }
 }

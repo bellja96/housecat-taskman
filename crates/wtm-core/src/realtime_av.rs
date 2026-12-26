@@ -19,9 +19,10 @@ use wtm_sys::fs_watch::{DirWatcher, FsEvent, has_mark_of_the_web};
 use wtm_sys::proctrace::ProcessStartTracer;
 
 use crate::av::{
-    self, AvDetection, DaemonStatus, ListenerVerification, SimpleYaraRule, daemon_ping,
-    is_trusted_microsoft_signed, load_yara_rules, scan_file_via_daemon, scan_single_file_yara,
-    start_resident_daemon, stop_resident_daemon, verify_resident_daemon_owner,
+    self, AvDetection, CompiledYaraRuleSet, DaemonStatus, ListenerVerification, daemon_ping,
+    is_trusted_microsoft_signed, load_yara_ruleset, scan_file_via_daemon,
+    scan_single_file_yara_set, start_resident_daemon, stop_resident_daemon,
+    verify_resident_daemon_owner,
 };
 use crate::quarantine::{Exclusions, QuarantineVault};
 use crate::sampler::StartWatcher;
@@ -216,7 +217,7 @@ type FileFingerprint = (u64, u64); // (len, mtime_secs)
 struct SharedState {
     config: Mutex<RealtimeConfig>,
     exclusions: Mutex<Exclusions>,
-    yara_rules: Mutex<Vec<SimpleYaraRule>>,
+    yara_rules: Mutex<Arc<CompiledYaraRuleSet>>,
     daemon_status: Mutex<DaemonStatus>,
     watched_folders: Mutex<Vec<String>>,
     clean_cache: Mutex<HashMap<String, FileFingerprint>>,
@@ -286,8 +287,8 @@ impl SharedState {
         // still scanned by YARA-X!).
         if cfg.yara_enabled
             && !is_trusted_microsoft_signed(path)
-            && let Ok(rules) = self.yara_rules.lock()
-            && let Some(hit) = scan_single_file_yara(path, &rules)
+            && let Ok(rules) = self.yara_rules.lock().map(|g| Arc::clone(&g))
+            && let Some(hit) = scan_single_file_yara_set(path, &rules)
         {
             return Some(hit);
         }
@@ -321,7 +322,7 @@ impl RealtimeAvEngine {
         let shared = Arc::new(SharedState {
             config: Mutex::new(initial),
             exclusions: Mutex::new(Exclusions::load()),
-            yara_rules: Mutex::new(load_yara_rules()),
+            yara_rules: Mutex::new(load_yara_ruleset()),
             daemon_status: Mutex::new(DaemonStatus::Stopped),
             watched_folders: Mutex::new(Vec::new()),
             clean_cache: Mutex::new(HashMap::new()),
@@ -389,7 +390,7 @@ impl RealtimeAvEngine {
     }
 
     pub fn reload_rules(&self) {
-        let rules = load_yara_rules();
+        let rules = load_yara_ruleset();
         if let Ok(mut r) = self.shared.yara_rules.lock() {
             *r = rules;
         }

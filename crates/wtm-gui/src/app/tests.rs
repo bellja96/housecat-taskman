@@ -9335,9 +9335,9 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.2");
-        assert!(h.query_by_label("Version 3.1.2").is_some());
-        assert!(h.query_by_label("What's new in 3.1.2").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.3");
+        assert!(h.query_by_label("Version 3.1.3").is_some());
+        assert!(h.query_by_label("What's new in 3.1.3").is_some());
         assert!(h.query_by_label("24/7 Background Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());

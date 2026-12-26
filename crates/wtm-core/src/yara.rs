@@ -14,7 +14,7 @@
 //!   and PE/integer readers (`uint8`, `uint16`, `uint32`, `uint16be`, `uint32be`,
 //!   including nested `uint32(uint32(0x3c)) == 0x00004550`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub enum PatternKind {
@@ -63,6 +63,8 @@ pub enum IntExpr {
     Uint32(Box<IntExpr>),
     Uint16Be(Box<IntExpr>),
     Uint32Be(Box<IntExpr>),
+    Add(Box<IntExpr>, Box<IntExpr>),
+    Sub(Box<IntExpr>, Box<IntExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +88,7 @@ pub enum CondExpr {
     False,
     Var(String),
     VarAt(String, IntExpr),
+    VarInRange(String, IntExpr, IntExpr),
     Quantified(Quantifier, Vec<Selector>),
     Compare(IntExpr, CmpOp, IntExpr),
     Not(Box<CondExpr>),
@@ -113,12 +116,363 @@ impl CompiledYaraRule {
 
 fn condition_has_structural_anchor(c: &CondExpr) -> bool {
     match c {
-        CondExpr::Compare(..) | CondExpr::VarAt(..) => true,
+        CondExpr::Compare(..) | CondExpr::VarAt(..) | CondExpr::VarInRange(..) => true,
         CondExpr::And(a, b) | CondExpr::Or(a, b) => {
             condition_has_structural_anchor(a) || condition_has_structural_anchor(b)
         }
         CondExpr::Not(x) => condition_has_structural_anchor(x),
         _ => false,
+    }
+}
+
+const LO_ASCII: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn pack_trigram_lo(b0: u8, b1: u8, b2: u8) -> u32 {
+    (u32::from(LO_ASCII[b0 as usize]) << 16)
+        | (u32::from(LO_ASCII[b1 as usize]) << 8)
+        | u32::from(LO_ASCII[b2 as usize])
+}
+
+/// Scores a 3-byte window so high-specificity punctuation/rare bytes are chosen
+/// as index anchors instead of `0x00 0x00 0x00`, whitespace, or common letters.
+fn score_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    let byte_score = |b: u8| -> u32 {
+        let lo = LO_ASCII[b as usize];
+        match lo {
+            0x00 | 0xFF | b' ' => 1,
+            b'e' | b'a' | b't' | b'i' | b'o' | b'n' | b's' | b'r' => 6,
+            b'a'..=b'z' => 14,
+            b'0'..=b'9' => 22,
+            0x21..=0x7E => 30,
+            _ => 18,
+        }
+    };
+    let mut s = byte_score(b0) + byte_score(b1) + byte_score(b2);
+    if b0 != b1 && b1 != b2 && b0 != b2 {
+        s += 15;
+    }
+    s
+}
+
+fn variant_candidate_trigrams(v: &PatternKind) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    match v {
+        PatternKind::Literal { bytes, .. } => {
+            if bytes.len() < 3 {
+                return out;
+            }
+            for w in bytes.windows(3) {
+                let tri = pack_trigram_lo(w[0], w[1], w[2]);
+                if !out.iter().any(|&(t, _)| t == tri) {
+                    out.push((tri, score_trigram(w[0], w[1], w[2])));
+                }
+            }
+        }
+        PatternKind::Hex(tokens) => {
+            let mut run: Vec<u8> = Vec::new();
+            for tok in tokens {
+                if let HexToken::Byte { val, mask: 0xFF } = tok {
+                    run.push(*val);
+                    if run.len() >= 3 {
+                        let n = run.len();
+                        let (b0, b1, b2) = (run[n - 3], run[n - 2], run[n - 1]);
+                        let tri = pack_trigram_lo(b0, b1, b2);
+                        if !out.iter().any(|&(t, _)| t == tri) {
+                            out.push((tri, score_trigram(b0, b1, b2)));
+                        }
+                    }
+                } else {
+                    run.clear();
+                }
+            }
+        }
+    }
+    out
+}
+
+fn best_variant_trigram_idf(v: &PatternKind, df: &[u16]) -> Option<(u32, u32)> {
+    let cands = variant_candidate_trigrams(v);
+    cands
+        .into_iter()
+        .min_by_key(|&(tri, score)| (u32::from(df[tri as usize]), u32::MAX - score))
+        .map(|(tri, _)| (tri, u32::from(df[tri as usize]).max(1)))
+}
+
+/// Every variant of `pat` must yield a trigram; returns `(trigrams, sum_df_cost)`.
+fn pattern_trigrams_idf(pat: &StringPattern, df: &[u16]) -> Option<(Vec<u32>, u32)> {
+    if pat.variants.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pat.variants.len());
+    let mut cost = 0u32;
+    for v in &pat.variants {
+        let (tri, c) = best_variant_trigram_idf(v, df)?;
+        if !out.contains(&tri) {
+            out.push(tri);
+            cost = cost.saturating_add(c);
+        }
+    }
+    Some((out, cost))
+}
+
+/// Computes a small, lowest-document-frequency sound set of required 24-bit
+/// lowercase trigrams for `cond` (`(trigrams, df_cost)`). For `and` / `all of`,
+/// automatically chooses the rarest branch across the entire ruleset so common
+/// shared strings (`VirtualAlloc`, `powershell`, `https://`) are skipped in
+/// favor of unique malware indicators.
+fn required_cond_trigrams(
+    cond: &CondExpr,
+    patterns: &[StringPattern],
+    df: &[u16],
+) -> Option<(Vec<u32>, u32)> {
+    let find_pat = |id: &str| patterns.iter().find(|p| p.id == id);
+    match cond {
+        CondExpr::True | CondExpr::False | CondExpr::Not(_) => None,
+        CondExpr::Var(id) | CondExpr::VarAt(id, _) | CondExpr::VarInRange(id, _, _) => {
+            pattern_trigrams_idf(find_pat(id)?, df)
+        }
+        CondExpr::Compare(lhs, op, rhs) => match (lhs, op, rhs) {
+            (IntExpr::Count(id), CmpOp::Gt, IntExpr::Const(_)) => {
+                pattern_trigrams_idf(find_pat(id)?, df)
+            }
+            (IntExpr::Count(id), CmpOp::Ge | CmpOp::Eq, IntExpr::Const(n)) if *n >= 1 => {
+                pattern_trigrams_idf(find_pat(id)?, df)
+            }
+            (IntExpr::Const(_), CmpOp::Lt, IntExpr::Count(id)) => {
+                pattern_trigrams_idf(find_pat(id)?, df)
+            }
+            (IntExpr::Const(n), CmpOp::Le | CmpOp::Eq, IntExpr::Count(id)) if *n >= 1 => {
+                pattern_trigrams_idf(find_pat(id)?, df)
+            }
+            _ => None,
+        },
+        CondExpr::Quantified(q, selectors) => {
+            let selected: Vec<&StringPattern> = patterns
+                .iter()
+                .filter(|p| {
+                    selectors.iter().any(|sel| match sel {
+                        Selector::Them => !p.id.starts_with("$_"),
+                        Selector::Prefix(pref) => p.id.starts_with(pref),
+                        Selector::Exact(exact) => p.id == *exact,
+                    })
+                })
+                .collect();
+            if selected.is_empty() {
+                return None;
+            }
+            match q {
+                Quantifier::None | Quantifier::AtLeast(0) => None,
+                Quantifier::All => selected
+                    .into_iter()
+                    .filter_map(|p| {
+                        pattern_trigrams_idf(p, df)
+                            .map(|(t, cost)| (cost, usize::MAX - min_effective_len(p), t))
+                    })
+                    .min_by_key(|(cost, inv_len, _)| (*cost, *inv_len))
+                    .map(|(cost, _, t)| (t, cost)),
+                Quantifier::Any | Quantifier::AtLeast(_) => {
+                    let mut union = Vec::new();
+                    let mut cost = 0u32;
+                    for p in selected {
+                        let (tris, c) = pattern_trigrams_idf(p, df)?;
+                        for tri in tris {
+                            if !union.contains(&tri) {
+                                union.push(tri);
+                                cost = cost.saturating_add(c);
+                            }
+                        }
+                    }
+                    (!union.is_empty()).then_some((union, cost))
+                }
+            }
+        }
+        CondExpr::And(a, b) => match (
+            required_cond_trigrams(a, patterns, df),
+            required_cond_trigrams(b, patterns, df),
+        ) {
+            (Some(ta), Some(tb)) => Some(if (ta.1, ta.0.len()) <= (tb.1, tb.0.len()) {
+                ta
+            } else {
+                tb
+            }),
+            (Some(ta), None) => Some(ta),
+            (None, Some(tb)) => Some(tb),
+            (None, None) => None,
+        },
+        CondExpr::Or(a, b) => {
+            let (mut ta, mut cost) = required_cond_trigrams(a, patterns, df)?;
+            let (tb, cb) = required_cond_trigrams(b, patterns, df)?;
+            for tri in tb {
+                if !ta.contains(&tri) {
+                    ta.push(tri);
+                }
+            }
+            cost = cost.saturating_add(cb);
+            Some((ta, cost))
+        }
+    }
+}
+
+/// Multi-pattern indexed YARA ruleset capable of scanning thousands of rules
+/// (including YARA-Forge Core + Nextron Signature-Base) in a single memory pass.
+#[derive(Debug, Clone)]
+pub struct CompiledYaraRuleSet {
+    rules: Vec<CompiledYaraRule>,
+    /// 2^24-bit (`2 MiB`) presence filter over ASCII-lowercased 3-byte trigrams.
+    present_bits: Vec<u64>,
+    postings: HashMap<u32, Vec<u32>>,
+    fallback_rules: Vec<u32>,
+}
+
+impl Default for CompiledYaraRuleSet {
+    fn default() -> Self {
+        Self::from_rules(Vec::new())
+    }
+}
+
+impl CompiledYaraRuleSet {
+    /// Deduplicates `raw_rules` by rule name and builds the 2-pass IDF-weighted
+    /// single-pass 24-bit trigram pre-filter index.
+    pub fn from_rules(raw_rules: Vec<CompiledYaraRule>) -> Self {
+        let mut seen_names = HashSet::with_capacity(raw_rules.len());
+        let mut rules = Vec::with_capacity(raw_rules.len());
+        for rule in raw_rules {
+            if seen_names.insert(rule.name.clone()) {
+                rules.push(rule);
+            }
+        }
+
+        // Pass 1: Compute global document frequency across all variants so common
+        // prefixes/APIs (`VirtualAlloc`, `https://`, shared prefixes) are never
+        // chosen as index anchors when a rarer 3-byte substring exists.
+        let mut df = vec![0u16; 1 << 24];
+        for rule in &rules {
+            for pat in &rule.patterns {
+                for v in &pat.variants {
+                    for (tri, _) in variant_candidate_trigrams(v) {
+                        let slot = &mut df[tri as usize];
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let mut present_bits = vec![0u64; 1 << 18]; // 262,144 * 64 = 16,777,216 bits (2 MiB)
+        let mut postings: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut fallback_rules = Vec::new();
+
+        // Pass 2: Select minimal-frequency required trigrams for each rule.
+        for (idx, rule) in rules.iter().enumerate() {
+            let rule_id = idx as u32;
+            match required_cond_trigrams(&rule.condition, &rule.patterns, &df) {
+                Some((tris, _)) if !tris.is_empty() && tris.len() <= 64 => {
+                    for tri in tris {
+                        present_bits[(tri >> 6) as usize] |= 1u64 << (tri & 63);
+                        let list = postings.entry(tri).or_default();
+                        if list.last().copied() != Some(rule_id) {
+                            list.push(rule_id);
+                        }
+                    }
+                }
+                _ => fallback_rules.push(rule_id),
+            }
+        }
+
+        Self {
+            rules,
+            present_bits,
+            postings,
+            fallback_rules,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn rules(&self) -> &[CompiledYaraRule] {
+        &self.rules
+    }
+
+    fn collect_candidates(&self, bytes: &[u8]) -> Vec<u64> {
+        let words = self.rules.len().div_ceil(64);
+        let mut cands = vec![0u64; words];
+        for &fb in &self.fallback_rules {
+            cands[(fb >> 6) as usize] |= 1u64 << (fb & 63);
+        }
+        if bytes.len() >= 3 && !self.postings.is_empty() {
+            for w in bytes.windows(3) {
+                let tri = pack_trigram_lo(w[0], w[1], w[2]);
+                if (self.present_bits[(tri >> 6) as usize] & (1u64 << (tri & 63))) != 0
+                    && let Some(rule_ids) = self.postings.get(&tri)
+                {
+                    for &rid in rule_ids {
+                        cands[(rid >> 6) as usize] |= 1u64 << (rid & 63);
+                    }
+                }
+            }
+        }
+        cands
+    }
+
+    /// Returns the first matching rule in definition order (fast exit for
+    /// Real-Time File Shield, App Launch Guard, and Firewall checks).
+    pub fn first_match<'a>(&'a self, bytes: &[u8]) -> Option<&'a CompiledYaraRule> {
+        if self.rules.is_empty() || bytes.is_empty() {
+            return None;
+        }
+        let cands = self.collect_candidates(bytes);
+        for (word_idx, & mask_init) in cands.iter().enumerate() {
+            let mut mask = mask_init;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = word_idx * 64 + bit;
+                if let Some(rule) = self.rules.get(idx)
+                    && rule.matches(bytes)
+                {
+                    return Some(rule);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns all matching rules in definition order (for On-Demand Scanner reports).
+    pub fn matching_rules<'a>(&'a self, bytes: &[u8]) -> Vec<&'a CompiledYaraRule> {
+        if self.rules.is_empty() || bytes.is_empty() {
+            return Vec::new();
+        }
+        let cands = self.collect_candidates(bytes);
+        let mut out = Vec::new();
+        for (word_idx, &mask_init) in cands.iter().enumerate() {
+            let mut mask = mask_init;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = word_idx * 64 + bit;
+                if let Some(rule) = self.rules.get(idx)
+                    && rule.matches(bytes)
+                {
+                    out.push(rule);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -339,6 +693,10 @@ fn eval_int<'a>(
             let s = bytes.get(o..o.checked_add(4)?)?;
             Some(u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
         }
+        IntExpr::Add(a, b) => eval_int(a, bytes, patterns, cache)?
+            .checked_add(eval_int(b, bytes, patterns, cache)?),
+        IntExpr::Sub(a, b) => eval_int(a, bytes, patterns, cache)?
+            .checked_sub(eval_int(b, bytes, patterns, cache)?),
     }
 }
 
@@ -359,6 +717,17 @@ fn eval_cond<'a>(
                 return false;
             };
             find_pattern_offsets(id, bytes, patterns, cache).contains(&off)
+        }
+        CondExpr::VarInRange(id, lo_expr, hi_expr) => {
+            let (Some(lo), Some(hi)) = (
+                eval_int(lo_expr, bytes, patterns, cache).and_then(|v| usize::try_from(v).ok()),
+                eval_int(hi_expr, bytes, patterns, cache).and_then(|v| usize::try_from(v).ok()),
+            ) else {
+                return false;
+            };
+            find_pattern_offsets(id, bytes, patterns, cache)
+                .iter()
+                .any(|&off| off >= lo && off <= hi)
         }
         CondExpr::Quantified(q, selectors) => {
             let selected: Vec<&StringPattern> = patterns
@@ -506,6 +875,7 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
 
     let mut rule_name: Option<String> = None;
     let mut is_private = false;
+    let mut has_unsupported_string = false;
     let mut section = Section::None;
     let mut patterns: Vec<StringPattern> = Vec::new();
     let mut cond_text = String::new();
@@ -513,9 +883,10 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
     let flush_rule = |out: &mut Vec<CompiledYaraRule>,
                       name: Option<String>,
                       private: bool,
+                      unsupported_string: bool,
                       pats: Vec<StringPattern>,
                       cond_raw: String| {
-        if private {
+        if private || unsupported_string {
             return;
         }
         let Some(name) = name else { return };
@@ -532,6 +903,8 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
         if let Some(rest) = line
             .strip_prefix("private rule ")
             .map(|r| (true, r))
+            .or_else(|| line.strip_prefix("global private rule ").map(|r| (true, r)))
+            .or_else(|| line.strip_prefix("private global rule ").map(|r| (true, r)))
             .or_else(|| line.strip_prefix("global rule ").map(|r| (false, r)))
             .or_else(|| line.strip_prefix("rule ").map(|r| (false, r)))
         {
@@ -539,10 +912,12 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
                 &mut out,
                 rule_name.take(),
                 is_private,
+                has_unsupported_string,
                 std::mem::take(&mut patterns),
                 std::mem::take(&mut cond_text),
             );
             is_private = rest.0;
+            has_unsupported_string = false;
             let parsed_name = rest
                 .1
                 .split(|c: char| c.is_whitespace() || c == ':' || c == '{')
@@ -568,10 +943,12 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
                 &mut out,
                 rule_name.take(),
                 is_private,
+                has_unsupported_string,
                 std::mem::take(&mut patterns),
                 std::mem::take(&mut cond_text),
             );
             is_private = false;
+            has_unsupported_string = false;
             section = Section::None;
             continue;
         }
@@ -583,10 +960,12 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
         }
         if let Some(after) = line.strip_prefix("strings:") {
             section = Section::Strings;
-            if !after.trim().is_empty()
-                && let Some(p) = parse_string_definition(after.trim(), patterns.len())
-            {
-                patterns.push(p);
+            let rem = after.trim();
+            if !rem.is_empty() {
+                match parse_string_definition(rem, patterns.len()) {
+                    Some(p) => patterns.push(p),
+                    None => has_unsupported_string = true,
+                }
             }
             continue;
         }
@@ -602,21 +981,22 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
                     &mut out,
                     rule_name.take(),
                     is_private,
+                    has_unsupported_string,
                     std::mem::take(&mut patterns),
                     std::mem::take(&mut cond_text),
                 );
                 is_private = false;
+                has_unsupported_string = false;
                 section = Section::None;
             }
             continue;
         }
 
         match section {
-            Section::Strings => {
-                if let Some(p) = parse_string_definition(line, patterns.len()) {
-                    patterns.push(p);
-                }
-            }
+            Section::Strings => match parse_string_definition(line, patterns.len()) {
+                Some(p) => patterns.push(p),
+                None => has_unsupported_string = true,
+            },
             Section::Condition => {
                 let ends_rule = line.ends_with('}');
                 let piece = if ends_rule {
@@ -633,10 +1013,12 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
                         &mut out,
                         rule_name.take(),
                         is_private,
+                        has_unsupported_string,
                         std::mem::take(&mut patterns),
                         std::mem::take(&mut cond_text),
                     );
                     is_private = false;
+                    has_unsupported_string = false;
                     section = Section::None;
                 }
             }
@@ -644,8 +1026,55 @@ pub fn compile_yara_rules(source: &str) -> Vec<CompiledYaraRule> {
         }
     }
 
-    flush_rule(&mut out, rule_name, is_private, patterns, cond_text);
+    flush_rule(
+        &mut out,
+        rule_name,
+        is_private,
+        has_unsupported_string,
+        patterns,
+        cond_text,
+    );
     out
+}
+
+fn int_vars_defined(expr: &IntExpr, patterns: &[StringPattern]) -> bool {
+    match expr {
+        IntExpr::Const(_) | IntExpr::Filesize => true,
+        IntExpr::Count(id) => patterns.iter().any(|p| p.id == *id),
+        IntExpr::Uint8(x)
+        | IntExpr::Uint16(x)
+        | IntExpr::Uint32(x)
+        | IntExpr::Uint16Be(x)
+        | IntExpr::Uint32Be(x) => int_vars_defined(x, patterns),
+        IntExpr::Add(a, b) | IntExpr::Sub(a, b) => {
+            int_vars_defined(a, patterns) && int_vars_defined(b, patterns)
+        }
+    }
+}
+
+fn condition_vars_defined(cond: &CondExpr, patterns: &[StringPattern]) -> bool {
+    match cond {
+        CondExpr::True | CondExpr::False => true,
+        CondExpr::Var(id) => patterns.iter().any(|p| p.id == *id),
+        CondExpr::VarAt(id, off) => {
+            patterns.iter().any(|p| p.id == *id) && int_vars_defined(off, patterns)
+        }
+        CondExpr::VarInRange(id, lo, hi) => {
+            patterns.iter().any(|p| p.id == *id)
+                && int_vars_defined(lo, patterns)
+                && int_vars_defined(hi, patterns)
+        }
+        CondExpr::Quantified(_, sels) => sels.iter().all(|sel| match sel {
+            Selector::Them => patterns.iter().any(|p| !p.id.starts_with("$_")),
+            Selector::Prefix(pref) => patterns.iter().any(|p| p.id.starts_with(pref)),
+            Selector::Exact(exact) => patterns.iter().any(|p| p.id == *exact),
+        }),
+        CondExpr::Compare(a, _, b) => int_vars_defined(a, patterns) && int_vars_defined(b, patterns),
+        CondExpr::Not(x) => condition_vars_defined(x, patterns),
+        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+            condition_vars_defined(a, patterns) && condition_vars_defined(b, patterns)
+        }
+    }
 }
 
 fn finalize_rule(
@@ -656,27 +1085,25 @@ fn finalize_rule(
     if patterns.is_empty() {
         return None;
     }
-    // Reject external C-module conditions (`pe.imphash`, `dotnet.`, `elf.`, `math.`)
+    // Reject external C-module conditions (`pe.imphash`, `dotnet.`, `elf.`, `math.`, etc.)
     // that cannot be evaluated accurately without false positives.
     let cond_trimmed = cond_raw.trim();
-    for unsupported in ["pe.", "dotnet.", "elf.", "macho.", "math.", "cuckoo.", "hash."] {
+    for unsupported in [
+        "pe.", "dotnet.", "elf.", "macho.", "math.", "cuckoo.", "hash.", "magic.", "console.",
+        "vt.", "lnk.", "dex.",
+    ] {
         if cond_trimmed.contains(unsupported) {
             return None;
         }
     }
 
-    // Parse boolean condition AST; if condition uses exotic syntax (`for any i in ...`),
-    // only fall back to strict `All` matching when every pattern has >= 10 effective bytes.
-    let condition = match parse_condition(cond_trimmed) {
-        Some(ast) => ast,
-        None => {
-            if patterns.iter().all(|p| min_effective_len(p) >= 10) {
-                CondExpr::Quantified(Quantifier::All, vec![Selector::Them])
-            } else {
-                return None;
-            }
-        }
-    };
+    // Strict condition compilation: never fall back to partial `all of them` matching
+    // on unparsed syntax or undefined string references (prevents false positives on
+    // large community bundles such as YARA-Forge Core).
+    let condition = parse_condition(cond_trimmed)?;
+    if !condition_vars_defined(&condition, &patterns) {
+        return None;
+    }
 
     // Low-FP specificity guard:
     // If the rule has only 1 pattern and no PE/structural condition anchor, require
@@ -802,7 +1229,7 @@ fn parse_quoted_pattern(id: String, rhs: &str) -> Option<StringPattern> {
             i += 1;
         }
     }
-    if !closed || raw.len() < 4 {
+    if !closed || raw.is_empty() {
         return None;
     }
 
@@ -811,7 +1238,6 @@ fn parse_quoted_pattern(id: String, rhs: &str) -> Option<StringPattern> {
     let mut want_wide = false;
     let mut nocase = false;
     let mut fullword = false;
-    let mut want_xor = false;
 
     for word in mods.split_whitespace() {
         let w = word.split('(').next().unwrap_or(word);
@@ -820,9 +1246,10 @@ fn parse_quoted_pattern(id: String, rhs: &str) -> Option<StringPattern> {
             "wide" => want_wide = true,
             "nocase" => nocase = true,
             "fullword" => fullword = true,
-            "xor" => want_xor = true,
-            "base64" | "base64wide" => return None,
-            _ => {}
+            "private" => {}
+            // Reject `xor`, `base64`, `base64wide`, or unknown modifiers cleanly
+            // so a rule with unsupported string transforms is never partially evaluated.
+            _ => return None,
         }
     }
     if !want_ascii && !want_wide {
@@ -849,8 +1276,6 @@ fn parse_quoted_pattern(id: String, rhs: &str) -> Option<StringPattern> {
             wide: true,
         });
     }
-    // Single-byte non-zero XOR only for sufficiently long strings (>= 12 bytes) to keep speed & 0 FPs.
-    let _ = want_xor;
 
     Some(StringPattern {
         id,
@@ -970,6 +1395,9 @@ enum Tok {
     RParen,
     Comma,
     Star,
+    DotDot,
+    Plus,
+    Minus,
     Word(String),
     Var(String),
     Count(String),
@@ -1002,6 +1430,18 @@ fn tokenize_cond(src: &str) -> Option<Vec<Tok>> {
             }
             b'*' => {
                 out.push(Tok::Star);
+                i += 1;
+            }
+            b'.' if bytes.get(i + 1) == Some(&b'.') => {
+                out.push(Tok::DotDot);
+                i += 2;
+            }
+            b'+' => {
+                out.push(Tok::Plus);
+                i += 1;
+            }
+            b'-' => {
+                out.push(Tok::Minus);
                 i += 1;
             }
             b'=' if bytes.get(i + 1) == Some(&b'=') => {
@@ -1198,6 +1638,19 @@ impl Parser {
                 if self.eat_word("at") {
                     let off = self.parse_int()?;
                     Some(CondExpr::VarAt(v, off))
+                } else if self.eat_word("in") {
+                    if self.next() != Some(Tok::LParen) {
+                        return None;
+                    }
+                    let lo = self.parse_int()?;
+                    if self.next() != Some(Tok::DotDot) {
+                        return None;
+                    }
+                    let hi = self.parse_int()?;
+                    if self.next() != Some(Tok::RParen) {
+                        return None;
+                    }
+                    Some(CondExpr::VarInRange(v, lo, hi))
                 } else {
                     Some(CondExpr::Var(v))
                 }
@@ -1253,6 +1706,26 @@ impl Parser {
     }
 
     fn parse_int(&mut self) -> Option<IntExpr> {
+        let mut lhs = self.parse_int_atom()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                Tok::Plus => {
+                    self.next();
+                    let rhs = self.parse_int_atom()?;
+                    lhs = IntExpr::Add(Box::new(lhs), Box::new(rhs));
+                }
+                Tok::Minus => {
+                    self.next();
+                    let rhs = self.parse_int_atom()?;
+                    lhs = IntExpr::Sub(Box::new(lhs), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_int_atom(&mut self) -> Option<IntExpr> {
         match self.next()? {
             Tok::Num(n) => Some(IntExpr::Const(n)),
             Tok::Count(v) => Some(IntExpr::Count(v)),
@@ -1260,7 +1733,17 @@ impl Parser {
             Tok::Word(w)
                 if matches!(
                     w.as_str(),
-                    "uint8" | "uint16" | "uint32" | "uint16be" | "uint32be" | "int8" | "int16" | "int32"
+                    "uint8"
+                        | "uint16"
+                        | "uint32"
+                        | "uint16be"
+                        | "uint32be"
+                        | "int8"
+                        | "int16"
+                        | "int32"
+                        | "int8be"
+                        | "int16be"
+                        | "int32be"
                 ) =>
             {
                 if self.next() != Some(Tok::LParen) {
@@ -1271,10 +1754,10 @@ impl Parser {
                     return None;
                 }
                 Some(match w.as_str() {
-                    "uint8" | "int8" => IntExpr::Uint8(inner),
+                    "uint8" | "int8" | "int8be" => IntExpr::Uint8(inner),
                     "uint16" | "int16" => IntExpr::Uint16(inner),
                     "uint32" | "int32" => IntExpr::Uint32(inner),
-                    "uint16be" => IntExpr::Uint16Be(inner),
+                    "uint16be" | "int16be" => IntExpr::Uint16Be(inner),
                     _ => IntExpr::Uint32Be(inner),
                 })
             }
@@ -1352,5 +1835,108 @@ rule Fullword_Test {
         assert_eq!(rules.len(), 1);
         assert!(rules[0].matches(b"run sekurlsa_dump now"));
         assert!(!rules[0].matches(b"my_sekurlsa_dump_helper"));
+    }
+
+    #[test]
+    fn strict_compiler_rejects_partial_rules_with_regex_base64_xor_or_external_vars() {
+        let yar = r#"
+rule Unsafe_Partial_Regex {
+    strings:
+        $s1 = "CompletelyBenignApiName"
+        $re = /evil_[0-9]{4}_payload/
+    condition:
+        all of them
+}
+rule Unsafe_Base64 {
+    strings:
+        $s1 = "AnotherNormalStringHere"
+        $b64 = "secret_cmd" base64
+    condition:
+        all of them
+}
+rule Unsafe_External_Filepath {
+    strings:
+        $s1 = "NormalUpdaterString123"
+    condition:
+        $s1 and filepath contains "Temp"
+}
+rule Safe_Range_And_Offset_Arithmetic {
+    strings:
+        $mz = "MZ"
+        $tag = "YaraForgeCorePayloadMarker" wide ascii nocase
+    condition:
+        $mz at 0 and $tag in (4..filesize - 2)
+}
+"#;
+        let rules = compile_yara_rules(yar);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "Safe_Range_And_Offset_Arithmetic");
+
+        let mut sample = b"MZ\x90\x00\x03\x00\x00\x00".to_vec();
+        sample.extend_from_slice(b"yaraforgecorepayloadmarker_end");
+        assert!(rules[0].matches(&sample));
+    }
+
+    #[test]
+    fn trigram_ruleset_deduplicates_and_matches_thousands_of_rules_identically() {
+        let mut src = String::new();
+        // Duplicate rule name: first definition should win and count once.
+        src.push_str(
+            r#"
+rule Duplicate_Rule_Test {
+    strings:
+        $a = "first_unique_signature_alpha"
+    condition:
+        $a
+}
+rule Duplicate_Rule_Test {
+    strings:
+        $a = "second_ignored_duplicate_beta"
+    condition:
+        $a
+}
+rule Fallback_Wildcard_Hex {
+    strings:
+        $h = { 4D 5A [2-4] ?? 7F 45 }
+    condition:
+        $h at 0
+}
+"#,
+        );
+        for idx in 0..2500 {
+            src.push_str(&format!(
+                r#"
+rule Forge_Synth_{idx} {{
+    strings:
+        $a = "forge_core_indicator_{idx:05}_alpha" ascii wide nocase
+        $b = "secondary_marker_{idx:05}"
+    condition:
+        uint16(0) == 0x5a4d and ($a and $b)
+}}
+"#
+            ));
+        }
+
+        let raw = compile_yara_rules(&src);
+        assert_eq!(raw.len(), 2503);
+        let ruleset = CompiledYaraRuleSet::from_rules(raw);
+        assert_eq!(ruleset.len(), 2502, "duplicate rule name deduplicated");
+
+        let mut hit_buf = vec![0x4D, 0x5A, 0x00, 0x00];
+        hit_buf.extend_from_slice(&vec![b'A'; 512 * 1024]);
+        hit_buf.extend_from_slice(b"FORGE_CORE_INDICATOR_01999_ALPHA and secondary_marker_01999");
+
+        let t0 = std::time::Instant::now();
+        let hits = ruleset.matching_rules(&hit_buf);
+        let elapsed = t0.elapsed();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Forge_Synth_1999");
+        // Verify fallback rule also triggers accurately
+        let hex_buf = [0x4D, 0x5A, 0x11, 0x22, 0x99, 0x7F, 0x45, 0x00];
+        let fb_hits = ruleset.matching_rules(&hex_buf);
+        assert_eq!(fb_hits.len(), 1);
+        assert_eq!(fb_hits[0].name, "Fallback_Wildcard_Hex");
+        // Even in debug builds 512 KiB across 2,502 rules finishes in milliseconds
+        assert!(elapsed.as_millis() < 500, "scan took {elapsed:?}");
     }
 }

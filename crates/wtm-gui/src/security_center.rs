@@ -119,7 +119,7 @@ pub struct SecurityCenterState {
     last_fw_sync: Option<Instant>,
     pub fw_expanded_apps: HashSet<String>,
     pub fw_custom_ip: String,
-    fw_yara_rules: Arc<OnceLock<Vec<wtm_core::av::SimpleYaraRule>>>,
+    fw_yara_rules: Arc<OnceLock<Arc<wtm_core::av::CompiledYaraRuleSet>>>,
     fw_yara_scanned: HashSet<String>,
     pub fw_yara_blocked: HashMap<String, String>,
     fw_auto_blocked_ips: HashSet<String>,
@@ -964,11 +964,11 @@ impl SecurityCenterState {
             let tx = self.tx.clone();
             let ctx_bg = ctx.clone();
             std::thread::spawn(move || {
-                let rules = rules_cell.get_or_init(wtm_core::av::load_yara_rules);
+                let rules = rules_cell.get_or_init(wtm_core::av::load_yara_ruleset);
                 let match_name = if rules.is_empty() {
                     None
                 } else {
-                    wtm_core::av::scan_single_file_yara(
+                    wtm_core::av::scan_single_file_yara_set(
                         std::path::Path::new(&path_owned),
                         rules,
                     )
@@ -1024,7 +1024,8 @@ impl SecurityCenterState {
         self.sig_busy = true;
         self.last_sig_sync = Some(Instant::now());
         let clam_on = self.settings.clamav_enabled;
-        let total_steps = wtm_core::av::YARA_COMMUNITY_FEEDS.len() + if clam_on { 2 } else { 1 };
+        let total_steps =
+            wtm_core::av::YARA_COMMUNITY_FEEDS.len() + 1 + if clam_on { 2 } else { 1 };
         self.sig_progress = Some(wtm_core::av::SignatureUpdateProgress {
             stage: "Starting Housecat Security Updates…".into(),
             detail: "Connecting to signature and YARA rule feeds…".into(),
