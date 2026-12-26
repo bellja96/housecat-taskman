@@ -13,12 +13,16 @@ use std::sync::{Arc, RwLock};
 use windows::Win32::System::Diagnostics::Etw::{
     EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_RECORD,
 };
+use windows::Win32::System::Threading::{
+    GetProcessIdOfThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+};
 use windows::core::GUID;
 
 use crate::Result;
 use crate::disktrace::{dos_devices, dos_path};
 use crate::etw::{self, Session, u32_at, u64_at};
 use crate::fasthash::{FastMap, FastSet};
+use crate::handle::OwnedHandle;
 
 /// `Microsoft-Windows-Kernel-File` (`{EDD08927-9CC4-4E65-B970-C2560FB5C289}`).
 const KERNEL_FILE_PROVIDER: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
@@ -71,6 +75,46 @@ fn pointer_at(d: &[u8], at: usize, ptr: usize) -> Option<u64> {
     } else {
         u64_at(d, at)
     }
+}
+
+/// Resolves the true process ID that issued a `Microsoft-Windows-Kernel-File`
+/// IRP from the payload's `IssuingThreadId` field (`v1+`), preventing false PID
+/// attribution when a filesystem minifilter pends/completes an IRP on a
+/// different thread/process context than `EventHeader.ProcessId`.
+fn resolve_issuing_pid(record: &EVENT_RECORD, data: &[u8]) -> Option<u32> {
+    let version = record.EventHeader.EventDescriptor.Version;
+    if version >= 1 {
+        let ptr = pointer_size(record);
+        let id = record.EventHeader.EventDescriptor.Id;
+        let tid_off = match id {
+            EVENT_FILE_CREATE | EVENT_FILE_CREATE_NEW => Some(2 * ptr),
+            EVENT_FILE_WRITE => Some(8 + 3 * ptr),
+            EVENT_FILE_DELETE_PATH | EVENT_FILE_RENAME_PATH => Some(4 * ptr),
+            _ => None,
+        };
+        if let Some(off) = tid_off
+            && let Some(tid) = u32_at(data, off)
+            && tid != 0
+            && tid != u32::MAX
+        {
+            // SAFETY: `OpenThread` with `THREAD_QUERY_LIMITED_INFORMATION` returns
+            // an owned Win32 handle closed immediately by `OwnedHandle` on drop.
+            if let Ok(raw) = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) } {
+                let h = OwnedHandle::new(raw);
+                // SAFETY: `h.raw()` is a valid thread handle with query rights.
+                let pid = unsafe { GetProcessIdOfThread(h.raw()) };
+                if pid > 4 && pid != u32::MAX {
+                    return Some(pid);
+                }
+            }
+            // If `IssuingThreadId` was present in v1+ but the short-lived thread
+            // already exited before the ETW buffer flushed, do NOT fall back to a
+            // potentially unrelated preempted `EventHeader.ProcessId`.
+            return None;
+        }
+    }
+    let header_pid = record.EventHeader.ProcessId;
+    (header_pid > 4 && header_pid != u32::MAX).then_some(header_pid)
 }
 
 /// Returns `true` when an Event 12 (`Create`) `CreateOptions` field indicates
@@ -223,10 +267,6 @@ impl FileOpenTracer {
                 return;
             }
             let id = record.EventHeader.EventDescriptor.Id;
-            let pid = record.EventHeader.ProcessId;
-            if pid <= 4 || pid == u32::MAX || pid == own_pid {
-                return;
-            }
             let data = etw::user_data(record);
             let ptr = pointer_size(record);
 
@@ -239,6 +279,7 @@ impl FileOpenTracer {
                     return;
                 };
                 if let Some(dos_path_ref) = watched_file_objects.get(&file_obj)
+                    && let Some(pid) = resolve_issuing_pid(record, data).filter(|&p| p != own_pid)
                     && notified_writes.insert((pid, file_obj))
                 {
                     let _ = notify.try_send(FileOpenEvent {
@@ -286,6 +327,9 @@ impl FileOpenTracer {
                 })
             });
             if matched {
+                let Some(pid) = resolve_issuing_pid(record, data).filter(|&p| p != own_pid) else {
+                    return;
+                };
                 let is_write = match id {
                     EVENT_FILE_CREATE_NEW | EVENT_FILE_DELETE_PATH | EVENT_FILE_RENAME_PATH => true,
                     EVENT_FILE_CREATE => create_options_imply_write(record, data),

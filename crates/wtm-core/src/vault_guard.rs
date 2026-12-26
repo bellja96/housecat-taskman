@@ -413,11 +413,17 @@ const BUILTIN_VAULTS: &[BuiltinSpec] = &[
         category: "Game Launcher",
         rel_paths: &[r"AppData\Local\Steam\htmlcache"],
         fixed_paths: &[r"C:\Program Files (x86)\Steam\config", r"C:\Program Files\Steam\config"],
-        allowed_exes: &["steam.exe", "steamwebhelper.exe", "steamservice.exe"],
-        allowed_publishers: &["valve corp", "valve"],
-        allowed_path_hints: &[r"\steam\"],
-        allowed_summary: "steam.exe (Valve) · Discord (read-only)",
-        guard_all_files: true,
+        allowed_exes: &[
+            "steam.exe",
+            "steamwebhelper.exe",
+            "steamservice.exe",
+            "steamservicetmp.exe",
+            "msedgewebview2.exe",
+        ],
+        allowed_publishers: &["valve corp", "valve", "microsoft corporation"],
+        allowed_path_hints: &[r"\steam\", r"\microsoft\edgewebview\"],
+        allowed_summary: "steam.exe (Valve) & signed trusted apps",
+        guard_all_files: false,
     },
     BuiltinSpec {
         id: "epic",
@@ -593,19 +599,24 @@ pub fn is_sensitive_vault_subpath(rel_lower: &str, guard_all_files: bool) -> boo
     if rel_lower.is_empty() {
         return false;
     }
-    // Never trigger on benign crash reports, shader caches, or font caches.
+    // Never trigger on benign crash reports, HTTP/shader/font caches, or web extensions.
     for benign in [
         "crashpad",
         "grshadercache",
         "shadercache",
         "graphitecache",
+        "dawncache",
         "code cache",
         "gpucache",
+        "cache_data",
+        "browsermetrics",
+        r"\extensions\",
+        "service worker",
         "component_crx_cache",
         "safe browsing",
-        "WidevineCdm",
+        "widevinecdm",
     ] {
-        if rel_lower.contains(&benign.to_ascii_lowercase()) {
+        if rel_lower.contains(benign) {
             return false;
         }
     }
@@ -633,6 +644,7 @@ pub fn is_sensitive_vault_subpath(rel_lower: &str, guard_all_files: bool) -> boo
             | "recovery.jsonlz4"
             | "loginusers.vdf"
             | "config.vdf"
+            | "libraryfolders.vdf"
             | "gameusersettings.ini"
             | "users.dat"
     ) || rel_lower.contains(r"\local storage\leveldb\")
@@ -683,6 +695,7 @@ struct PidIdentity {
     exe_path_lower: String,
     signer: Option<String>,
     signer_lower: String,
+    has_valid_signature: bool,
     catalog_or_ms_os: bool,
 }
 
@@ -699,7 +712,7 @@ fn inspect_pid_identity(pid: u32) -> Option<PidIdentity> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (signer, catalog_or_ms_os) = match signature(&exe_path) {
+    let (signer, has_valid_signature, catalog_or_ms_os) = match signature(&exe_path) {
         Signature::Signed {
             signer, catalog, ..
         } => {
@@ -712,9 +725,9 @@ fn inspect_pid_identity(pid: u32) -> Option<PidIdentity> {
                 || s_lo == "microsoft windows"
                 || s_lo == "microsoft windows publisher"
                 || s_lo.starts_with("microsoft windows ");
-            (signer, ms_os)
+            (signer, true, ms_os)
         }
-        _ => (None, false),
+        _ => (None, false, false),
     };
     let signer_lower = signer
         .as_deref()
@@ -728,13 +741,21 @@ fn inspect_pid_identity(pid: u32) -> Option<PidIdentity> {
         exe_path_lower,
         signer,
         signer_lower,
+        has_valid_signature,
         catalog_or_ms_os,
     })
 }
 
-/// Checks whether `ident` is a verified core OS background service or a signed
-/// installed security product under `Program Files` / `Windows Defender`.
-fn is_exempt_system_or_av_reader(ident: &PidIdentity) -> bool {
+/// Checks whether `ident` is a verified Authenticode/Catalog-signed trusted
+/// binary (excluding abused command-line, scripting, and archiving LOLBins such
+/// as `powershell.exe`, `cmd.exe`, `curl.exe`, `tar.exe`, `esentutl.exe`,
+/// `python.exe`, `7z.exe`, `rundll32.exe`, `mshta.exe`, etc.).
+///
+/// Granting verified signed non-LOLBin executables access prevents embedded
+/// browser/WebView2 helpers (`msedgewebview2.exe`), cloud sync clients, and
+/// legitimate signed desktop integrations from breaking while still catching
+/// unsigned/unverified infostealers, impostor binaries, and LOLBin scripts.
+fn is_exempt_signed_trusted_binary(ident: &PidIdentity) -> bool {
     if is_abused_lolbin_or_script_engine(&ident.exe_name_lower) {
         return false;
     }
@@ -742,51 +763,50 @@ fn is_exempt_system_or_av_reader(ident: &PidIdentity) -> bool {
     if is_trusted_own_binary(p) || is_trusted_internal_data_path(p) {
         return true;
     }
-    // Core Windows OS services (non-LOLBin) signed by Microsoft Windows OS catalog
-    if ident.catalog_or_ms_os
-        && (ident.exe_path_lower.starts_with(r"c:\windows\system32\")
-            || ident.exe_path_lower.starts_with(r"c:\windows\explorer.exe")
-            || ident
-                .exe_path_lower
-                .starts_with(r"c:\programdata\microsoft\windows defender\"))
-    {
+    if ident.has_valid_signature || ident.catalog_or_ms_os || !ident.signer_lower.is_empty() {
         return true;
-    }
-    // Verified Authenticode-signed third-party AV engines installed in Program Files
-    let in_program_files = ident.exe_path_lower.starts_with(r"c:\program files\")
-        || ident.exe_path_lower.starts_with(r"c:\program files (x86)\");
-    if in_program_files && !ident.signer_lower.is_empty() {
-        for av_vendor in [
-            "bitdefender",
-            "microsoft",
-            "kaspersky",
-            "eset",
-            "malwarebytes",
-            "avast",
-            "avg technologies",
-            "norton",
-            "gen digital",
-            "mcafee",
-            "sophos",
-            "crowdstrike",
-            "sentinelone",
-            "trend micro",
-        ] {
-            if ident.signer_lower.contains(av_vendor) {
-                return true;
-            }
-        }
     }
     false
 }
 
-/// Verifies whether `ident` is the legitimate owner app for `vault`.
+/// Returns `true` when `ident` is any of our protected Vault Guard applications
+/// (`BUILTIN_VAULTS`: browsers, messengers, game launchers, or developer tools)
+/// running from its expected vendor install path or with its vendor publisher,
+/// allowing protected applications to interact seamlessly with each other.
+fn is_known_protected_vault_application(ident: &PidIdentity) -> bool {
+    if is_abused_lolbin_or_script_engine(&ident.exe_name_lower) {
+        return false;
+    }
+    let in_untrusted_staging = ident.exe_path_lower.contains(r"\appdata\local\temp\")
+        || ident.exe_path_lower.contains(r"\downloads\")
+        || ident.exe_path_lower.contains(r"\users\public\");
+    if in_untrusted_staging {
+        return false;
+    }
+    BUILTIN_VAULTS.iter().any(|spec| {
+        if !spec.allowed_exes.contains(&ident.exe_name_lower.as_str()) {
+            return false;
+        }
+        let pub_ok = !ident.signer_lower.is_empty()
+            && spec
+                .allowed_publishers
+                .iter()
+                .any(|p| ident.signer_lower.contains(p));
+        let path_ok = spec
+            .allowed_path_hints
+            .iter()
+            .any(|hint| ident.exe_path_lower.contains(hint));
+        pub_ok || path_ok
+    })
+}
+
+/// Verifies whether `ident` is authorized for `vault`.
 fn is_authorized_vault_owner(
     ident: &PidIdentity,
     vault: &ActiveVaultRule,
     exceptions: &[TrustedVaultException],
 ) -> bool {
-    if is_exempt_system_or_av_reader(ident) {
+    if is_exempt_signed_trusted_binary(ident) || is_known_protected_vault_application(ident) {
         return true;
     }
     if exceptions.iter().any(|ex| {
@@ -802,9 +822,6 @@ fn is_authorized_vault_owner(
     if vault.custom {
         return true;
     }
-    // Built-in vaults ALSO require EITHER a matching Authenticode publisher OR
-    // execution from the expected vendor install directory (so a fake unsigned
-    // `C:\Users\Public\chrome.exe` impostor is STILL caught and blocked!).
     let publisher_ok = !ident.signer_lower.is_empty()
         && vault
             .allowed_publishers
@@ -820,55 +837,15 @@ fn is_authorized_vault_owner(
     publisher_ok || path_ok
 }
 
-/// Verifies that `ident` is an official Authenticode-signed Discord client or
-/// helper binary running from Discord's legitimate install directory (never an
-/// unsigned impostor or a binary placed in Temp/Downloads/Public).
-fn is_verified_discord_reader(ident: &PidIdentity) -> bool {
-    if is_abused_lolbin_or_script_engine(&ident.exe_name_lower) {
-        return false;
-    }
-    let signed_by_discord = ident.signer_lower.contains("discord inc");
-    if !signed_by_discord {
-        return false;
-    }
-    let untrusted_staging = ident.exe_path_lower.contains(r"\appdata\local\temp\")
-        || ident.exe_path_lower.contains(r"\downloads\")
-        || ident.exe_path_lower.contains(r"\users\public\");
-    if untrusted_staging {
-        return false;
-    }
-    ident.exe_path_lower.contains(r"\appdata\local\discord")
-        || ident.exe_path_lower.contains(r"\program files\discord")
-        || ident
-            .exe_path_lower
-            .contains(r"\program files (x86)\discord")
-        || ident
-            .exe_path_lower
-            .contains(r"\program files\common files\discord\")
-}
-
 /// Evaluates whether `ident` is permitted to perform the requested read or
 /// write operation (`is_write`) against `vault`.
-///
-/// Built-in cross-app policy:
-/// - Official Authenticode-signed **Discord** binaries are allowed **read-only**
-///   access to **Steam** (`vault.id == "steam"`) so Discord's on-launch Steam
-///   account/library integration works seamlessly without false holds, while any
-///   write, creation, overwrite, rename, or deletion by Discord inside Steam's
-///   vault is still caught and halted for user approval.
 fn is_authorized_vault_access(
     ident: &PidIdentity,
     vault: &ActiveVaultRule,
-    is_write: bool,
+    _is_write: bool,
     exceptions: &[TrustedVaultException],
 ) -> bool {
-    if is_authorized_vault_owner(ident, vault, exceptions) {
-        return true;
-    }
-    if !is_write && vault.id == "steam" && is_verified_discord_reader(ident) {
-        return true;
-    }
-    false
+    is_authorized_vault_owner(ident, vault, exceptions)
 }
 
 fn now_unix() -> u64 {
@@ -1326,17 +1303,12 @@ fn vault_worker_loop(shared: Arc<SharedVaultState>, rx: mpsc::Receiver<FileOpenE
             continue;
         }
 
-        let is_readonly_peer_write =
-            ev.is_write && vault.id == "steam" && is_verified_discord_reader(&ident);
-
-        // UNAUTHORIZED ACCESS TO PROTECTED VAULT DETECTED:
+        // UNAUTHORIZED ACCESS TO PROTECTED VAULT DETECTED (unsigned/untrusted process or abused LOLBin):
         // 1. Immediately suspend the offending process in memory.
         let held_pids = suspend_pids(&[ev.pid]);
-        // 2. Block outbound network access for non-Windows binaries so stolen
-        //    cookies/tokens cannot be exfiltrated (skip pre-blocking signed
-        //    read-only-allowed peers like Discord on a write-approval hold so
-        //    allowing/denying the write doesn't disrupt voice/chat rules).
-        let can_fw_block = !is_readonly_peer_write
+        // 2. Block outbound network access ONLY for unsigned non-Windows binaries
+        //    so a legitimate signed application is never cut off from the network.
+        let can_fw_block = !ident.has_valid_signature
             && !ident.exe_path.is_empty()
             && !ident.exe_path_lower.starts_with(r"c:\windows\");
         let fw_blocked = if can_fw_block {
@@ -1430,17 +1402,23 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_vault_subpaths_flag_cookies_and_keys_but_ignore_shader_cache() {
+    fn sensitive_vault_subpaths_flag_cookies_and_keys_but_ignore_shader_and_http_caches() {
         assert!(is_sensitive_vault_subpath(r"default\network\cookies", false));
         assert!(is_sensitive_vault_subpath(r"default\login data", false));
         assert!(is_sensitive_vault_subpath(r"local state", false));
         assert!(is_sensitive_vault_subpath(r"profile 1\local storage\leveldb\000005.ldb", false));
         assert!(!is_sensitive_vault_subpath(r"grshadercache\gpu_cache.bin", false));
         assert!(!is_sensitive_vault_subpath(r"crashpad\reports\dump.dmp", false));
+        assert!(!is_sensitive_vault_subpath(r"default\cache\cache_data\f_00014d", false));
+        assert!(!is_sensitive_vault_subpath(r"browsermetrics-spare.pma", false));
+        assert!(!is_sensitive_vault_subpath(
+            r"default\extensions\cfnpidifppmenkapgihekkeednfoenal\4.1.1_0\assets\font.woff2",
+            false
+        ));
     }
 
     #[test]
-    fn owner_policy_allows_signed_browser_blocks_impostor_and_blocks_lolbins() {
+    fn owner_policy_allows_signed_trusted_binaries_and_protected_apps_while_blocking_unsigned_and_lolbins() {
         let rule = chrome_rule();
 
         let real_chrome = PidIdentity {
@@ -1449,9 +1427,27 @@ mod tests {
             exe_path_lower: r"c:\program files\google\chrome\application\chrome.exe".into(),
             signer: Some("Google LLC".into()),
             signer_lower: "google llc".into(),
+            has_valid_signature: true,
             catalog_or_ms_os: false,
         };
         assert!(is_authorized_vault_owner(&real_chrome, &rule, &[]));
+
+        // Signed WebView2 (`msedgewebview2.exe`) and signed desktop apps are automatically trusted!
+        let webview2 = PidIdentity {
+            exe_name_lower: "msedgewebview2.exe".into(),
+            exe_path:
+                r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0\msedgewebview2.exe"
+                    .into(),
+            exe_path_lower:
+                r"c:\program files (x86)\microsoft\edgewebview\application\159.0\msedgewebview2.exe"
+                    .into(),
+            signer: Some("Microsoft Corporation".into()),
+            signer_lower: "microsoft corporation".into(),
+            has_valid_signature: true,
+            catalog_or_ms_os: false,
+        };
+        assert!(is_authorized_vault_access(&webview2, &rule, false, &[]));
+        assert!(is_authorized_vault_access(&webview2, &rule, true, &[]));
 
         // Unsigned impostor named `chrome.exe` in Temp/Downloads must be BLOCKED!
         let fake_chrome = PidIdentity {
@@ -1460,11 +1456,24 @@ mod tests {
             exe_path_lower: r"c:\users\login\downloads\chrome.exe".into(),
             signer: None,
             signer_lower: String::new(),
+            has_valid_signature: false,
             catalog_or_ms_os: false,
         };
         assert!(!is_authorized_vault_owner(&fake_chrome, &rule, &[]));
 
-        // Microsoft-signed PowerShell / curl / tar LOLBins must NEVER be exempted!
+        // Unsigned infostealer binary anywhere on disk must be BLOCKED!
+        let stealer = PidIdentity {
+            exe_name_lower: "lumma_loader.exe".into(),
+            exe_path: r"C:\Users\login\AppData\Roaming\lumma_loader.exe".into(),
+            exe_path_lower: r"c:\users\login\appdata\roaming\lumma_loader.exe".into(),
+            signer: None,
+            signer_lower: String::new(),
+            has_valid_signature: false,
+            catalog_or_ms_os: false,
+        };
+        assert!(!is_authorized_vault_access(&stealer, &rule, false, &[]));
+
+        // Microsoft-signed PowerShell / curl / tar / esentutl LOLBins must NEVER be exempted!
         for lolbin in ["powershell.exe", "curl.exe", "esentutl.exe", "tar.exe"] {
             let ident = PidIdentity {
                 exe_name_lower: lolbin.into(),
@@ -1472,6 +1481,7 @@ mod tests {
                 exe_path_lower: format!(r"c:\windows\system32\{lolbin}"),
                 signer: Some("Microsoft Windows".into()),
                 signer_lower: "microsoft windows".into(),
+                has_valid_signature: true,
                 catalog_or_ms_os: true,
             };
             assert!(
@@ -1479,21 +1489,10 @@ mod tests {
                 "{lolbin} must be blocked from reading Chrome Cookies"
             );
         }
-
-        // Signed installed Bitdefender AV service under Program Files IS exempted.
-        let bitdefender = PidIdentity {
-            exe_name_lower: "vsserv.exe".into(),
-            exe_path: r"C:\Program Files\Bitdefender\Bitdefender Security\vsserv.exe".into(),
-            exe_path_lower: r"c:\program files\bitdefender\bitdefender security\vsserv.exe".into(),
-            signer: Some("Bitdefender SRL".into()),
-            signer_lower: "bitdefender srl".into(),
-            catalog_or_ms_os: false,
-        };
-        assert!(is_authorized_vault_owner(&bitdefender, &rule, &[]));
     }
 
     #[test]
-    fn signed_discord_has_read_only_steam_exception_while_writes_and_impostors_are_blocked() {
+    fn protected_applications_can_interact_with_each_other_while_unsigned_impostors_are_blocked() {
         let steam = ActiveVaultRule {
             id: "steam".into(),
             label: "Steam".into(),
@@ -1503,8 +1502,8 @@ mod tests {
             allowed_exes: vec!["steam.exe".into(), "steamwebhelper.exe".into()],
             allowed_publishers: vec!["valve".into()],
             allowed_path_hints: vec![r"\steam\".into()],
-            allowed_summary: "steam.exe (Valve) · Discord (read-only)".into(),
-            guard_all_files: true,
+            allowed_summary: "steam.exe (Valve) & signed trusted apps".into(),
+            guard_all_files: false,
             custom: false,
         };
         let chrome = chrome_rule();
@@ -1516,39 +1515,38 @@ mod tests {
                 r"c:\users\login\appdata\local\discord\phoenix-2.0.102170\discord.exe".into(),
             signer: Some("Discord Inc.".into()),
             signer_lower: "discord inc.".into(),
+            has_valid_signature: true,
             catalog_or_ms_os: false,
         };
 
-        // 1. Signed Discord reading Steam files (`is_write == false`) is allowed!
+        // Signed Discord & protected apps can freely interact across Steam & other protected apps!
         assert!(is_authorized_vault_access(&signed_discord, &steam, false, &[]));
+        assert!(is_authorized_vault_access(&signed_discord, &steam, true, &[]));
+        assert!(is_authorized_vault_access(&signed_discord, &chrome, false, &[]));
 
-        // 2. Signed Discord writing/modifying Steam files (`is_write == true`) MUST be caught and halted!
-        assert!(!is_authorized_vault_access(&signed_discord, &steam, true, &[]));
-
-        // 3. Signed Discord reading Chrome cookies (`chrome`) MUST still be blocked!
-        assert!(!is_authorized_vault_access(&signed_discord, &chrome, false, &[]));
-
-        // 4. Unsigned impostor `Discord.exe` reading Steam MUST be blocked!
-        let fake_discord = PidIdentity {
-            exe_name_lower: "discord.exe".into(),
-            exe_path: r"C:\Users\login\AppData\Local\Discord\app-1.0\Discord.exe".into(),
-            exe_path_lower: r"c:\users\login\appdata\local\discord\app-1.0\discord.exe".into(),
+        //Even an unsigned protected app installed in its genuine vendor folder (e.g. LibreWolf)
+        // is recognized as a known protected application and allowed to interact:
+        let librewolf = PidIdentity {
+            exe_name_lower: "librewolf.exe".into(),
+            exe_path: r"C:\Program Files\LibreWolf\librewolf.exe".into(),
+            exe_path_lower: r"c:\program files\librewolf\librewolf.exe".into(),
             signer: None,
             signer_lower: String::new(),
+            has_valid_signature: false,
+            catalog_or_ms_os: false,
+        };
+        assert!(is_authorized_vault_access(&librewolf, &steam, false, &[]));
+
+        // Unsigned impostor `Discord.exe` in Downloads/Temp MUST still be blocked!
+        let fake_discord = PidIdentity {
+            exe_name_lower: "discord.exe".into(),
+            exe_path: r"C:\Users\login\Downloads\Discord.exe".into(),
+            exe_path_lower: r"c:\users\login\downloads\discord.exe".into(),
+            signer: None,
+            signer_lower: String::new(),
+            has_valid_signature: false,
             catalog_or_ms_os: false,
         };
         assert!(!is_authorized_vault_access(&fake_discord, &steam, false, &[]));
-
-        // 5. Real Steam owner (`steam.exe`) can both read and write Steam files!
-        let real_steam = PidIdentity {
-            exe_name_lower: "steam.exe".into(),
-            exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
-            exe_path_lower: r"c:\program files (x86)\steam\steam.exe".into(),
-            signer: Some("Valve Corp.".into()),
-            signer_lower: "valve corp.".into(),
-            catalog_or_ms_os: false,
-        };
-        assert!(is_authorized_vault_access(&real_steam, &steam, false, &[]));
-        assert!(is_authorized_vault_access(&real_steam, &steam, true, &[]));
     }
 }

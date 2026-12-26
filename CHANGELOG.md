@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.3] - 2026-12-26
+
+### Fixed
+
+- **Vault Guard Signed-Binary & Cross-App Compatibility Fix (Steam Embedded Browser & WebView2)**:
+  - Automatically granted verified Authenticode/Catalog-signed trusted binaries (`msedgewebview2.exe`, `steamwebhelper.exe`, `SteamServiceTmp.exe`, signed desktop apps, and OS runtimes — excluding abused scripting/archiving LOLBins like `powershell.exe`, `cmd.exe`, `curl.exe`, `tar.exe`, `esentutl.exe`, `python.exe`, `7z.exe`) and all protected Vault Guard applications full interoperability across protected vault directories so embedded browsers and cross-app integrations never break.
+  - Resolved the true caller PID from `Microsoft-Windows-Kernel-File`'s `IssuingThreadId` payload field instead of `EventHeader.ProcessId` so filesystem minifilter IRP completions can never misattribute `steamwebhelper.exe` file opens to unrelated background processes, narrowed Steam's `htmlcache` protection strictly to login/cookie/token files (ignoring HTTP `Cache_Data`, `BrowserMetrics`, and web extension fonts), and restricted automatic Vault Guard firewall blocks strictly to unsigned executables.
+
 ## [3.2.2] - 2026-12-26
 
 ### Changed
