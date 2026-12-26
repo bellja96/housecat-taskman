@@ -32,7 +32,12 @@ use crate::virustotal::file_sha256_hex;
 
 const MAX_RECENT_EVENTS: usize = 100;
 const MAX_CLEAN_CACHE: usize = 4096;
-const MAX_SCAN_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Real-Time File Shield & Execution Blocker file size ceiling (16 MiB); larger
+/// archives/installers are covered by On-Demand Scanner (64 MiB) and execution
+/// heuristics without stalling real-time file notifications.
+const MAX_SCAN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PENDING_SHIELD_FILES: usize = 512;
+const MAX_READY_BATCH_PER_TICK: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealtimeConfig {
@@ -187,27 +192,58 @@ fn effective_watched_paths(extra: &[String]) -> Vec<PathBuf> {
     paths
 }
 
-fn is_temp_download_in_progress(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "crdownload"
-            | "part"
-            | "opdownload"
-            | "tmp"
-            | "download"
-            | "pdb"
-            | "ilk"
-            | "ipdb"
-            | "iobj"
-            | "rmeta"
-            | "rlib"
-            | "o"
-            | "obj"
-            | "d"
-    )
+/// Returns `true` when `path` is an in-progress download, compiler/linker
+/// intermediate, database WAL/journal, or local build-tree artifact lacking
+/// Mark-of-the-Web (MOTW) that the Real-Time File Shield should not queue.
+fn should_ignore_realtime_shield_event(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "crdownload"
+                | "part"
+                | "opdownload"
+                | "tmp"
+                | "download"
+                | "pdb"
+                | "wixpdb"
+                | "ilk"
+                | "ipdb"
+                | "iobj"
+                | "rmeta"
+                | "rlib"
+                | "o"
+                | "obj"
+                | "d"
+                | "lib"
+                | "exp"
+                | "tlog"
+                | "lastbuildstate"
+                | "cvd"
+                | "cld"
+                | "sqlite"
+                | "sqlite-wal"
+                | "sqlite-shm"
+                | "pack"
+                | "idx"
+                | "log"
+                | "lock"
+        )
+    {
+        return true;
+    }
+
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let in_local_build_tree = lower.contains(r"\target\debug\")
+        || lower.contains(r"\target\release\")
+        || lower.contains(r"\obj\debug\")
+        || lower.contains(r"\obj\release\")
+        || lower.contains(r"\.git\objects\")
+        || lower.contains(r"\node_modules\.cache\");
+    if in_local_build_tree && !has_mark_of_the_web(path) {
+        return true;
+    }
+
+    false
 }
 
 fn now_unix() -> u64 {
@@ -316,6 +352,8 @@ impl SharedState {
 pub struct RealtimeAvEngine {
     shared: Arc<SharedState>,
     threads: Vec<JoinHandle<()>>,
+    done_rx: Option<mpsc::Receiver<()>>,
+    worker_count: usize,
 }
 
 impl RealtimeAvEngine {
@@ -357,13 +395,18 @@ impl RealtimeAvEngine {
         });
 
         let mut threads = Vec::new();
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(4);
 
         // 1. Resident Engine Daemon Supervisor
         {
             let s = Arc::clone(&shared);
+            let tx = done_tx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name("hck-av-daemon".into())
-                .spawn(move || daemon_supervisor_loop(s))
+                .spawn(move || {
+                    daemon_supervisor_loop(s);
+                    let _ = tx.send(());
+                })
             {
                 threads.push(h);
             }
@@ -372,9 +415,13 @@ impl RealtimeAvEngine {
         // 2. Real-Time File Shield
         {
             let s = Arc::clone(&shared);
+            let tx = done_tx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name("hck-av-fileshield".into())
-                .spawn(move || file_shield_loop(s))
+                .spawn(move || {
+                    file_shield_loop(s);
+                    let _ = tx.send(());
+                })
             {
                 threads.push(h);
             }
@@ -383,15 +430,25 @@ impl RealtimeAvEngine {
         // 3. Proactive Execution Blocker (ETW + StartWatcher reconciliation)
         {
             let s = Arc::clone(&shared);
+            let tx = done_tx;
             if let Ok(h) = thread::Builder::new()
                 .name("hck-av-execblock".into())
-                .spawn(move || execution_blocker_loop(s))
+                .spawn(move || {
+                    execution_blocker_loop(s);
+                    let _ = tx.send(());
+                })
             {
                 threads.push(h);
             }
         }
 
-        Self { shared, threads }
+        let worker_count = threads.len();
+        Self {
+            shared,
+            threads,
+            done_rx: Some(done_rx),
+            worker_count,
+        }
     }
 
     pub fn update_config(&self, cfg: RealtimeConfig) {
@@ -472,11 +529,34 @@ impl RealtimeAvEngine {
 
 impl Drop for RealtimeAvEngine {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        for h in self.threads.drain(..) {
-            let _ = h.join();
+        self.shared.stop.store(true, Ordering::Release);
+        // Wait up to 2.0s total for worker loops to exit cleanly; if a single
+        // thread is still inside an external disk/socket syscall, detach rather
+        // than blocking `SERVICE_CONTROL_STOP` or MSI upgrades indefinitely.
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut exited = 0usize;
+        if let Some(rx) = self.done_rx.take() {
+            while exited < self.worker_count {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match rx.recv_timeout(deadline - now) {
+                    Ok(()) => exited += 1,
+                    Err(_) => break,
+                }
+            }
         }
-        stop_resident_daemon();
+        if exited == self.worker_count {
+            for h in self.threads.drain(..) {
+                let _ = h.join();
+            }
+        } else {
+            self.threads.clear();
+        }
+        if daemon_ping() {
+            stop_resident_daemon();
+        }
     }
 }
 
@@ -572,13 +652,19 @@ fn file_shield_loop(shared: Arc<SharedState>) {
 
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(ev) => {
-                if !is_trusted_internal_data_path(&ev.path) && !is_temp_download_in_progress(&ev.path)
+                if pending.len() < MAX_PENDING_SHIELD_FILES
+                    && !is_trusted_internal_data_path(&ev.path)
+                    && !should_ignore_realtime_shield_event(&ev.path)
                 {
                     pending.insert(ev.path, Instant::now());
                 }
                 while let Ok(ev2) = rx.try_recv() {
-                    if !is_trusted_internal_data_path(&ev2.path)
-                        && !is_temp_download_in_progress(&ev2.path)
+                    if shared.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if pending.len() < MAX_PENDING_SHIELD_FILES
+                        && !is_trusted_internal_data_path(&ev2.path)
+                        && !should_ignore_realtime_shield_event(&ev2.path)
                     {
                         pending.insert(ev2.path, Instant::now());
                     }
@@ -590,14 +676,22 @@ fn file_shield_loop(shared: Arc<SharedState>) {
             }
         }
 
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+
         let now = Instant::now();
         let ready: Vec<PathBuf> = pending
             .iter()
             .filter(|(_, ts)| now.duration_since(**ts) >= Duration::from_millis(180))
+            .take(MAX_READY_BATCH_PER_TICK)
             .map(|(p, _)| p.clone())
             .collect();
 
         for path in ready {
+            if shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
             pending.remove(&path);
             if !cfg.file_shield {
                 continue;
@@ -753,6 +847,9 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
         // 1. Immediate sub-millisecond inspection for PIDs delivered by ETW before
         // even paying for a full system process snapshot!
         for pid in fast_etw_pids {
+            if shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
             inspect_newly_started_pid(
                 &shared,
                 &cfg,
@@ -764,9 +861,16 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
             );
         }
 
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+
         // 2. Reconcile with StartWatcher so nothing is ever missed.
         if let Ok(started) = watcher.poll() {
             for proc_info in started {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 inspect_newly_started_pid(
                     &shared,
                     &cfg,
@@ -951,5 +1055,32 @@ fn inspect_newly_started_pid(
             });
         }
         shared.mark_cached_clean(&image_path, fp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shield_filter_skips_local_cargo_and_compiler_artifacts_but_keeps_user_downloads() {
+        assert!(should_ignore_realtime_shield_event(Path::new(
+            r"C:\Users\login\Documents\TaskCat\housecat-taskman\target\release\housecat-taskman.exe"
+        )));
+        assert!(should_ignore_realtime_shield_event(Path::new(
+            r"C:\Users\login\Documents\TaskCat\housecat-taskman\target\debug\deps\wtm_core-1234.exe"
+        )));
+        assert!(should_ignore_realtime_shield_event(Path::new(
+            r"C:\Users\login\Documents\TaskCat\housecat-taskman\dist\HousecatTaskMan-3.2.1-x64.wixpdb"
+        )));
+        assert!(should_ignore_realtime_shield_event(Path::new(
+            r"C:\Users\login\Documents\TaskCat\housecat-taskman\dist\security\db\main.cvd"
+        )));
+        assert!(!should_ignore_realtime_shield_event(Path::new(
+            r"C:\Users\login\Downloads\invoice_payload.exe"
+        )));
+        assert!(!should_ignore_realtime_shield_event(Path::new(
+            r"C:\Users\login\Documents\quarterly_report.vbs"
+        )));
     }
 }

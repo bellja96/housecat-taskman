@@ -549,8 +549,11 @@ fn find_variant_matches(
             let mut i = 0usize;
             if !*nocase {
                 while i <= limit {
-                    if haystack[i] == first
-                        && haystack[i + last_idx] == last
+                    let Some(rel) = haystack[i..=limit].iter().position(|&b| b == first) else {
+                        break;
+                    };
+                    i += rel;
+                    if haystack[i + last_idx] == last
                         && haystack[i..i + needle.len()] == *needle
                         && (!fullword || check_fullword(haystack, i, needle.len(), *wide))
                     {

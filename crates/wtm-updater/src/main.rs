@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eframe::egui::{self, Color32, RichText};
-use wtm_core::{ServiceState, list_services, start_service};
+use wtm_core::{ServiceState, list_services, start_service, stop_service};
+use wtm_sys::control::{Access, ProcessHandle};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BG_SURFACE: Color32 = Color32::from_rgb(20, 23, 31);
@@ -326,6 +327,62 @@ fn parse_expected_sha256(raw: &str) -> Result<[u8; 32], String> {
     })
 }
 
+/// Pre-stops `HousecatWatchdog` and `HousecatTaskMan` cleanly after Self-Defense
+/// maintenance mode has been signaled (`updater_active = true`), recovering
+/// automatically if a legacy (`<= v3.1.3`) service instance is wedged in a file
+/// scan backlog so `msiexec.exe` never hits Error 1921 (`StopServices` timeout).
+fn pre_stop_services_for_upgrade(state: &Arc<Mutex<ProgressState>>, ctx: &egui::Context) {
+    set_state(
+        state,
+        ctx,
+        "Stopping services…",
+        "Preparing TaskCat background services for upgrade",
+        0.18,
+    );
+    // Allow both 250 ms Self-Defense watchdog loops to observe `updater_active = true`
+    // and relax their own process & SCM DACLs before requesting SCM Stop.
+    std::thread::sleep(Duration::from_millis(650));
+
+    let _ = stop_service(wtm_core::self_defense::WATCHDOG_SERVICE);
+    let _ = stop_service(wtm_core::self_defense::MAIN_SERVICE);
+
+    let graceful_deadline = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < graceful_deadline {
+        let (main_running, wd_running) = wtm_core::self_defense::service_health();
+        if !main_running && !wd_running {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // Fallback for wedged legacy services: terminate the stuck service PID while
+    // `updater_active == true`, then send one final graceful `stop_service` in
+    // case SCM `0 ms` failure recovery spawned a fresh clean instance.
+    let _ = wtm_core::control::enable_debug_privilege();
+    for svc in [
+        wtm_core::self_defense::WATCHDOG_SERVICE,
+        wtm_core::self_defense::MAIN_SERVICE,
+    ] {
+        if let Some(pid) = wtm_sys::services::service_pid(svc).filter(|&p| p > 0)
+            && let Ok(h) = ProcessHandle::open(pid, Access::TERMINATE)
+        {
+            let _ = h.terminate(0);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    let _ = stop_service(wtm_core::self_defense::WATCHDOG_SERVICE);
+    let _ = stop_service(wtm_core::self_defense::MAIN_SERVICE);
+
+    let final_deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < final_deadline {
+        let (main_running, wd_running) = wtm_core::self_defense::service_health();
+        if !main_running && !wd_running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::Context) {
     // 1. Validate mandatory SHA-256 argument up front before touching Self-Defense.
     let expected_sha = match parse_expected_sha256(&args.sha256) {
@@ -389,15 +446,17 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     // `wtm-service` (LocalSystem) observes this within 250 ms and unlocks SCM controls.
     wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(true);
 
-    // 4. Give the previous TaskCat GUI a brief moment to close cleanly
+    // 4. Pre-stop background services cleanly (recovering any wedged legacy service)
+    // before launching Windows Installer so `StopServices` never hits Error 1921.
+    pre_stop_services_for_upgrade(&state, &ctx);
+
     set_state(
         &state,
         &ctx,
         "Installing update…",
         "Applying TaskCat package silently in the background",
-        0.24,
+        0.26,
     );
-    std::thread::sleep(Duration::from_millis(600));
 
     // 5. Run msiexec silently (/qn /norestart) while `msi_lock` prevents concurrent writes
     let msiexec = wtm_sys::shell::system_directory()

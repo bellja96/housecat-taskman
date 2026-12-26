@@ -374,6 +374,7 @@ fn run_service(
 
     let result = engine::run(paths, tx, rx);
 
+    let _ = handle.set_service_status(status(ServiceState::StopPending));
     stop_guard.store(true, Ordering::Relaxed);
     if let Some(t) = guard_thread {
         let _ = t.join();

@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.1] - 2026-12-26
+
+### Fixed
+
+- **Eliminated `hck-updater.exe` / MSI `Error 1921` Service-Stop Hang Under Heavy File-Shield Load**: Fixed a service shutdown hang where `file_shield_loop` and `execution_blocker_loop` drained large queued file batches without checking `shared.stop` per item, added bounded per-tick batching (`24` files/tick, `512`-entry queue cap) and bounded `2.0s` shutdown joins in `RealtimeAvEngine::drop`, advertised `ServiceState::StopPending` to the SCM during teardown, and taught `hck-updater.exe` to pre-stop `HousecatWatchdog` and `HousecatTaskMan` (with automatic wedged-PID recovery for legacy `<= v3.1.3` upgrades) before launching `msiexec.exe`.
+- **Smart File-Shield Build-Tree Filtering & Vectorized Multi-MB YARA Scans**: Filtered non-MOTW local compiler/linker and VCS build trees (`\target\debug\`, `\target\release\`, `\obj\`, `\.git\objects\`, `.wixpdb`, `.cvd`/`.cld`, `.sqlite-wal`) out of `file_shield_loop` so building software inside watched `Documents` folders no longer queues multi-megabyte build artifacts, and vectorized literal anchor scanning in `yara.rs` for multi-megabyte binaries.
+
 ## [3.2.0] - 2026-12-26
 
 ### Added

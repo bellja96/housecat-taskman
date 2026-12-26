@@ -239,6 +239,7 @@ fn stop_trace_orphans() {
         wtm_core::GUI_DISK_TRACE,
         wtm_core::GUI_NET_TRACE,
         wtm_sys::proctrace::SESSION_PREFIX,
+        wtm_sys::filetrace::SESSION_PREFIX,
     ] {
         wtm_sys::etw::stop_orphans(prefix);
     }
