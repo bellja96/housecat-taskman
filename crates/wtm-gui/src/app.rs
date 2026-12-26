@@ -64,6 +64,7 @@ impl Tab {
                 | Self::SecurityOverview
                 | Self::PacketTrace
                 | Self::VirusScanner
+                | Self::SecurityUpdates
                 | Self::SecuritySettings
                 | Self::Toolkit
                 | Self::Settings
@@ -109,7 +110,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 24] = {
         (Tab::PacketTrace, I::Network, "Firewall"),
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
-        (Tab::SecurityUpdates, I::History, "Security updates"),
+        (Tab::SecurityUpdates, I::History, "Security Updates"),
         (Tab::SecuritySettings, I::Settings, "Security settings"),
         (Tab::Toolkit, I::Toolkit, "Toolkit & Optimizer"),
         (Tab::Governor, I::Shield, "Governor"),
@@ -1675,6 +1676,9 @@ impl eframe::App for App {
                                 crate::security_center::OverviewNav::Firewall => Tab::PacketTrace,
                                 crate::security_center::OverviewNav::ThreatHeuristics => {
                                     Tab::ThreatHeuristics
+                                }
+                                crate::security_center::OverviewNav::SecurityUpdates => {
+                                    Tab::SecurityUpdates
                                 }
                                 crate::security_center::OverviewNav::SecuritySettings => {
                                     Tab::SecuritySettings

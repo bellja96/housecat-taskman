@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.2] - 2026-12-26
+
+### Added
+
+- **Housecat Security Updates Tab & Live Progress Bar**: Exposed **Security Center → Security Updates** across both Basic and Advanced views (plus a direct shortcut from **Security Overview**) and introduced the unified **Housecat Security Updates** downloader for malware signature databases, YARA rule feeds, and network blocklists — featuring a live stage-by-stage progress bar that clears automatically when finished, one-click manual update checks, and automatic hourly update checks.
+
+### Fixed
+
+- **Automatic Hourly Signature Check Scheduling**: Armed the hourly update timer on startup from real on-disk `.yar` and `.cvd`/`.cld` modification timestamps (`current_signature_status`) so automatic hourly checks trigger reliably without requiring a prior manual click.
+
 ## [3.1.1] - 2026-12-26
 
 ### Fixed

@@ -7,6 +7,7 @@ pub enum OverviewNav {
     AntiVirus,
     Firewall,
     ThreatHeuristics,
+    SecurityUpdates,
     SecuritySettings,
 }
 
@@ -323,6 +324,9 @@ pub fn show_overview(
                                 }
                                 if ui.button("Firewall").clicked() {
                                     nav = Some(OverviewNav::Firewall);
+                                }
+                                if ui.button("Security Updates").clicked() {
+                                    nav = Some(OverviewNav::SecurityUpdates);
                                 }
                                 if ui.button("Settings").clicked() {
                                     nav = Some(OverviewNav::SecuritySettings);

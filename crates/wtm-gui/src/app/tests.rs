@@ -9335,12 +9335,68 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.1");
-        assert!(h.query_by_label("Version 3.1.1").is_some());
-        assert!(h.query_by_label("What's new in 3.1.1").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.2");
+        assert!(h.query_by_label("Version 3.1.2").is_some());
+        assert!(h.query_by_label("What's new in 3.1.2").is_some());
         assert!(h.query_by_label("24/7 Background Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
+    }
+
+    #[test]
+    fn housecat_security_updates_tab_visible_in_basic_and_progress_clears_when_done() {
+        let (mut h, _rx) = overview_app(data());
+        // Basic mode is the default: navigating to Security Center must show Security Updates.
+        h.state_mut().state.ui_mode = UiMode::Basic;
+        h.run_steps(2);
+        nav_to(&mut h, "Security Updates");
+        h.run_steps(3);
+        assert_eq!(h.state().state.tab, Tab::SecurityUpdates);
+        assert!(h.query_by_label("Housecat Security Updates").is_some());
+        assert!(h.query_by_label("Check for updates").is_some());
+        assert!(h.query_by_label("Check automatically every hour").is_some());
+        assert!(h.query_by_label("Signature Database").is_some());
+        assert!(h.query_by_label("YARA Rule Updates").is_some());
+
+        // Stream live progress and verify the progress bar + step counter appear.
+        h.state_mut().state.security_center.sig_busy = true;
+        h.state()
+            .state
+            .security_center
+            .inject_signature_progress_for_test(wtm_core::av::SignatureUpdateProgress {
+                stage: "Downloading YARA rules (3/6)…".into(),
+                detail: "Signature-Base: Malware Loaders".into(),
+                step: 3,
+                total_steps: 8,
+                fraction: 0.42,
+            });
+        h.run_steps(3);
+        assert!(h.query_by_label("Downloading YARA rules (3/6)…").is_some());
+        assert!(h.query_by_label("Step 3 / 8").is_some());
+        assert!(h.query_by_label("42%").is_some());
+
+        // Finish update and verify the progress bar clears automatically.
+        let finished = wtm_core::av::SignatureStatus {
+            yara_rule_count: 128,
+            yara_builtin_count: 4,
+            yara_community_count: 124,
+            last_message: "YARA rules updated (all 6 feeds) · Signature database up to date"
+                .into(),
+            ..Default::default()
+        };
+        h.state()
+            .state
+            .security_center
+            .inject_signatures_updated_for_test(finished);
+        h.run_steps(3);
+        assert!(!h.state().state.security_center.sig_busy);
+        assert!(h.state().state.security_center.sig_progress.is_none());
+        assert!(h.query_by_label("Downloading YARA rules (3/6)…").is_none());
+        assert!(h.query_by_label("42%").is_none());
+        assert!(
+            h.query_by_label("YARA rules updated (all 6 feeds) · Signature database up to date")
+                .is_some()
+        );
     }
 
     #[test]

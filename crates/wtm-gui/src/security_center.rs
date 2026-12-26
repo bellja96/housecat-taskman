@@ -69,6 +69,7 @@ enum WorkerEvent {
     PostureUpdated(PostureReport),
     QuarantineUpdated(Vec<QuarantineItem>),
     FeedUpdated(Result<ThreatIntelFeed, String>),
+    SignatureUpdateProgress(wtm_core::av::SignatureUpdateProgress),
     SignaturesUpdated(SignatureStatus),
     ScanProgress(ScanProgress),
     ScanFinished(AvScanReport),
@@ -132,6 +133,8 @@ pub struct SecurityCenterState {
     pub scan_report: Option<AvScanReport>,
     pub sig_status: SignatureStatus,
     pub sig_busy: bool,
+    pub sig_progress: Option<wtm_core::av::SignatureUpdateProgress>,
+    pub last_sig_check_unix: u64,
     last_sig_sync: Option<Instant>,
     realtime: Option<RealtimeAvEngine>,
     realtime_starting: bool,
@@ -242,6 +245,8 @@ impl Default for SecurityCenterState {
             scan_report: None,
             sig_status: SignatureStatus::default(),
             sig_busy: false,
+            sig_progress: None,
+            last_sig_check_unix: 0,
             last_sig_sync: None,
             realtime: None,
             realtime_starting: false,
@@ -597,6 +602,14 @@ impl SecurityCenterState {
                         }
                     }
                     self.coexistence = coexistence;
+                    let disk_latest = sig_status
+                        .yara_updated_at_unix
+                        .max(sig_status.engine_updated_at_unix);
+                    if self.last_sig_check_unix == 0 {
+                        self.last_sig_check_unix = disk_latest;
+                    }
+                    let missing_defs = sig_status.yara_community_count == 0
+                        || (self.settings.clamav_enabled && sig_status.engine_db_files.is_empty());
                     if !self.sig_busy {
                         self.sig_status = sig_status;
                     }
@@ -606,6 +619,25 @@ impl SecurityCenterState {
                     }
                     self.sd_main_running = main_ok;
                     self.sd_watchdog_running = wd_ok;
+
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    if disk_latest > 0
+                        && !missing_defs
+                        && now_unix.saturating_sub(disk_latest) < HOURLY.as_secs()
+                    {
+                        let elapsed = Duration::from_secs(now_unix.saturating_sub(disk_latest));
+                        self.last_sig_sync = Some(
+                            Instant::now()
+                                .checked_sub(elapsed)
+                                .unwrap_or_else(Instant::now),
+                        );
+                    } else if self.settings.auto_update_signatures_hourly {
+                        self.start_housecat_security_update(ctx);
+                    } else {
+                        self.last_sig_sync = Some(Instant::now());
+                    }
                 }
                 WorkerEvent::SelfDefensePolled {
                     state,
@@ -653,8 +685,15 @@ impl SecurityCenterState {
                     self.feed_busy = false;
                     self.status_notice = Some((WARN, format!("Blocklist update failed: {e}")));
                 }
+                WorkerEvent::SignatureUpdateProgress(prog) => {
+                    self.sig_progress = Some(prog);
+                }
                 WorkerEvent::SignaturesUpdated(status) => {
                     self.sig_busy = false;
+                    self.sig_progress = None;
+                    self.last_sig_check_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
                     if !status.last_message.is_empty() {
                         self.status_notice = Some((GOOD, status.last_message.clone()));
                     }
@@ -756,14 +795,17 @@ impl SecurityCenterState {
             ctx.request_repaint();
         }
 
-        // Hourly automatic signature refresh (YARA-X + ClamAV)
-        if self.settings.auto_update_signatures_hourly
-            && !self.sig_busy
-            && self
-                .last_sig_sync
-                .is_some_and(|t| t.elapsed() >= HOURLY)
-        {
-            self.start_signature_update(ctx);
+        // Hourly automatic Housecat Security Updates refresh (YARA + Signature DB + Blocklist)
+        if self.settings.auto_update_signatures_hourly {
+            if self.last_sig_sync.is_none() {
+                self.last_sig_sync = Some(Instant::now());
+            } else if !self.sig_busy
+                && self
+                    .last_sig_sync
+                    .is_some_and(|t| t.elapsed() >= HOURLY)
+            {
+                self.start_housecat_security_update(ctx);
+            }
         }
 
         // Hourly automatic abuse.ch threat-intel refresh
@@ -946,6 +988,35 @@ impl SecurityCenterState {
         }
     }
 
+    /// Minutes remaining until the next scheduled hourly Housecat Security Updates check.
+    pub fn next_hourly_check_mins(&self) -> Option<u64> {
+        if !self.settings.auto_update_signatures_hourly || self.sig_busy {
+            return None;
+        }
+        let last = self.last_sig_sync?;
+        let rem = HOURLY.saturating_sub(last.elapsed());
+        Some(rem.as_secs().div_ceil(60).max(1))
+    }
+
+    #[cfg(test)]
+    pub fn inject_signature_progress_for_test(&self, p: wtm_core::av::SignatureUpdateProgress) {
+        let _ = self.tx.send(WorkerEvent::SignatureUpdateProgress(p));
+    }
+
+    #[cfg(test)]
+    pub fn inject_signatures_updated_for_test(&self, status: SignatureStatus) {
+        let _ = self.tx.send(WorkerEvent::SignaturesUpdated(status));
+    }
+
+    /// Runs a full Housecat Security Updates check (signature database, YARA
+    /// rule feeds, and network blocklist) with live stage-by-stage progress.
+    pub fn start_housecat_security_update(&mut self, ctx: &egui::Context) {
+        self.start_signature_update(ctx);
+        if self.settings.abuse_ch_feed_enabled && !self.feed_busy {
+            self.start_feed_update(ctx);
+        }
+    }
+
     pub fn start_signature_update(&mut self, ctx: &egui::Context) {
         if self.sig_busy {
             return;
@@ -953,10 +1024,23 @@ impl SecurityCenterState {
         self.sig_busy = true;
         self.last_sig_sync = Some(Instant::now());
         let clam_on = self.settings.clamav_enabled;
+        let total_steps = wtm_core::av::YARA_COMMUNITY_FEEDS.len() + if clam_on { 2 } else { 1 };
+        self.sig_progress = Some(wtm_core::av::SignatureUpdateProgress {
+            stage: "Starting Housecat Security Updates…".into(),
+            detail: "Connecting to signature and YARA rule feeds…".into(),
+            step: 0,
+            total_steps,
+            fraction: 0.03,
+        });
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let status = wtm_core::av::update_signatures(clam_on);
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx.clone();
+            let status = wtm_core::av::update_signatures_with_progress(clam_on, move |p| {
+                let _ = tx_prog.send(WorkerEvent::SignatureUpdateProgress(p));
+                ctx_prog.request_repaint();
+            });
             let _ = tx.send(WorkerEvent::SignaturesUpdated(status));
             ctx.request_repaint();
         });

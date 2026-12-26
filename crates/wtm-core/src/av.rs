@@ -107,6 +107,16 @@ pub struct ScanProgress {
     pub detections_so_far: usize,
 }
 
+/// Live stage-by-stage progress update emitted by Housecat Security Updates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SignatureUpdateProgress {
+    pub stage: String,
+    pub detail: String,
+    pub step: usize,
+    pub total_steps: usize,
+    pub fraction: f32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbFileInfo {
     pub name: String,
@@ -432,19 +442,53 @@ pub fn load_yara_rules() -> Vec<SimpleYaraRule> {
     rules
 }
 
+fn newest_mtime_in(dir: &Path, exts: &[&str]) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !exts.iter().any(|want| *want == ext) {
+                return None;
+            }
+            fs::metadata(&p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Inspects current signature counts and local database files without network I/O.
 pub fn current_signature_status() -> SignatureStatus {
     let builtin = builtin_yara_rules().len();
     let (yara_feeds, community) = inspect_yara_feeds();
+    let yara_mtime = candidate_signature_dirs()
+        .into_iter()
+        .map(|d| newest_mtime_in(&d.join("yara"), &["yar"]))
+        .max()
+        .unwrap_or(0);
+    let engine_mtime = engine_db_dir()
+        .map(|db| newest_mtime_in(&db, &["cvd", "cld", "cud"]))
+        .unwrap_or(0);
     SignatureStatus {
         yara_rule_count: builtin + community,
         yara_builtin_count: builtin,
         yara_community_count: community,
         yara_feeds,
-        yara_updated_at_unix: 0,
+        yara_updated_at_unix: yara_mtime,
         engine_ready: find_engine_bin("clamscan.exe").is_some(),
         engine_db_files: list_engine_db_files(),
-        engine_updated_at_unix: 0,
+        engine_updated_at_unix: engine_mtime,
         last_message: String::new(),
     }
 }
@@ -455,9 +499,18 @@ pub fn parse_yara_string_rules(source: &str) -> Vec<SimpleYaraRule> {
     compile_yara_rules(source)
 }
 
-/// Updates both YARA-X community rules (with HTTPS, size bounds, rule-parse
-/// sanity validation, and atomic writes) and Housecat Security Engine definitions.
+/// Updates both YARA community rules and Housecat Security Engine definitions.
 pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
+    update_signatures_with_progress(engine_enabled, |_| {})
+}
+
+/// Updates YARA community rules (with HTTPS, size bounds, rule-parse sanity
+/// validation, and atomic writes) and the Housecat signature database while
+/// streaming live stage-by-stage progress for Housecat Security Updates.
+pub fn update_signatures_with_progress(
+    engine_enabled: bool,
+    mut on_progress: impl FnMut(SignatureUpdateProgress),
+) -> SignatureStatus {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -465,11 +518,30 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
     let mut yara_updated = 0u64;
     let mut engine_updated = 0u64;
 
+    let feed_total = YARA_COMMUNITY_FEEDS.len();
+    let total_steps = feed_total + if engine_enabled { 2 } else { 1 };
+
+    on_progress(SignatureUpdateProgress {
+        stage: "Checking YARA rule feeds…".into(),
+        detail: format!("0 / {feed_total} rule feeds synced"),
+        step: 0,
+        total_steps,
+        fraction: 0.04,
+    });
+
     if let Some(dir) = signatures_dir().map(|d| d.join("yara")) {
         let _ = fs::create_dir_all(&dir);
         let mut ok_feeds = 0usize;
         let mut failed_feeds = 0usize;
-        for feed in YARA_COMMUNITY_FEEDS {
+        for (idx, feed) in YARA_COMMUNITY_FEEDS.iter().enumerate() {
+            let step = idx + 1;
+            on_progress(SignatureUpdateProgress {
+                stage: format!("Downloading YARA rules ({step}/{feed_total})…"),
+                detail: feed.label.to_owned(),
+                step,
+                total_steps,
+                fraction: ((idx as f32 + 0.2) / total_steps as f32).clamp(0.05, 0.92),
+            });
             if !feed.url.starts_with("https://") {
                 failed_feeds += 1;
                 continue;
@@ -499,75 +571,166 @@ pub fn update_signatures(engine_enabled: bool) -> SignatureStatus {
                 }
                 _ => failed_feeds += 1,
             }
+            on_progress(SignatureUpdateProgress {
+                stage: format!("Synced YARA rules ({step}/{feed_total})"),
+                detail: feed.label.to_owned(),
+                step,
+                total_steps,
+                fraction: (step as f32 / total_steps as f32).clamp(0.08, 0.92),
+            });
         }
         if ok_feeds > 0 {
             yara_updated = now;
             if failed_feeds == 0 {
-                messages.push(format!("YARA-X: all {ok_feeds} feeds updated"));
+                messages.push(format!("YARA rules updated (all {ok_feeds} feeds)"));
             } else {
-                messages.push(format!(
-                    "YARA-X: {ok_feeds}/{} feeds updated",
-                    YARA_COMMUNITY_FEEDS.len()
-                ));
+                messages.push(format!("YARA rules updated ({ok_feeds}/{feed_total} feeds)"));
             }
         } else {
-            messages.push("YARA-X feeds unreachable (using cached & built-in rules)".to_owned());
+            messages.push("YARA feeds offline (using cached & built-in rules)".to_owned());
         }
     }
 
     let scanner = find_engine_bin("clamscan.exe");
     let updater = find_engine_bin("freshclam.exe");
     if engine_enabled {
+        let db_step = feed_total + 1;
+        let base_frac = feed_total as f32 / total_steps as f32;
+        let end_frac = db_step as f32 / total_steps as f32;
+        on_progress(SignatureUpdateProgress {
+            stage: "Downloading signature database…".into(),
+            detail: "Checking main, daily, and bytecode malware definitions…".into(),
+            step: db_step,
+            total_steps,
+            fraction: (base_frac + 0.03).min(0.94),
+        });
         if let Some(bin) = updater {
             match ensure_engine_config() {
-                Ok((conf, _db)) => {
+                Ok((conf, db_dir)) => {
                     let mut cmd = Command::new(&bin);
                     cmd.arg(format!("--config-file={}", conf.display()))
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
                         .creation_flags(CREATE_NO_WINDOW);
                     if let Some(bin_dir) = bin.parent() {
                         cmd.current_dir(bin_dir);
                     }
-                    match cmd.output() {
-                        Ok(out) if out.status.success() => {
-                            engine_updated = now;
-                            reload_resident_daemon();
-                            messages.push("Housecat Security Engine signatures updated".to_owned());
+                    match cmd.spawn() {
+                        Ok(mut child) => {
+                            let mut ticks = 0u32;
+                            loop {
+                                match child.try_wait() {
+                                    Ok(Some(_)) => {
+                                        if let Ok(out) = child.wait_with_output() {
+                                            if out.status.success() {
+                                                engine_updated = now;
+                                                reload_resident_daemon();
+                                                messages.push(
+                                                    "Signature database up to date".to_owned(),
+                                                );
+                                            } else {
+                                                let combined = format!(
+                                                    "{}\n{}",
+                                                    String::from_utf8_lossy(&out.stderr),
+                                                    String::from_utf8_lossy(&out.stdout)
+                                                );
+                                                let snippet = combined
+                                                    .lines()
+                                                    .find(|l| !l.trim().is_empty())
+                                                    .unwrap_or("updater exited with an error");
+                                                messages.push(format!(
+                                                    "Signature database: {snippet}"
+                                                ));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    Ok(None) => {
+                                        ticks = ticks.saturating_add(1);
+                                        let creep = 1.0 - (-f64::from(ticks) * 0.045).exp() as f32;
+                                        let frac = base_frac + (end_frac - base_frac) * 0.9 * creep;
+                                        let files = list_db_files_in(&db_dir);
+                                        let total_mb: f64 = files
+                                            .iter()
+                                            .map(|f| f.bytes as f64)
+                                            .sum::<f64>()
+                                            / (1024.0 * 1024.0);
+                                        let detail = if total_mb > 0.1 {
+                                            format!(
+                                                "Syncing malware definitions ({:.1} MiB stored)…",
+                                                total_mb
+                                            )
+                                        } else {
+                                            "Downloading malware definition packages…".into()
+                                        };
+                                        on_progress(SignatureUpdateProgress {
+                                            stage: "Downloading signature database…".into(),
+                                            detail,
+                                            step: db_step,
+                                            total_steps,
+                                            fraction: frac.clamp(base_frac, 0.95),
+                                        });
+                                        std::thread::sleep(Duration::from_millis(120));
+                                    }
+                                    Err(e) => {
+                                        messages.push(format!("Signature updater error: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        Ok(out) => {
-                            let combined = format!(
-                                "{}\n{}",
-                                String::from_utf8_lossy(&out.stderr),
-                                String::from_utf8_lossy(&out.stdout)
-                            );
-                            let snippet = combined
-                                .lines()
-                                .find(|l| !l.trim().is_empty())
-                                .unwrap_or("signature updater returned non-zero");
-                            messages.push(format!("Housecat Security Engine update: {snippet}"));
-                        }
-                        Err(e) => {
-                            messages.push(format!("Housecat Security Engine updater error: {e}"))
-                        }
+                        Err(e) => messages.push(format!("Signature updater error: {e}")),
                     }
                 }
-                Err(e) => messages.push(format!("Housecat Security Engine config error: {e}")),
+                Err(e) => messages.push(format!("Signature config error: {e}")),
             }
         } else {
-            messages.push("Housecat Security Engine runtime not found in installation.".to_owned());
+            messages.push("Signature engine runtime not found in installation.".to_owned());
         }
     }
 
+    on_progress(SignatureUpdateProgress {
+        stage: "Activating updated definitions…".into(),
+        detail: "Compiling YARA rules and reloading protection…".into(),
+        step: total_steps,
+        total_steps,
+        fraction: 0.97,
+    });
+
     let builtin = builtin_yara_rules().len();
     let (yara_feeds, community) = inspect_yara_feeds();
+    let yara_mtime = if yara_updated > 0 {
+        yara_updated
+    } else {
+        candidate_signature_dirs()
+            .into_iter()
+            .map(|d| newest_mtime_in(&d.join("yara"), &["yar"]))
+            .max()
+            .unwrap_or(0)
+    };
+    let engine_mtime = if engine_updated > 0 {
+        engine_updated
+    } else {
+        engine_db_dir()
+            .map(|db| newest_mtime_in(&db, &["cvd", "cld", "cud"]))
+            .unwrap_or(0)
+    };
+    on_progress(SignatureUpdateProgress {
+        stage: "Complete".into(),
+        detail: String::new(),
+        step: total_steps,
+        total_steps,
+        fraction: 1.0,
+    });
     SignatureStatus {
         yara_rule_count: builtin + community,
         yara_builtin_count: builtin,
         yara_community_count: community,
         yara_feeds,
-        yara_updated_at_unix: yara_updated,
+        yara_updated_at_unix: yara_mtime,
         engine_ready: scanner.is_some(),
         engine_db_files: list_engine_db_files(),
-        engine_updated_at_unix: engine_updated,
+        engine_updated_at_unix: engine_mtime,
         last_message: messages.join(" · "),
     }
 }

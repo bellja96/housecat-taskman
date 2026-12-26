@@ -751,55 +751,148 @@ pub fn show_security_updates(
     service_privilege_banner(ui, data, cmds);
     ui.add_space(6.0);
 
+    let busy = state.sig_busy || state.feed_busy || state.sig_progress.is_some();
+    let yara_ready = state.sig_status.yara_community_count > 0;
+    let db_ready = !state.settings.clamav_enabled || !state.sig_status.engine_db_files.is_empty();
+    let latest_ts = state
+        .last_sig_check_unix
+        .max(state.sig_status.yara_updated_at_unix)
+        .max(state.sig_status.engine_updated_at_unix);
+
     egui::ScrollArea::vertical()
         .id_salt("security_updates_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Master Update Controls
-            crate::theme::card(ui, "Signature & Blocklist Updates", |ui| {
+            // 1. Housecat Security Updates — Primary Updater Card
+            crate::theme::card(ui, "Housecat Security Updates", |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let busy = state.sig_busy || state.feed_busy;
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     if ui
                         .add_enabled(
                             !busy,
                             egui::Button::new(
                                 RichText::new(if busy {
-                                    "Updating…"
+                                    "Checking for updates…"
                                 } else {
-                                    "Update now"
+                                    "Check for updates"
                                 })
                                 .strong(),
                             ),
                         )
                         .clicked()
                     {
-                        state.start_signature_update(ui.ctx());
-                        if state.settings.abuse_ch_feed_enabled {
-                            state.start_feed_update(ui.ctx());
-                        }
+                        state.start_housecat_security_update(ui.ctx());
                     }
+
                     let mut auto = state.settings.auto_update_signatures_hourly;
                     if ui
-                        .checkbox(&mut auto, "Check for updates every hour")
+                        .checkbox(&mut auto, "Check automatically every hour")
                         .changed()
                     {
                         state.settings.auto_update_signatures_hourly = auto;
                         state.persist_settings();
                     }
+
+                    if busy {
+                        status_badge(ui, "Updating…", ACCENT);
+                    } else if yara_ready && db_ready {
+                        status_badge(ui, "Up to date", GOOD);
+                    } else {
+                        status_badge(ui, "Update recommended", WARN);
+                    }
+
+                    if latest_ts > 0 {
+                        status_badge(
+                            ui,
+                            &format!("Last checked: {}", format_ago(latest_ts)),
+                            ACCENT,
+                        );
+                    }
+                    if let Some(mins) = state.next_hourly_check_mins() {
+                        status_badge(ui, &format!("Next auto-check: {mins}m"), GOOD);
+                    }
                 });
-                if let Some((color, msg)) = &state.status_notice {
+
+                // Live progress bar — displayed while downloading and automatically cleared when done.
+                if busy {
+                    ui.add_space(8.0);
+                    crate::theme::panel(ui, |ui| {
+                        let prog = state.sig_progress.clone().unwrap_or_else(|| {
+                            wtm_core::av::SignatureUpdateProgress {
+                                stage: "Updating network blocklist…".into(),
+                                detail: "Syncing malicious IP and domain feeds…".into(),
+                                step: 1,
+                                total_steps: 1,
+                                fraction: 0.85,
+                            }
+                        });
+                        let frac = prog.fraction.clamp(0.0, 1.0);
+                        let pct = (frac * 100.0).round() as u32;
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&prog.stage);
+                            if prog.total_steps > 0 && prog.step > 0 {
+                                status_badge(
+                                    ui,
+                                    &format!("Step {} / {}", prog.step, prog.total_steps),
+                                    ACCENT,
+                                );
+                            }
+                            status_badge(ui, &format!("{pct}%"), ACCENT);
+                        });
+                        ui.add_space(5.0);
+
+                        let desired = egui::vec2(ui.available_width().max(200.0), 10.0);
+                        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 5.0, ui.visuals().extreme_bg_color);
+
+                        if frac > 0.0 {
+                            let fill_w = (rect.width() * frac).max(8.0).min(rect.width());
+                            let fill_rect = egui::Rect::from_min_max(
+                                rect.min,
+                                egui::pos2(rect.left() + fill_w, rect.bottom()),
+                            );
+                            painter.rect_filled(fill_rect, 5.0, ACCENT.gamma_multiply(0.8));
+                        }
+                        // Subtle animated sweep across the bar while downloads are in flight
+                        let t = (ui.input(|i| i.time) * 0.8) as f32;
+                        let sweep_w = (rect.width() * 0.22).clamp(44.0, 130.0);
+                        let sx0 = (rect.left() - sweep_w) + (rect.width() + sweep_w) * t.fract();
+                        let sx1 = sx0 + sweep_w;
+                        let clamped = egui::Rect::from_min_max(
+                            egui::pos2(sx0.max(rect.left()), rect.top()),
+                            egui::pos2(sx1.min(rect.right()), rect.bottom()),
+                        );
+                        if clamped.width() > 0.5 {
+                            painter.rect_filled(clamped, 5.0, ACCENT);
+                        }
+                        ui.ctx().request_repaint();
+
+                        if !prog.detail.is_empty() {
+                            ui.add_space(4.0);
+                            ui.weak(&prog.detail);
+                        }
+                    });
+                } else {
                     ui.add_space(4.0);
-                    ui.colored_label(crate::theme::text_color(ui, *color), msg);
-                }
-                if !state.sig_status.last_message.is_empty() {
-                    ui.add_space(2.0);
-                    ui.weak(&state.sig_status.last_message);
+                    if !state.sig_status.last_message.is_empty() {
+                        ui.colored_label(
+                            crate::theme::text_color(ui, GOOD),
+                            &state.sig_status.last_message,
+                        );
+                    } else {
+                        ui.weak(
+                            "Downloads the latest malware signature database, YARA rules, and network blocklists.",
+                        );
+                    }
                 }
             });
 
             ui.add_space(6.0);
 
-            // Malware Signatures
-            crate::theme::card(ui, "Malware Signatures", |ui| {
+            // 2. Signature Database
+            crate::theme::card(ui, "Signature Database", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
@@ -825,7 +918,7 @@ pub fn show_security_updates(
                     status_badge(
                         ui,
                         &format!(
-                            "Files: {} ({})",
+                            "Definitions: {} files ({})",
                             state.sig_status.engine_db_files.len(),
                             format_bytes(total_bytes as f64)
                         ),
@@ -835,6 +928,16 @@ pub fn show_security_updates(
                             GOOD
                         },
                     );
+                    if state.sig_status.engine_updated_at_unix > 0 {
+                        status_badge(
+                            ui,
+                            &format!(
+                                "Updated {}",
+                                format_ago(state.sig_status.engine_updated_at_unix)
+                            ),
+                            GOOD,
+                        );
+                    }
                 });
                 ui.add_space(4.0);
                 if let Some(db_dir) = wtm_core::av::engine_db_dir() {
@@ -842,7 +945,7 @@ pub fn show_security_updates(
                 }
                 if state.sig_status.engine_db_files.is_empty() {
                     ui.add_space(4.0);
-                    ui.weak("No definitions downloaded yet. Click 'Update now' above.");
+                    ui.weak("No signature database downloaded yet. Click 'Check for updates' above.");
                 } else {
                     ui.add_space(4.0);
                     egui::Grid::new("engine_db_files_grid")
@@ -864,8 +967,8 @@ pub fn show_security_updates(
 
             ui.add_space(6.0);
 
-            // Behavior & Script Rules
-            crate::theme::card(ui, "Behavior & Script Rules", |ui| {
+            // 3. YARA Rule Updates
+            crate::theme::card(ui, "YARA Rule Updates", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
                         ui,
@@ -878,7 +981,7 @@ pub fn show_security_updates(
                     );
                     status_badge(
                         ui,
-                        &format!("Rules: {}", state.sig_status.yara_rule_count),
+                        &format!("Active rules: {}", state.sig_status.yara_rule_count),
                         GOOD,
                     );
                     status_badge(
@@ -895,12 +998,21 @@ pub fn show_security_updates(
                             WARN
                         },
                     );
+                    if state.sig_status.yara_updated_at_unix > 0 {
+                        status_badge(
+                            ui,
+                            &format!(
+                                "Updated {}",
+                                format_ago(state.sig_status.yara_updated_at_unix)
+                            ),
+                            GOOD,
+                        );
+                    }
                 });
                 ui.add_space(4.0);
                 if let Some(dir) = wtm_core::av::signatures_dir().map(|d| d.join("yara")) {
                     ui.weak(format!("Folder: {}", dir.display()));
                 }
-                ui.weak("6 curated rule feeds updated hourly.");
                 if !state.sig_status.yara_feeds.is_empty() {
                     ui.add_space(6.0);
                     egui::Grid::new("yara_feeds_grid")
@@ -930,7 +1042,7 @@ pub fn show_security_updates(
 
             ui.add_space(6.0);
 
-            // Network Blocklist
+            // 4. Network Blocklist
             crate::theme::card(ui, "Network Blocklist", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     status_badge(
