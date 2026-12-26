@@ -30,7 +30,7 @@ pub const SERVICE_NAME: &str = "HousecatTaskMan";
 /// nobody else can serve its name alongside the service.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;IU)";
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// A service answered Hello with a different protocol version.
 #[derive(Debug)]
@@ -174,6 +174,7 @@ pub struct ServiceSecurityReport {
     /// True when the 24/7 `LocalSystem` security engine is actively running in `wtm-service`.
     pub active_in_service: bool,
     pub realtime: wtm_core::realtime_av::RealtimeStats,
+    pub vault_guard: wtm_core::vault_guard::VaultGuardReport,
     pub self_defense: wtm_core::self_defense::SelfDefenseState,
     pub pending_holds: Vec<ServiceHeuristicHold>,
     pub quarantine_items: Vec<wtm_core::quarantine::QuarantineItem>,
@@ -183,6 +184,25 @@ pub struct ServiceSecurityReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecurityAction {
     SetRealtimeConfig(wtm_core::realtime_av::RealtimeConfig),
+    SetVaultGuard {
+        enabled: bool,
+    },
+    AddCustomVault {
+        label: String,
+        folder: String,
+        allowed_exes: Vec<String>,
+    },
+    RemoveCustomVault {
+        id: String,
+    },
+    RemoveVaultException {
+        vault_id: String,
+        exe_path: String,
+    },
+    ResolveVaultHold {
+        hold_id: String,
+        decision: wtm_core::vault_guard::VaultDecision,
+    },
     SetSelfDefense {
         enabled: bool,
     },

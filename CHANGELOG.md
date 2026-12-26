@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.0] - 2026-12-26
+
+### Added
+
+- **Infostealer Vault Guard & Dedicated Security Center Tab (`Security Center → Vault Guard`)**: Added real-time `Microsoft-Windows-Kernel-File` ETW file-open interdiction (`FileOpenTracer`) and Authenticode owner verification (`VaultGuardEngine`) that isolates browser cookies, saved credentials, and DPAPI `Local State` keys (Chrome, Helium, Firefox, Edge, Brave, Opera/GX, Vivaldi, Zen, LibreWolf) as well as messenger sessions, game-launcher tokens, and developer keys (Discord, Telegram Desktop, Steam, Epic Games Launcher, Battle.net, Ubisoft Connect, EA App, `.ssh`/`.aws`) strictly to their signed owner executables — immediately pausing unauthorized readers in memory, blocking their outbound network access in Windows Firewall, and surfacing **Block & Terminate**, **Allow Once**, **Trust App**, and **Protect a Custom App Folder** controls in a dedicated **Vault Guard** tab across Basic and Advanced views.
+- **Headless Cookie-Dump & Command-Line Vault-Theft Heuristics (`INFOSTEALER-REMOTE-DEBUG` & `INFOSTEALER-VAULT-CMD`)**: Added behavioral detection for Chromium `--remote-debugging-port` / `--remote-debugging-pipe` cookie-extraction attacks against live user profiles and scripting/archiving LOLBins (`powershell.exe`, `cmd.exe`, `curl.exe`, `tar.exe`, `esentutl.exe`, `python.exe`, `7z.exe`) copying browser cookie databases, DPAPI `Local State` files, Discord `leveldb`, or Telegram `tdata`.
+
+### Fixed
+
+- **Boot-Time `smss.exe` PID-Reuse False Positive on `wininit.exe` (`BASELINE-SYS-PARENT`)**: Validated `parent.create_time <= child.create_time` across all parent-child lookups (`analyze_processes`, `build_execution_chain`, `collect_own_tree_pids`, `collect_tree_pids_to_hold`), included `wininit.exe` alongside `csrss.exe` and `winlogon.exe` as a verified `System32` boot-time `smss.exe` root, and suppressed spurious empty hold banners when a target is a protected OS binary — eliminating false `wininit.exe has unexpected parent 'dwm.exe'` alerts when Windows recycles the exited Session-0 `smss.exe` PID after boot.
+- **`clamd.exe` Auto-Start Prevention Under Third-Party AV Coexistence Across Updates**: Shared `SecuritySettings` machine-wide via `%ProgramData%\HousecatTaskMan\security.json` (auto-migrating existing `%LOCALAPPDATA%` user settings while keeping per-user DPAPI VirusTotal keys isolated) and enforced live `av_coexistence::detect_running()` checks on every `wtm-service` startup, `RealtimeAvEngine` startup, supervisor loop tick, and `start_resident_daemon_with_override` invocation so `clamd.exe` never spawns alongside another installed third-party AV (such as Bitdefender) after an MSI update unless the user explicitly overrides Low-Memory Mode.
+
 ## [3.1.3] - 2026-12-26
 
 ### Added

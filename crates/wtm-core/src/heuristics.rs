@@ -93,7 +93,28 @@ const RISKY_DIRS: &[&str] = &[
     r"\downloads\",
 ];
 
-/// Builds a human-readable ancestor execution chain (root -> ... -> process).
+/// Returns `child`'s live parent process ONLY if that PID has not been
+/// recycled to a newer process (`parent.create_time <= child.create_time`).
+///
+/// At Windows boot, temporary Session-0/1 `smss.exe` workers spawn `csrss.exe`,
+/// `wininit.exe`, and `winlogon.exe` and immediately exit; seconds later
+/// Windows commonly recycles those freed PIDs to `dwm.exe` or `svchost.exe`.
+fn live_parent<'a>(
+    child: &ProcessInfo,
+    by_pid: &HashMap<u32, &'a ProcessInfo>,
+) -> Option<&'a ProcessInfo> {
+    if child.parent_pid == 0 || child.parent_pid == child.pid {
+        return None;
+    }
+    let cand = *by_pid.get(&child.parent_pid)?;
+    if child.create_time > 0 && cand.create_time > 0 && cand.create_time > child.create_time {
+        return None;
+    }
+    Some(cand)
+}
+
+/// Builds a human-readable ancestor execution chain (root -> ... -> process),
+/// stopping cleanly whenever an original parent exited and its PID was recycled.
 pub fn build_execution_chain(pid: u32, by_pid: &HashMap<u32, &ProcessInfo>) -> Vec<String> {
     let mut chain = Vec::new();
     let mut cur = pid;
@@ -103,10 +124,10 @@ pub fn build_execution_chain(pid: u32, by_pid: &HashMap<u32, &ProcessInfo>) -> V
             break;
         }
         chain.push(format!("{} ({})", p.name, p.pid));
-        if p.parent_pid == 0 || p.parent_pid == cur {
+        let Some(parent) = live_parent(p, by_pid) else {
             break;
-        }
-        cur = p.parent_pid;
+        };
+        cur = parent.pid;
     }
     chain.reverse();
     chain
@@ -143,8 +164,7 @@ pub fn analyze_processes(
             .cloned()
             .unwrap_or_default();
         let cmd_lc = cmdline.to_ascii_lowercase();
-        let parent_name = by_pid
-            .get(&p.parent_pid)
+        let parent_name = live_parent(p, &by_pid)
             .map(|parent| parent.name.to_ascii_lowercase())
             .unwrap_or_default();
 
@@ -172,8 +192,7 @@ pub fn analyze_processes(
                 });
             } else if !parent_name.is_empty()
                 && !expected_parents.iter().any(|ep| *ep == parent_name)
-                && name_lc != "csrss.exe"
-                && name_lc != "winlogon.exe"
+                && !matches!(name_lc.as_str(), "csrss.exe" | "wininit.exe" | "winlogon.exe")
             {
                 findings.push(HeuristicFinding {
                     rule_id: "BASELINE-SYS-PARENT".into(),
@@ -262,6 +281,21 @@ pub fn analyze_processes(
             });
         }
 
+        // 4c. Infostealer Vault Guard (headless remote-debug cookie theft & vault scraping)
+        if let Some((rule_id, desc)) = match_infostealer_cmdline(&name_lc, &cmd_lc) {
+            findings.push(HeuristicFinding {
+                rule_id: rule_id.into(),
+                category: "Infostealer Guard".into(),
+                severity: Severity::Critical,
+                pid: p.pid,
+                name: p.name.clone(),
+                path: path.clone(),
+                cmdline: cmdline.clone(),
+                execution_chain: chain(),
+                explanation: desc.into(),
+            });
+        }
+
         // 5. Execution from high-risk drop folder
         if !path_lc.is_empty() && RISKY_DIRS.iter().any(|d| path_lc.contains(d)) {
             findings.push(HeuristicFinding {
@@ -325,6 +359,85 @@ fn match_self_defense_tamper(name: &str, cmd: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Detects infostealer command-line attacks:
+/// 1. Chromium App-Bound Encryption bypasses spawning a real browser headless with
+///    `--remote-debugging-port` / `--remote-debugging-pipe` against a live user profile.
+/// 2. Scripts, archivers, or LOLBins directly copying or reading browser `Login Data`,
+///    `Network\Cookies`, `Local State`, Firefox `key4.db`/`cookies.sqlite`, Discord
+///    `leveldb`, or Telegram `tdata`.
+fn match_infostealer_cmdline(name: &str, cmd: &str) -> Option<(&'static str, &'static str)> {
+    if cmd.is_empty() {
+        return None;
+    }
+
+    // 1. Headless / Remote-Debug Browser Cookie-Dumping Bypass
+    if matches!(
+        name,
+        "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "helium.exe"
+            | "vivaldi.exe"
+            | "opera.exe"
+            | "arc.exe"
+    ) && (cmd.contains("--remote-debugging-port") || cmd.contains("--remote-debugging-pipe"))
+    {
+        let dev_temp_profile = cmd.contains("temp")
+            || cmd.contains("playwright")
+            || cmd.contains("puppeteer")
+            || cmd.contains("selenium")
+            || cmd.contains("cypress")
+            || cmd.contains("webdriver");
+        let targets_real_vault = cmd.contains(r"\user data")
+            || cmd.contains("--headless")
+            || cmd.contains("--restore-last-session");
+        if targets_real_vault && !dev_temp_profile {
+            return Some((
+                "INFOSTEALER-REMOTE-DEBUG",
+                "Browser launched with remote-debugging cookie-extraction flags against a user profile.",
+            ));
+        }
+    }
+
+    // 2. Non-owner script / archiver / LOLBin targeting protected credential & cookie vaults
+    let is_script_or_copier = matches!(
+        name,
+        "powershell.exe"
+            | "pwsh.exe"
+            | "cmd.exe"
+            | "curl.exe"
+            | "tar.exe"
+            | "7z.exe"
+            | "7za.exe"
+            | "rar.exe"
+            | "esentutl.exe"
+            | "xcopy.exe"
+            | "robocopy.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "node.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "rundll32.exe"
+    );
+    if is_script_or_copier
+        && (cmd.contains(r"\network\cookies")
+            || cmd.contains(r"\login data")
+            || (cmd.contains(r"\user data") && cmd.contains("local state"))
+            || cmd.contains("cookies.sqlite")
+            || cmd.contains("key4.db")
+            || cmd.contains(r"\discord\local storage\leveldb")
+            || cmd.contains(r"\telegram desktop\tdata"))
+    {
+        return Some((
+            "INFOSTEALER-VAULT-CMD",
+            "Script or utility attempted to access protected browser cookies, login tokens, or app session files.",
+        ));
+    }
+
+    None
 }
 
 fn match_lolbas(name: &str, cmd: &str) -> Option<(&'static str, Severity, &'static str)> {
@@ -499,6 +612,80 @@ mod tests {
         assert!(pids.contains(&200));
         assert!(pids.contains(&300));
         assert!(!pids.contains(&50));
+    }
+
+    #[test]
+    fn pid_reuse_after_boot_smss_exit_does_not_flag_wininit_under_dwm() {
+        // Exact boot scenario: temporary smss.exe (PID 1228) spawns wininit.exe
+        // (PID 1428) at t=100 and exits; winlogon.exe (PID 1512, t=100) then
+        // spawns dwm.exe at t=101 which recycles PID 1228.
+        let wininit = ProcessInfo {
+            pid: 1428,
+            parent_pid: 1228,
+            name: "wininit.exe".into(),
+            create_time: 100,
+            ..Default::default()
+        };
+        let winlogon = ProcessInfo {
+            pid: 1512,
+            parent_pid: 1420,
+            name: "winlogon.exe".into(),
+            create_time: 100,
+            ..Default::default()
+        };
+        let dwm = ProcessInfo {
+            pid: 1228,
+            parent_pid: 1512,
+            name: "dwm.exe".into(),
+            create_time: 101,
+            ..Default::default()
+        };
+        let procs = vec![wininit, winlogon, dwm];
+        let mut paths = HashMap::new();
+        paths.insert((1428, 100), r"C:\Windows\System32\wininit.exe".into());
+        paths.insert((1512, 100), r"C:\Windows\System32\winlogon.exe".into());
+        paths.insert((1228, 101), r"C:\Windows\System32\dwm.exe".into());
+        let cmds = HashMap::new();
+
+        let findings = analyze_processes(&procs, &paths, &cmds);
+        assert!(
+            findings.is_empty(),
+            "recycled dwm PID must never flag wininit.exe: {findings:?}"
+        );
+        let by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+        assert_eq!(
+            build_execution_chain(1428, &by_pid),
+            vec!["wininit.exe (1428)"]
+        );
+    }
+
+    #[test]
+    fn detects_headless_remote_debug_cookie_dump_and_vault_copy_commands() {
+        let procs = vec![
+            proc(500, 4, "chrome.exe"),
+            proc(600, 4, "powershell.exe"),
+            proc(700, 4, "chrome.exe"),
+        ];
+        let paths = HashMap::new();
+        let mut cmds = HashMap::new();
+        cmds.insert(
+            (500, 100),
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --headless --remote-debugging-port=9222 --user-data-dir="C:\Users\login\AppData\Local\Google\Chrome\User Data""#.into(),
+        );
+        cmds.insert(
+            (600, 100),
+            r#"powershell.exe Copy-Item "$env:LOCALAPPDATA\Google\Chrome\User Data\Default\Network\Cookies" C:\Temp\c.db"#.into(),
+        );
+        // Legitimate Playwright dev temp profile must NOT false-positive
+        cmds.insert(
+            (700, 100),
+            r#"chrome.exe --headless --remote-debugging-port=9222 --user-data-dir="C:\Users\login\AppData\Local\Temp\playwright_chromiumdev_profile-123""#.into(),
+        );
+
+        let findings = analyze_processes(&procs, &paths, &cmds);
+        assert!(findings.iter().any(|f| f.pid == 500 && f.rule_id == "INFOSTEALER-REMOTE-DEBUG"));
+        assert!(findings.iter().any(|f| f.pid == 600 && f.rule_id == "INFOSTEALER-VAULT-CMD"));
+        assert!(!findings.iter().any(|f| f.pid == 700));
     }
 
     #[test]
@@ -753,10 +940,13 @@ fn collect_own_tree_pids(
             let Some(node) = by_pid.get(&cur) else {
                 break;
             };
-            if node.parent_pid <= 4 || node.parent_pid == cur {
+            let Some(parent) = live_parent(node, by_pid) else {
+                break;
+            };
+            if parent.pid <= 4 {
                 break;
             }
-            cur = node.parent_pid;
+            cur = parent.pid;
         }
         if is_descendant {
             for &pid in &visited {
@@ -812,21 +1002,30 @@ pub fn collect_tree_pids_to_hold(processes: &[ProcessInfo], target_pid: u32) -> 
     };
 
     if let Some(target) = by_pid.get(&target_pid) {
-        // Include immediate parent if it is not a protected OS/shell process.
-        if target.parent_pid > 4 {
-            push_safe(target.parent_pid, &mut result);
+        // Include immediate live parent if its PID was not recycled and it is
+        // not a protected OS/shell process.
+        if let Some(parent) = live_parent(target, &by_pid)
+            && parent.pid > 4
+        {
+            push_safe(parent.pid, &mut result);
         }
         push_safe(target_pid, &mut result);
     } else if target_pid > 4 && target_pid != own_pid {
         result.push(target_pid);
     }
 
-    // BFS for all descendant children of target_pid.
+    // BFS for all true descendant children of target_pid.
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(target_pid);
-    while let Some(parent) = queue.pop_front() {
+    while let Some(parent_pid) = queue.pop_front() {
+        let parent_ct = by_pid.get(&parent_pid).map_or(0, |p| p.create_time);
         for p in processes {
-            if p.parent_pid == parent && p.pid != parent && push_safe(p.pid, &mut result) {
+            let ct_ok = parent_ct == 0 || p.create_time == 0 || p.create_time >= parent_ct;
+            if p.parent_pid == parent_pid
+                && p.pid != parent_pid
+                && ct_ok
+                && push_safe(p.pid, &mut result)
+            {
                 queue.push_back(p.pid);
             }
         }

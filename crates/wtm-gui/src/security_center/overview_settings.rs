@@ -6,6 +6,7 @@ use super::*;
 pub enum OverviewNav {
     AntiVirus,
     Firewall,
+    VaultGuard,
     ThreatHeuristics,
     SecurityUpdates,
     SecuritySettings,
@@ -129,6 +130,12 @@ pub fn show_overview(
     let mut risks: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
+    let vault_holds = state.pending_vault_holds_count();
+    if vault_holds > 0 {
+        risks.push(format!(
+            "{vault_holds} unauthorized vault access attempt(s) paused in Vault Guard"
+        ));
+    }
     if !state.pending_holds.is_empty() {
         risks.push(format!(
             "{} suspicious app(s) paused for your review",
@@ -177,6 +184,9 @@ pub fn show_overview(
     }
     if !state.settings.realtime_file_shield || !state.settings.execution_blocker {
         warnings.push("File shield or app launch guard is turned off".into());
+    }
+    if !state.settings.vault_guard_enabled {
+        warnings.push("Vault Guard cookie & login protection is turned off".into());
     }
     if !state.settings.yara_enabled && !state.settings.clamav_enabled {
         warnings.push("All malware scanning engines are turned off".into());
@@ -265,6 +275,28 @@ pub fn show_overview(
                                     },
                                     if fw_ok { GOOD } else { BAD },
                                 );
+                                let vg_ok = state.protection_paused_until.is_none()
+                                    && state.settings.vault_guard_enabled
+                                    && vault_holds == 0;
+                                status_badge(
+                                    ui,
+                                    if vault_holds > 0 {
+                                        "Vault Guard: Alert"
+                                    } else if vg_ok {
+                                        "Vault Guard: Active"
+                                    } else if state.protection_paused_until.is_some() {
+                                        "Vault Guard: Paused"
+                                    } else {
+                                        "Vault Guard: Off"
+                                    },
+                                    if vault_holds > 0 {
+                                        BAD
+                                    } else if vg_ok {
+                                        GOOD
+                                    } else {
+                                        WARN
+                                    },
+                                );
                                 let sd_ok = state.self_defense.is_actively_enforcing()
                                     && state.sd_main_running;
                                 status_badge(
@@ -308,6 +340,17 @@ pub fn show_overview(
 
                             ui.add_space(14.0);
                             ui.horizontal_wrapped(|ui| {
+                                if vault_holds > 0
+                                    && ui
+                                        .button(
+                                            RichText::new("Review vault alert")
+                                                .strong()
+                                                .color(crate::theme::text_color(ui, BAD)),
+                                        )
+                                        .clicked()
+                                {
+                                    nav = Some(OverviewNav::VaultGuard);
+                                }
                                 if !state.pending_holds.is_empty()
                                     && ui
                                         .button(
@@ -324,6 +367,9 @@ pub fn show_overview(
                                 }
                                 if ui.button("Firewall").clicked() {
                                     nav = Some(OverviewNav::Firewall);
+                                }
+                                if ui.button("Vault Guard").clicked() {
+                                    nav = Some(OverviewNav::VaultGuard);
                                 }
                                 if ui.button("Security Updates").clicked() {
                                     nav = Some(OverviewNav::SecurityUpdates);
@@ -400,6 +446,14 @@ pub fn show_security_settings(
                         GOOD,
                         None,
                         &mut state.settings.execution_blocker,
+                    );
+                    changed |= crate::theme::ios_toggle_row(
+                        ui,
+                        "Infostealer Vault Guard",
+                        "Locks browser cookies, saved logins, and app tokens to their signed owner apps.",
+                        GOOD,
+                        None,
+                        &mut state.settings.vault_guard_enabled,
                     );
                     changed |= crate::theme::ios_toggle_row(
                         ui,

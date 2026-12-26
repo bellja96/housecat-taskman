@@ -24,6 +24,7 @@ use wtm_core::quarantine::{Exclusions, QuarantineVault};
 use wtm_core::realtime_av::{RealtimeAvEngine, RealtimeConfig};
 use wtm_core::security::SecuritySettings;
 use wtm_core::self_defense::SelfDefenseState;
+use wtm_core::vault_guard::VaultGuardEngine;
 use wtm_ipc::{
     HeuristicAction, SecurityAction, ServiceHeuristicHold, ServiceSecurityReport,
 };
@@ -33,14 +34,15 @@ use crate::events::EventLog;
 #[derive(Default)]
 struct Inner {
     realtime: Option<RealtimeAvEngine>,
-    saved_flags_before_pause: Option<(bool, bool)>,
+    vault_guard: Option<VaultGuardEngine>,
+    saved_flags_before_pause: Option<(bool, bool, bool)>,
     paused_until: Option<Instant>,
     pending_holds: Vec<ServiceHeuristicHold>,
     allowed_once: HashSet<String>,
     notified_alerts: HashSet<String>,
     heuristic_exceptions: HeuristicExceptions,
     heuristic_log: HeuristicLog,
-    last_stats_fingerprint: (u64, u64, u64, usize),
+    last_stats_fingerprint: (u64, u64, u64, usize, u64, u64, usize, usize),
 }
 
 pub struct SecurityHub {
@@ -74,16 +76,27 @@ impl Default for SecurityHub {
 }
 
 impl SecurityHub {
-    /// Enables 24/7 `LocalSystem` Real-Time AV and Behavioral Heuristics when
-    /// running as the production service (`\\.\pipe\HousecatTaskMan`).
+    /// Enables 24/7 `LocalSystem` Real-Time AV, Infostealer Vault Guard, and
+    /// Behavioral Heuristics when running as the production service (`\\.\pipe\HousecatTaskMan`).
     pub fn activate_live(&self, events: EventLog) {
         if let Ok(mut ev) = self.events.lock() {
             *ev = Some(events.clone());
         }
-        let settings = SecuritySettings::load();
+        let mut settings = SecuritySettings::load();
+        // Always check third-party AV coexistence on every service start (including
+        // immediately after an MSI update) so `clamd.exe` never spawns alongside
+        // another resident AV unless the user explicitly overrode Low-Memory Mode.
+        if !settings.low_memory_user_override {
+            let coex = wtm_core::av_coexistence::detect_running();
+            let want_low_mem = coex.has_third_party_av();
+            if settings.low_memory_mode != want_low_mem {
+                settings.low_memory_mode = want_low_mem;
+                let _ = settings.save();
+            }
+        }
         let initial_cfg = RealtimeConfig::from(&settings);
         let rev = Arc::clone(&self.revision);
-        let ev_log = events;
+        let ev_log = events.clone();
         let engine = RealtimeAvEngine::start(initial_cfg, move |alert| {
             ev_log.alert(
                 None,
@@ -94,16 +107,30 @@ impl SecurityHub {
             );
             rev.fetch_add(1, Ordering::Release);
         });
+        let rev_vg = Arc::clone(&self.revision);
+        let ev_vg = events;
+        let vg_engine = VaultGuardEngine::start(settings.vault_guard_enabled, move |hold| {
+            ev_vg.alert(
+                None,
+                format!(
+                    "Vault Guard blocked {} (PID {}) accessing {} ({})",
+                    hold.process_name, hold.pid, hold.vault_label, hold.target_file
+                ),
+            );
+            rev_vg.fetch_add(1, Ordering::Release);
+        });
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.heuristic_exceptions = HeuristicExceptions::load();
         guard.heuristic_log = HeuristicLog::load();
         guard.realtime = Some(engine);
+        guard.vault_guard = Some(vg_engine);
         self.bump_revision();
     }
 
     pub fn stop(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.realtime = None;
+        guard.vault_guard = None;
         self.bump_revision();
     }
 
@@ -150,25 +177,44 @@ impl SecurityHub {
                 && Instant::now() >= until
             {
                 guard.paused_until = None;
-                let (shield, exec) = guard.saved_flags_before_pause.take().unwrap_or((true, true));
+                let (shield, exec, vg_on) = guard
+                    .saved_flags_before_pause
+                    .take()
+                    .unwrap_or((true, true, true));
                 if let Some(rt) = &guard.realtime {
                     let mut cfg = rt.config();
                     cfg.file_shield = shield;
                     cfg.execution_blocker = exec;
                     rt.update_config(cfg);
                 }
+                if let Some(vg) = &guard.vault_guard {
+                    vg.set_enabled(vg_on);
+                }
                 let _ = SelfDefenseState::resume();
                 changed = true;
             }
 
-            // 2. Detect counter updates in RealtimeAvEngine so delta IPC wakes clients.
-            if let Some(rt) = &guard.realtime {
-                let st = rt.stats();
+            // 2. Detect counter updates in RealtimeAvEngine & VaultGuardEngine so delta IPC wakes clients.
+            if guard.realtime.is_some() || guard.vault_guard.is_some() {
+                let st = guard
+                    .realtime
+                    .as_ref()
+                    .map(RealtimeAvEngine::stats)
+                    .unwrap_or_default();
+                let vg = guard
+                    .vault_guard
+                    .as_ref()
+                    .map(VaultGuardEngine::report)
+                    .unwrap_or_default();
                 let fp = (
                     st.files_scanned,
                     st.processes_inspected,
                     st.threats_blocked,
                     st.recent_events.len(),
+                    vg.accesses_inspected,
+                    vg.attacks_blocked,
+                    vg.pending_holds.len(),
+                    vg.recent_events.len(),
                 );
                 if fp != guard.last_stats_fingerprint {
                     guard.last_stats_fingerprint = fp;
@@ -176,9 +222,15 @@ impl SecurityHub {
                 }
             }
 
-            // 3. Prune any pending heuristic holds whose suspended processes all exited.
+            // 3. Prune any pending heuristic or vault holds whose suspended processes all exited.
+            let live_pids: HashSet<u32> = if !guard.pending_holds.is_empty()
+                || guard.vault_guard.is_some()
+            {
+                processes.iter().map(|p| p.pid).collect()
+            } else {
+                HashSet::new()
+            };
             if !guard.pending_holds.is_empty() {
-                let live_pids: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
                 let before = guard.pending_holds.len();
                 guard
                     .pending_holds
@@ -186,6 +238,11 @@ impl SecurityHub {
                 if guard.pending_holds.len() != before {
                     changed = true;
                 }
+            }
+            if let Some(vg) = &guard.vault_guard
+                && vg.prune_exited_holds(&live_pids)
+            {
+                changed = true;
             }
 
             // 4. Run 24/7 LocalSystem behavioral heuristics when live & unpaused.
@@ -211,6 +268,13 @@ impl SecurityHub {
                     if f.severity >= Severity::High {
                         let to_hold = collect_tree_pids_to_hold(processes, f.pid);
                         let held = suspend_pids(&to_hold);
+                        // Never emit a spurious hold or "Paused" entry when the target is a
+                        // protected OS system process that cannot and should not be suspended.
+                        if held.is_empty()
+                            && wtm_core::protection_reason(f.pid, &f.name).is_some()
+                        {
+                            continue;
+                        }
                         guard.heuristic_log.record(HeuristicLogEntry {
                             id: hold_id.clone(),
                             detected_at_unix: now,
@@ -265,6 +329,11 @@ impl SecurityHub {
             .as_ref()
             .map(RealtimeAvEngine::stats)
             .unwrap_or_default();
+        let vault_guard = guard
+            .vault_guard
+            .as_ref()
+            .map(VaultGuardEngine::report)
+            .unwrap_or_default();
         let pending_holds = guard.pending_holds.clone();
         let paused_remaining_secs = guard
             .paused_until
@@ -283,6 +352,7 @@ impl SecurityHub {
             ServiceSecurityReport {
                 active_in_service: active,
                 realtime,
+                vault_guard,
                 self_defense,
                 pending_holds,
                 quarantine_items,
@@ -296,11 +366,71 @@ impl SecurityHub {
     pub fn execute(&self, action: SecurityAction) -> Result<String, String> {
         let outcome = match action {
             SecurityAction::SetRealtimeConfig(cfg) => {
-                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(rt) = &guard.realtime {
-                    rt.update_config(cfg);
+                {
+                    let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(rt) = &guard.realtime {
+                        rt.update_config(cfg.clone());
+                    }
                 }
+                let mut settings = SecuritySettings::load();
+                settings.realtime_file_shield = cfg.file_shield;
+                settings.execution_blocker = cfg.execution_blocker;
+                settings.auto_quarantine = cfg.auto_quarantine;
+                settings.yara_enabled = cfg.yara_enabled;
+                settings.clamav_enabled = cfg.engine_enabled;
+                settings.low_memory_mode = cfg.low_memory_mode;
+                settings.low_memory_user_override = cfg.low_memory_user_override;
+                settings.extra_watched_paths = cfg.extra_watched_paths;
+                let _ = settings.save();
                 Ok("Real-time protection configuration updated.".to_owned())
+            }
+            SecurityAction::SetVaultGuard { enabled } => {
+                {
+                    let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(vg) = &guard.vault_guard {
+                        vg.set_enabled(enabled);
+                    }
+                }
+                let mut settings = SecuritySettings::load();
+                settings.vault_guard_enabled = enabled;
+                let _ = settings.save();
+                let verb = if enabled { "enabled" } else { "disabled" };
+                self.log_info(format!("Vault Guard {verb} via IPC"));
+                Ok(format!("Vault Guard {verb}."))
+            }
+            SecurityAction::AddCustomVault {
+                label,
+                folder,
+                allowed_exes,
+            } => {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(vg) = &guard.vault_guard {
+                    vg.add_custom_rule(label.clone(), folder.clone(), allowed_exes)?;
+                }
+                self.log_info(format!("Vault Guard added protected folder: {folder}"));
+                Ok(format!("Protected folder added ({label})."))
+            }
+            SecurityAction::RemoveCustomVault { id } => {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(vg) = &guard.vault_guard {
+                    vg.remove_custom_rule(&id);
+                }
+                Ok("Custom vault folder removed.".to_owned())
+            }
+            SecurityAction::RemoveVaultException { vault_id, exe_path } => {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(vg) = &guard.vault_guard {
+                    vg.remove_trusted_exception(&vault_id, &exe_path);
+                }
+                Ok("Trusted vault app exception removed.".to_owned())
+            }
+            SecurityAction::ResolveVaultHold { hold_id, decision } => {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(vg) = &guard.vault_guard else {
+                    return Err("Vault Guard is not active in service.".into());
+                };
+                vg.resolve_hold(&hold_id, decision)
+                    .ok_or_else(|| "Vault hold is no longer pending.".to_owned())
             }
             SecurityAction::SetSelfDefense { enabled } => {
                 SelfDefenseState::set_enabled(enabled)?;
@@ -313,9 +443,18 @@ impl SecurityHub {
                 {
                     let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     let was_unpaused = guard.paused_until.is_none();
+                    let vg_prev = guard
+                        .vault_guard
+                        .as_ref()
+                        .map(|vg| {
+                            let prev = vg.is_enabled();
+                            vg.set_enabled(false);
+                            prev
+                        })
+                        .unwrap_or(true);
                     let saved = guard.realtime.as_ref().map(|rt| {
                         let mut cfg = rt.config();
-                        let prev = (cfg.file_shield, cfg.execution_blocker);
+                        let prev = (cfg.file_shield, cfg.execution_blocker, vg_prev);
                         cfg.file_shield = false;
                         cfg.execution_blocker = false;
                         rt.update_config(cfg);
@@ -334,13 +473,18 @@ impl SecurityHub {
                 {
                     let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.paused_until = None;
-                    let (shield, exec) =
-                        guard.saved_flags_before_pause.take().unwrap_or((true, true));
+                    let (shield, exec, vg_on) = guard
+                        .saved_flags_before_pause
+                        .take()
+                        .unwrap_or((true, true, true));
                     if let Some(rt) = &guard.realtime {
                         let mut cfg = rt.config();
                         cfg.file_shield = shield;
                         cfg.execution_blocker = exec;
                         rt.update_config(cfg);
+                    }
+                    if let Some(vg) = &guard.vault_guard {
+                        vg.set_enabled(vg_on);
                     }
                 }
                 SelfDefenseState::resume()?;

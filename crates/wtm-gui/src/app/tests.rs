@@ -9335,12 +9335,98 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.1.3");
-        assert!(h.query_by_label("Version 3.1.3").is_some());
-        assert!(h.query_by_label("What's new in 3.1.3").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.2.0");
+        assert!(h.query_by_label("Version 3.2.0").is_some());
+        assert!(h.query_by_label("What's new in 3.2.0").is_some());
         assert!(h.query_by_label("24/7 Background Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
+    }
+
+    #[test]
+    fn vault_guard_tab_visible_in_basic_and_renders_protected_vaults_and_holds() {
+        let mut d = data();
+        d.mode = Mode::Service {
+            admin: true,
+            verified: true,
+        };
+        let mut rep = wtm_ipc::ServiceSecurityReport {
+            active_in_service: true,
+            ..Default::default()
+        };
+        rep.vault_guard = wtm_core::vault_guard::VaultGuardReport {
+            enabled: true,
+            kernel_etw_active: true,
+            protected_vaults: vec![
+                wtm_core::vault_guard::ProtectedVaultStatus {
+                    id: "helium".into(),
+                    label: "Helium Browser".into(),
+                    category: "Browser".into(),
+                    folder: r"C:\Users\login\AppData\Local\imput\Helium\User Data".into(),
+                    allowed_apps: "helium.exe, chrome.exe (Helium)".into(),
+                    custom: false,
+                },
+                wtm_core::vault_guard::ProtectedVaultStatus {
+                    id: "discord".into(),
+                    label: "Discord".into(),
+                    category: "Messenger".into(),
+                    folder: r"C:\Users\login\AppData\Roaming\discord".into(),
+                    allowed_apps: "Discord.exe (Discord Inc.)".into(),
+                    custom: false,
+                },
+            ],
+            custom_rules: Vec::new(),
+            trusted_exceptions: Vec::new(),
+            pending_holds: vec![wtm_core::vault_guard::VaultHold {
+                id: "vault-test-hold-1".into(),
+                detected_at_unix: 1_798_320_000,
+                vault_id: "helium".into(),
+                vault_label: "Helium Browser".into(),
+                target_file:
+                    r"C:\Users\login\AppData\Local\imput\Helium\User Data\Default\Network\Cookies"
+                        .into(),
+                pid: 9440,
+                process_name: "stealer.exe".into(),
+                process_path: r"C:\Users\login\Downloads\stealer.exe".into(),
+                signer: None,
+                held_pids: vec![9440],
+                firewall_blocked: true,
+            }],
+            recent_events: Vec::new(),
+            accesses_inspected: 19,
+            attacks_blocked: 1,
+        };
+        d.service_security = Some(rep);
+        d.service_security_rev = 7;
+
+        let (mut h, _rx) = overview_app(d);
+        h.state_mut().state.ui_mode = UiMode::Basic;
+        h.set_size(egui::vec2(1280.0, 960.0));
+        h.run_steps(3);
+
+        // Overview hero banner surfaces active Vault Guard hold immediately.
+        assert!(
+            h.state()
+                .state
+                .security_center
+                .overview_banner()
+                .detail
+                .contains("vault access attempt(s) blocked"),
+        );
+
+        nav_to(&mut h, "Vault Guard");
+        h.run_steps(3);
+        assert_eq!(h.state().state.tab, Tab::VaultGuard);
+        assert!(
+            h.query_by_label("Vault Guard: 1 Unauthorized Access Blocked")
+                .is_some()
+        );
+        assert!(h.query_by_label("Paused Unauthorized Apps").is_some());
+        assert!(h.query_by_label("stealer.exe (PID 9440)").is_some());
+        assert!(h.query_by_label("Network Blocked").is_some());
+        assert!(h.query_by_label("Block & Terminate").is_some());
+        assert!(h.query_by_label("Protected App Vaults").is_some());
+        assert!(h.query_by_label("Discord").is_some());
     }
 
     #[test]

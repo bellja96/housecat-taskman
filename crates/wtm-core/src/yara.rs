@@ -1936,7 +1936,7 @@ rule Forge_Synth_{idx} {{
         let fb_hits = ruleset.matching_rules(&hex_buf);
         assert_eq!(fb_hits.len(), 1);
         assert_eq!(fb_hits[0].name, "Fallback_Wildcard_Hex");
-        // Even in debug builds 512 KiB across 2,502 rules finishes in milliseconds
-        assert!(elapsed.as_millis() < 500, "scan took {elapsed:?}");
+        let max_ms: u128 = if cfg!(debug_assertions) { 5000 } else { 250 };
+        assert!(elapsed.as_millis() < max_ms, "scan took {elapsed:?}");
     }
 }

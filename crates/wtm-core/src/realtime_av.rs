@@ -21,7 +21,7 @@ use wtm_sys::proctrace::ProcessStartTracer;
 use crate::av::{
     self, AvDetection, CompiledYaraRuleSet, DaemonStatus, ListenerVerification, daemon_ping,
     is_trusted_microsoft_signed, load_yara_ruleset, scan_file_via_daemon,
-    scan_single_file_yara_set, start_resident_daemon, stop_resident_daemon,
+    scan_single_file_yara_set, start_resident_daemon_with_override, stop_resident_daemon,
     verify_resident_daemon_owner,
 };
 use crate::quarantine::{Exclusions, QuarantineVault};
@@ -42,6 +42,8 @@ pub struct RealtimeConfig {
     pub yara_enabled: bool,
     pub engine_enabled: bool,
     pub low_memory_mode: bool,
+    #[serde(default)]
+    pub low_memory_user_override: bool,
     pub extra_watched_paths: Vec<String>,
 }
 
@@ -54,6 +56,7 @@ impl Default for RealtimeConfig {
             yara_enabled: true,
             engine_enabled: true,
             low_memory_mode: false,
+            low_memory_user_override: false,
             extra_watched_paths: Vec::new(),
         }
     }
@@ -68,6 +71,7 @@ impl From<&SecuritySettings> for RealtimeConfig {
             yara_enabled: s.yara_enabled,
             engine_enabled: s.clamav_enabled,
             low_memory_mode: s.low_memory_mode,
+            low_memory_user_override: s.low_memory_user_override,
             extra_watched_paths: s.extra_watched_paths.clone(),
         }
     }
@@ -316,14 +320,29 @@ pub struct RealtimeAvEngine {
 
 impl RealtimeAvEngine {
     pub fn start(
-        initial: RealtimeConfig,
+        mut initial: RealtimeConfig,
         on_alert: impl Fn(&ProtectionEvent) + Send + Sync + 'static,
     ) -> Self {
+        // Always evaluate third-party AV coexistence on every start (including
+        // post-MSI service restarts) before the daemon supervisor can spawn clamd.
+        if !initial.low_memory_user_override
+            && crate::av_coexistence::detect_running().has_third_party_av()
+        {
+            initial.low_memory_mode = true;
+            if daemon_ping() {
+                stop_resident_daemon();
+            }
+        }
+        let initial_daemon_status = if initial.low_memory_mode {
+            DaemonStatus::LowMemoryMode
+        } else {
+            DaemonStatus::Stopped
+        };
         let shared = Arc::new(SharedState {
             config: Mutex::new(initial),
             exclusions: Mutex::new(Exclusions::load()),
             yara_rules: Mutex::new(load_yara_ruleset()),
-            daemon_status: Mutex::new(DaemonStatus::Stopped),
+            daemon_status: Mutex::new(initial_daemon_status),
             watched_folders: Mutex::new(Vec::new()),
             clean_cache: Mutex::new(HashMap::new()),
             threat_hashes: Mutex::new(HashMap::new()),
@@ -465,7 +484,18 @@ fn daemon_supervisor_loop(shared: Arc<SharedState>) {
     let mut last_launch = Instant::now() - Duration::from_secs(60);
     while !shared.stop.load(Ordering::Relaxed) {
         let cfg = shared.config.lock().map(|c| c.clone()).ok();
-        if let Some(cfg) = cfg {
+        if let Some(mut cfg) = cfg {
+            if !cfg.low_memory_user_override
+                && !cfg.low_memory_mode
+                && crate::av_coexistence::detect_running().has_third_party_av()
+            {
+                cfg.low_memory_mode = true;
+                if let Ok(mut guard) = shared.config.lock()
+                    && !guard.low_memory_user_override
+                {
+                    guard.low_memory_mode = true;
+                }
+            }
             let want_daemon = cfg.engine_enabled
                 && !cfg.low_memory_mode
                 && (cfg.file_shield || cfg.execution_blocker);
@@ -485,7 +515,8 @@ fn daemon_supervisor_loop(shared: Arc<SharedState>) {
                     ListenerVerification::Verified(_) if daemon_ping() => DaemonStatus::Running,
                     _ if last_launch.elapsed() >= Duration::from_secs(20) => {
                         last_launch = Instant::now();
-                        start_resident_daemon().unwrap_or(DaemonStatus::Stopped)
+                        start_resident_daemon_with_override(cfg.low_memory_user_override)
+                            .unwrap_or(DaemonStatus::Stopped)
                     }
                     _ => DaemonStatus::Starting,
                 }

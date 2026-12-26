@@ -329,6 +329,9 @@ pub struct SecuritySettings {
     /// Optional additional folders or drive roots (e.g. `C:\`) watched by the
     /// Real-Time File Shield alongside the default Smart Protection folders.
     pub extra_watched_paths: Vec<String>,
+    /// Real-time Infostealer Vault Guard protecting browser cookies/tokens and
+    /// launcher/messaging session stores from unauthorized processes.
+    pub vault_guard_enabled: bool,
 }
 
 impl Default for SecuritySettings {
@@ -347,11 +350,25 @@ impl Default for SecuritySettings {
             low_memory_mode: false,
             low_memory_user_override: false,
             extra_watched_paths: Vec::new(),
+            vault_guard_enabled: true,
         }
     }
 }
 
 impl SecuritySettings {
+    /// Machine-wide shared security configuration read by both `wtm-service`
+    /// (`LocalSystem`) and desktop GUI sessions so settings such as
+    /// `low_memory_mode` and `vault_guard_enabled` persist across MSI updates
+    /// and service restarts.
+    pub fn shared_config_path() -> Option<PathBuf> {
+        let pd = std::env::var("ProgramData").ok()?;
+        Some(
+            PathBuf::from(pd)
+                .join("HousecatTaskMan")
+                .join("security.json"),
+        )
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         let local = std::env::var("LOCALAPPDATA").ok()?;
         Some(
@@ -361,25 +378,101 @@ impl SecuritySettings {
         )
     }
 
+    /// Discovers an existing interactive user's `security.json` when running as
+    /// `LocalSystem` before `%ProgramData%\HousecatTaskMan\security.json` exists
+    /// (seamless one-time migration across MSI upgrades).
+    fn migrate_existing_user_settings() -> Option<Self> {
+        let entries = fs::read_dir(r"C:\Users").ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry
+                .path()
+                .join(r"AppData\Local\HousecatTaskMan\security.json");
+            if let Ok(bytes) = fs::read(&candidate)
+                && let Ok(parsed) = serde_json::from_slice::<Self>(&bytes)
+            {
+                return Some(parsed);
+            }
+        }
+        None
+    }
+
     pub fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
+        let is_system = wtm_sys::self_defense::is_local_system().unwrap_or(false);
+        let shared = Self::shared_config_path()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok());
+        let user = (!is_system)
+            .then(Self::config_path)
+            .flatten()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Self>(&b).ok());
+
+        let mut resolved = match (shared, user.clone()) {
+            (Some(s), _) => s,
+            (None, Some(u)) => u,
+            (None, None) if is_system => Self::migrate_existing_user_settings().unwrap_or_default(),
+            (None, None) => Self::default(),
         };
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+
+        // Overlay per-user DPAPI-sealed VirusTotal key from `%LOCALAPPDATA%`.
+        if let Some(u) = user
+            && u.virustotal_key_sealed.is_some()
+        {
+            resolved.virustotal_key_sealed = u.virustotal_key_sealed;
+        }
+        resolved
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let Some(path) = Self::config_path() else {
-            return Err("LOCALAPPDATA is not set".into());
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let is_system = wtm_sys::self_defense::is_local_system().unwrap_or(false);
+        let mut wrote_any = false;
+        let mut last_err = String::new();
+
+        if !is_system && let Some(user_path) = Self::config_path() {
+            if let Some(parent) = user_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match serde_json::to_vec_pretty(self)
+                .map_err(|e| e.to_string())
+                .and_then(|json| fs::write(&user_path, json).map_err(|e| e.to_string()))
+            {
+                Ok(()) => wrote_any = true,
+                Err(e) => last_err = e,
+            }
         }
-        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())
+
+        // Persist machine-wide engine configuration (excluding per-user DPAPI
+        // `virustotal_key_sealed`) whenever writable (elevated GUI or LocalSystem).
+        if let Some(shared_path) = Self::shared_config_path() {
+            if let Some(parent) = shared_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut machine_copy = self.clone();
+            machine_copy.virustotal_key_sealed = None;
+            let tmp = shared_path.with_extension("json.tmp");
+            match serde_json::to_vec_pretty(&machine_copy)
+                .map_err(|e| e.to_string())
+                .and_then(|json| {
+                    fs::write(&tmp, json)
+                        .and_then(|()| fs::rename(&tmp, &shared_path))
+                        .map_err(|e| {
+                            let _ = fs::remove_file(&tmp);
+                            e.to_string()
+                        })
+                }) {
+                Ok(()) => wrote_any = true,
+                Err(e) if !wrote_any => last_err = e,
+                Err(_) => {}
+            }
+        }
+
+        if wrote_any {
+            Ok(())
+        } else if last_err.is_empty() {
+            Err("No writable security configuration path available".into())
+        } else {
+            Err(last_err)
+        }
     }
 
     pub fn virustotal_enabled(&self) -> bool {

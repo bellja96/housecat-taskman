@@ -21,6 +21,7 @@ pub mod explorer;
 mod fasthash;
 pub mod file_dialog;
 pub mod file_locks;
+pub mod filetrace;
 pub mod firewall;
 pub mod fs_watch;
 pub mod gpu;

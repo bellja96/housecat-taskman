@@ -15,7 +15,7 @@ const HIGHLIGHTS: [(&str, &str); 8] = [
     ),
     (
         "24/7 Background Security",
-        "File shield, app launch guard, malware scanner, and firewall keep protecting your PC even when closed.",
+        "File shield, app launch guard, Vault Guard cookie isolation, and firewall protect your PC even when closed.",
     ),
     (
         "Encrypted Quarantine & Self-Defense",

@@ -40,6 +40,7 @@ pub mod threat_intel;
 mod tree;
 pub mod tweaks;
 pub mod update;
+pub mod vault_guard;
 pub mod virustotal;
 pub mod yara;
 

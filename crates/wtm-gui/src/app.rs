@@ -45,6 +45,7 @@ enum Tab {
     SecurityOverview,
     PacketTrace,
     VirusScanner,
+    VaultGuard,
     ThreatHeuristics,
     SecurityUpdates,
     SecuritySettings,
@@ -64,6 +65,7 @@ impl Tab {
                 | Self::SecurityOverview
                 | Self::PacketTrace
                 | Self::VirusScanner
+                | Self::VaultGuard
                 | Self::SecurityUpdates
                 | Self::SecuritySettings
                 | Self::Toolkit
@@ -94,7 +96,7 @@ pub enum UiMode {
 }
 
 /// Navigation follows the 3 pillars: Monitor, Secure, Optimize (+ Housecat).
-const NAV: [(Tab, crate::navigation::Icon, &str); 24] = {
+const NAV: [(Tab, crate::navigation::Icon, &str); 25] = {
     use crate::navigation::Icon as I;
     [
         (Tab::Overview, I::Overview, "Overview"),
@@ -109,6 +111,7 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 24] = {
         (Tab::SecurityOverview, I::Shield, "Security overview"),
         (Tab::PacketTrace, I::Network, "Firewall"),
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
+        (Tab::VaultGuard, I::Shield, "Vault Guard"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security Updates"),
         (Tab::SecuritySettings, I::Settings, "Security settings"),
@@ -1674,6 +1677,7 @@ impl eframe::App for App {
                             state.tab = match target {
                                 crate::security_center::OverviewNav::AntiVirus => Tab::VirusScanner,
                                 crate::security_center::OverviewNav::Firewall => Tab::PacketTrace,
+                                crate::security_center::OverviewNav::VaultGuard => Tab::VaultGuard,
                                 crate::security_center::OverviewNav::ThreatHeuristics => {
                                     Tab::ThreatHeuristics
                                 }
@@ -1696,6 +1700,14 @@ impl eframe::App for App {
                     }
                     Tab::VirusScanner => {
                         crate::security_center::show_virus_scanner(
+                            ui,
+                            &data,
+                            &mut state.security_center,
+                            &mut service_cmds,
+                        );
+                    }
+                    Tab::VaultGuard => {
+                        crate::security_center::show_vault_guard(
                             ui,
                             &data,
                             &mut state.security_center,

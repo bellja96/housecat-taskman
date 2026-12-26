@@ -20,6 +20,7 @@ use wtm_core::quarantine::{Exclusions, QuarantineItem, QuarantineVault};
 use wtm_core::realtime_av::{ProtectionEvent, RealtimeAvEngine, RealtimeConfig, RealtimeStats};
 use wtm_core::security::{AlertSeverity, PostureReport, PostureStatus, SecuritySettings};
 use wtm_core::threat_intel::ThreatIntelFeed;
+use wtm_core::vault_guard::{VaultDecision, VaultGuardEngine, VaultGuardReport, VaultHold};
 use wtm_core::virustotal::VtVerdict;
 
 use crate::backend::{Data, Mode, UiCommand};
@@ -74,7 +75,12 @@ enum WorkerEvent {
     ScanProgress(ScanProgress),
     ScanFinished(AvScanReport),
     RealtimeAlert(ProtectionEvent),
+    VaultGuardAlert(VaultHold),
     HeuristicToastAction {
+        hold_id: String,
+        action: String,
+    },
+    VaultToastAction {
         hold_id: String,
         action: String,
     },
@@ -144,6 +150,14 @@ pub struct SecurityCenterState {
     pub new_watch_input: String,
     pub new_excl_input: String,
 
+    // Infostealer Vault Guard (cookie, login token & launcher isolation)
+    local_vault_guard: Option<VaultGuardEngine>,
+    vault_guard_starting: bool,
+    offline_vault_preview: Option<VaultGuardReport>,
+    pub new_vault_label: String,
+    pub new_vault_folder: String,
+    pub new_vault_exes: String,
+
     // Threat Heuristics & VirusTotal verdicts
     pub heuristics_filter: String,
     pub vt_results: HashMap<String, Result<VtVerdict, String>>,
@@ -160,7 +174,7 @@ pub struct SecurityCenterState {
     /// When set, all real-time protection modules are paused until this instant
     /// and automatically re-enable once the 1-hour timer expires.
     pub protection_paused_until: Option<Instant>,
-    paused_saved_flags: Option<(bool, bool)>,
+    paused_saved_flags: Option<(bool, bool, bool)>,
     pub self_defense: wtm_core::self_defense::SelfDefenseState,
     pub sd_main_running: bool,
     pub sd_watchdog_running: bool,
@@ -255,6 +269,12 @@ impl Default for SecurityCenterState {
             exclusions,
             new_watch_input: String::new(),
             new_excl_input: String::new(),
+            local_vault_guard: None,
+            vault_guard_starting: false,
+            offline_vault_preview: None,
+            new_vault_label: String::new(),
+            new_vault_folder: String::new(),
+            new_vault_exes: String::new(),
             heuristics_filter: String::new(),
             vt_results: HashMap::new(),
             vt_pending: HashSet::new(),
@@ -312,6 +332,9 @@ impl SecurityCenterState {
             // `wtm-service` is the sole owner and joining worker threads never stalls rendering.
             if let Some(rt) = self.realtime.take() {
                 std::thread::spawn(move || drop(rt));
+            }
+            if let Some(vg) = self.local_vault_guard.take() {
+                std::thread::spawn(move || drop(vg));
             }
             if self.service_report.is_some()
                 && data.service_security_rev != 0
@@ -374,6 +397,42 @@ impl SecurityCenterState {
                     });
                 }
             }
+            // Surface interactive Windows 11 Allow/Block toasts once per new service Vault Guard hold.
+            for vh in &rep.vault_guard.pending_holds {
+                if self.toasted_service_holds.insert(vh.id.clone()) {
+                    crate::backend::register_app_id();
+                    let title = format!(
+                        "Vault Guard Blocked: {} → {}",
+                        vh.process_name, vh.vault_label
+                    );
+                    let body = format!(
+                        "{} (PID {}) tried to access {} and was paused.\nChoose Allow or Block.",
+                        vh.process_name, vh.pid, vh.target_file
+                    );
+                    let notif = crate::backend::security_action_notification(
+                        &title,
+                        &body,
+                        self.settings.quiet_notifications,
+                    );
+                    let tx = self.tx.clone();
+                    let ctx_clone = ctx.clone();
+                    let id_for_thread = vh.id.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(handle) = notif.show() {
+                            handle.wait_for_action(|action| {
+                                if matches!(action, "allow" | "block") {
+                                    let _ = tx.send(WorkerEvent::VaultToastAction {
+                                        hold_id: id_for_thread.clone(),
+                                        action: action.to_owned(),
+                                    });
+                                    ctx_clone.request_repaint();
+                                }
+                            });
+                            crate::backend::clear_notification_center();
+                        }
+                    });
+                }
+            }
             self.service_report = Some(rep.clone());
             return;
         }
@@ -381,6 +440,7 @@ impl SecurityCenterState {
         self.synced_service_rev = 0;
         if matches!(data.mode, Mode::Local) {
             self.ensure_realtime_started(ctx);
+            self.ensure_vault_guard_started(ctx);
         }
     }
 
@@ -438,6 +498,179 @@ impl SecurityCenterState {
         self.realtime_starting = false;
     }
 
+    pub fn ensure_vault_guard_started(&mut self, ctx: &egui::Context) {
+        if self.local_vault_guard.is_some()
+            || self.vault_guard_starting
+            || self.is_service_managed()
+        {
+            return;
+        }
+        self.vault_guard_starting = true;
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        let enabled = self.settings.vault_guard_enabled;
+        let engine = VaultGuardEngine::start(enabled, move |hold| {
+            let _ = tx.send(WorkerEvent::VaultGuardAlert(hold.clone()));
+            ctx_clone.request_repaint();
+        });
+        self.local_vault_guard = Some(engine);
+        self.vault_guard_starting = false;
+    }
+
+    pub fn vault_guard_report(&mut self) -> VaultGuardReport {
+        if let Some(rep) = &self.service_report
+            && rep.active_in_service
+        {
+            return rep.vault_guard.clone();
+        }
+        if let Some(vg) = &self.local_vault_guard {
+            return vg.report();
+        }
+        let enabled = self.settings.vault_guard_enabled;
+        let preview = self
+            .offline_vault_preview
+            .get_or_insert_with(|| VaultGuardEngine::offline_report(enabled));
+        preview.enabled = enabled;
+        preview.clone()
+    }
+
+    pub fn pending_vault_holds_count(&self) -> usize {
+        if let Some(rep) = &self.service_report
+            && rep.active_in_service
+        {
+            return rep.vault_guard.pending_holds.len();
+        }
+        self.local_vault_guard
+            .as_ref()
+            .map_or(0, |vg| vg.report().pending_holds.len())
+    }
+
+    pub fn set_vault_guard_enabled(&mut self, enabled: bool) {
+        self.settings.vault_guard_enabled = enabled;
+        let _ = self.settings.save();
+        if let Some(p) = &mut self.offline_vault_preview {
+            p.enabled = enabled;
+        }
+        if self.is_service_managed() && self.service_admin {
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::SetVaultGuard { enabled });
+        } else if let Some(vg) = &self.local_vault_guard {
+            vg.set_enabled(enabled);
+        }
+        self.status_notice = Some((
+            if enabled { GOOD } else { WARN },
+            if enabled {
+                "Vault Guard enabled.".into()
+            } else {
+                "Vault Guard turned off.".into()
+            },
+        ));
+    }
+
+    pub fn add_custom_vault_from_inputs(&mut self) {
+        let folder = self.new_vault_folder.trim().to_owned();
+        if folder.is_empty() {
+            return;
+        }
+        let label = if self.new_vault_label.trim().is_empty() {
+            std::path::Path::new(&folder)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Custom Vault")
+                .to_owned()
+        } else {
+            self.new_vault_label.trim().to_owned()
+        };
+        let allowed_exes: Vec<String> = self
+            .new_vault_exes
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if self.is_service_managed() && self.service_admin {
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::AddCustomVault {
+                    label: label.clone(),
+                    folder,
+                    allowed_exes,
+                });
+            self.status_notice = Some((GOOD, format!("Protected folder added ({label}).")));
+        } else if let Some(vg) = &self.local_vault_guard {
+            match vg.add_custom_rule(label.clone(), folder, allowed_exes) {
+                Ok(()) => {
+                    self.offline_vault_preview = None;
+                    self.status_notice =
+                        Some((GOOD, format!("Protected folder added ({label}).")));
+                }
+                Err(e) => {
+                    self.status_notice = Some((BAD, e));
+                    return;
+                }
+            }
+        } else {
+            if let Err(e) =
+                VaultGuardEngine::add_custom_rule_offline(label.clone(), folder, allowed_exes)
+            {
+                self.status_notice = Some((BAD, e));
+                return;
+            }
+            self.offline_vault_preview = None;
+            self.status_notice = Some((GOOD, format!("Protected folder added ({label}).")));
+        }
+        self.new_vault_label.clear();
+        self.new_vault_folder.clear();
+        self.new_vault_exes.clear();
+    }
+
+    pub fn remove_custom_vault(&mut self, id: &str) {
+        if self.is_service_managed() && self.service_admin {
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::RemoveCustomVault { id: id.to_owned() });
+        } else if let Some(vg) = &self.local_vault_guard {
+            vg.remove_custom_rule(id);
+        } else {
+            VaultGuardEngine::remove_custom_rule_offline(id);
+        }
+        self.offline_vault_preview = None;
+        self.status_notice = Some((GOOD, "Removed custom protected folder.".into()));
+    }
+
+    pub fn remove_vault_exception(&mut self, vault_id: &str, exe_path: &str) {
+        if self.is_service_managed() && self.service_admin {
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::RemoveVaultException {
+                    vault_id: vault_id.to_owned(),
+                    exe_path: exe_path.to_owned(),
+                });
+        } else if let Some(vg) = &self.local_vault_guard {
+            vg.remove_trusted_exception(vault_id, exe_path);
+        } else {
+            VaultGuardEngine::remove_trusted_exception_offline(vault_id, exe_path);
+        }
+        self.offline_vault_preview = None;
+        self.status_notice = Some((GOOD, "Removed trusted vault exception.".into()));
+    }
+
+    pub fn resolve_vault_hold(&mut self, hold_id: &str, decision: VaultDecision) {
+        if self.is_service_managed() && self.service_admin {
+            if let Some(rep) = &mut self.service_report {
+                rep.vault_guard.pending_holds.retain(|h| h.id != hold_id);
+            }
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::ResolveVaultHold {
+                    hold_id: hold_id.to_owned(),
+                    decision,
+                });
+            return;
+        }
+        if let Some(vg) = &self.local_vault_guard
+            && let Some(msg) = vg.resolve_hold(hold_id, decision)
+        {
+            self.status_notice = Some((GOOD, msg));
+        }
+    }
+
     pub fn refresh_quarantine(&mut self, ctx: &egui::Context) {
         if self.quarantine_busy {
             return;
@@ -471,6 +704,7 @@ impl SecurityCenterState {
             self.paused_saved_flags = Some((
                 self.settings.realtime_file_shield,
                 self.settings.execution_blocker,
+                self.settings.vault_guard_enabled,
             ));
         }
         self.protection_paused_until = Some(Instant::now() + duration);
@@ -485,6 +719,9 @@ impl SecurityCenterState {
             if let Some(rt) = &self.realtime {
                 rt.update_config(RealtimeConfig::from(&self.settings));
             }
+            if let Some(vg) = &self.local_vault_guard {
+                vg.set_enabled(false);
+            }
             if let Ok(sd) = wtm_core::self_defense::SelfDefenseState::pause_for(duration) {
                 self.self_defense = sd;
             }
@@ -497,15 +734,22 @@ impl SecurityCenterState {
 
     pub fn resume_all_protection(&mut self) {
         self.protection_paused_until = None;
-        let (shield, exec) = self.paused_saved_flags.take().unwrap_or((true, true));
+        let (shield, exec, vg_on) = self
+            .paused_saved_flags
+            .take()
+            .unwrap_or((true, true, true));
         self.settings.realtime_file_shield = shield;
         self.settings.execution_blocker = exec;
+        self.settings.vault_guard_enabled = vg_on;
         if self.is_service_managed() && self.service_admin {
             self.pending_ipc_actions
                 .push(wtm_ipc::SecurityAction::ResumeProtection);
         } else {
             if let Some(rt) = &self.realtime {
                 rt.update_config(RealtimeConfig::from(&self.settings));
+            }
+            if let Some(vg) = &self.local_vault_guard {
+                vg.set_enabled(vg_on);
             }
             if let Ok(sd) = wtm_core::self_defense::SelfDefenseState::resume() {
                 self.self_defense = sd;
@@ -524,6 +768,14 @@ impl SecurityCenterState {
                 at_risk: true,
                 paused: true,
                 detail: format!("Paused · resumes in {rem_mins}m"),
+            };
+        }
+        let vault_holds = self.pending_vault_holds_count();
+        if vault_holds > 0 {
+            return crate::overview::SecurityBanner {
+                at_risk: true,
+                paused: false,
+                detail: format!("{vault_holds} vault access attempt(s) blocked for review"),
             };
         }
         let pending = self.pending_holds.len();
@@ -735,9 +987,56 @@ impl SecurityCenterState {
                         ),
                     ));
                 }
+                WorkerEvent::VaultGuardAlert(hold) => {
+                    self.status_notice = Some((
+                        BAD,
+                        format!(
+                            "Vault Guard paused {} (PID {}) accessing {}.",
+                            hold.process_name, hold.pid, hold.vault_label
+                        ),
+                    ));
+                    if self.settings.notification_severity != AlertSeverity::Off {
+                        crate::backend::register_app_id();
+                        let title = format!(
+                            "Vault Guard Blocked: {} → {}",
+                            hold.process_name, hold.vault_label
+                        );
+                        let body = format!(
+                            "{} (PID {}) tried to read {} and was paused.\nChoose Allow or Block.",
+                            hold.process_name, hold.pid, hold.target_file
+                        );
+                        let notif = crate::backend::security_action_notification(
+                            &title,
+                            &body,
+                            self.settings.quiet_notifications,
+                        );
+                        let tx = self.tx.clone();
+                        let ctx_clone = ctx.clone();
+                        let id_for_thread = hold.id;
+                        std::thread::spawn(move || {
+                            if let Ok(handle) = notif.show() {
+                                handle.wait_for_action(|action| {
+                                    if matches!(action, "allow" | "block") {
+                                        let _ = tx.send(WorkerEvent::VaultToastAction {
+                                            hold_id: id_for_thread.clone(),
+                                            action: action.to_owned(),
+                                        });
+                                        ctx_clone.request_repaint();
+                                    }
+                                });
+                                crate::backend::clear_notification_center();
+                            }
+                        });
+                    }
+                }
                 WorkerEvent::HeuristicToastAction { hold_id, action } => match action.as_str() {
                     "allow" => self.resolve_heuristic_hold(&hold_id, HeuristicDecision::AllowOnce),
                     "block" => self.resolve_heuristic_hold(&hold_id, HeuristicDecision::Block),
+                    _ => {}
+                },
+                WorkerEvent::VaultToastAction { hold_id, action } => match action.as_str() {
+                    "allow" => self.resolve_vault_hold(&hold_id, VaultDecision::AllowOnce),
+                    "block" => self.resolve_vault_hold(&hold_id, VaultDecision::BlockAndTerminate),
                     _ => {}
                 },
                 WorkerEvent::VtResult { key, result } => {
@@ -1174,6 +1473,9 @@ impl SecurityCenterState {
                 let to_hold =
                     wtm_core::heuristics::collect_tree_pids_to_hold(&snap.processes, f.pid);
                 let held = wtm_core::heuristics::suspend_pids(&to_hold);
+                if held.is_empty() && wtm_core::protection_reason(f.pid, &f.name).is_some() {
+                    continue;
+                }
 
                 self.heuristic_log.record(HeuristicLogEntry {
                     id: hold_id.clone(),
@@ -1200,43 +1502,43 @@ impl SecurityCenterState {
                         finding: f.clone(),
                         held_pids: held.clone(),
                     });
-                }
 
-                // Fire interactive Windows 11 notification with Allow / Block buttons
-                crate::backend::register_app_id();
-                let title = format!(
-                    "Threat Halted ({}): {}",
-                    f.severity.label(),
-                    f.name
-                );
-                let body = format!(
-                    "{} (PID {} · {} process(es) halted in memory)\nChoose Allow or Block.",
-                    f.explanation,
-                    f.pid,
-                    held.len().max(1)
-                );
-                let notif = crate::backend::security_action_notification(
-                    &title,
-                    &body,
-                    self.settings.quiet_notifications,
-                );
-                let tx = self.tx.clone();
-                let ctx_clone = ctx.clone();
-                let id_for_thread = hold_id;
-                std::thread::spawn(move || {
-                    if let Ok(handle) = notif.show() {
-                        handle.wait_for_action(|action| {
-                            if matches!(action, "allow" | "block") {
-                                let _ = tx.send(WorkerEvent::HeuristicToastAction {
-                                    hold_id: id_for_thread.clone(),
-                                    action: action.to_owned(),
-                                });
-                                ctx_clone.request_repaint();
-                            }
-                        });
-                        crate::backend::clear_notification_center();
-                    }
-                });
+                    // Fire interactive Windows 11 notification with Allow / Block buttons
+                    crate::backend::register_app_id();
+                    let title = format!(
+                        "Threat Halted ({}): {}",
+                        f.severity.label(),
+                        f.name
+                    );
+                    let body = format!(
+                        "{} (PID {} · {} process(es) halted in memory)\nChoose Allow or Block.",
+                        f.explanation,
+                        f.pid,
+                        held.len()
+                    );
+                    let notif = crate::backend::security_action_notification(
+                        &title,
+                        &body,
+                        self.settings.quiet_notifications,
+                    );
+                    let tx = self.tx.clone();
+                    let ctx_clone = ctx.clone();
+                    let id_for_thread = hold_id;
+                    std::thread::spawn(move || {
+                        if let Ok(handle) = notif.show() {
+                            handle.wait_for_action(|action| {
+                                if matches!(action, "allow" | "block") {
+                                    let _ = tx.send(WorkerEvent::HeuristicToastAction {
+                                        hold_id: id_for_thread.clone(),
+                                        action: action.to_owned(),
+                                    });
+                                    ctx_clone.request_repaint();
+                                }
+                            });
+                            crate::backend::clear_notification_center();
+                        }
+                    });
+                }
             } else {
                 let should_notify = match self.settings.notification_severity {
                     AlertSeverity::Off => false,
@@ -1349,11 +1651,22 @@ impl SecurityCenterState {
 
     fn persist_settings(&mut self) {
         let rt_cfg = RealtimeConfig::from(&self.settings);
+        let vg_on = self.settings.vault_guard_enabled;
+        if let Some(p) = &mut self.offline_vault_preview {
+            p.enabled = vg_on;
+        }
         if self.is_service_managed() && self.service_admin {
             self.pending_ipc_actions
                 .push(wtm_ipc::SecurityAction::SetRealtimeConfig(rt_cfg));
-        } else if let Some(rt) = &self.realtime {
-            rt.update_config(rt_cfg);
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::SetVaultGuard { enabled: vg_on });
+        } else {
+            if let Some(rt) = &self.realtime {
+                rt.update_config(rt_cfg);
+            }
+            if let Some(vg) = &self.local_vault_guard {
+                vg.set_enabled(vg_on);
+            }
         }
         match self.settings.save() {
             Ok(()) => self.status_notice = Some((GOOD, "Security settings saved.".into())),
@@ -1442,9 +1755,11 @@ fn format_ago(unix_secs: u64) -> String {
 mod firewall;
 mod overview_settings;
 mod scanner_heuristics;
+mod vault_guard;
 
 pub use firewall::show_packet_trace;
 pub use overview_settings::{OverviewNav, show_overview, show_security_settings};
 pub use scanner_heuristics::{
     show_security_updates, show_threat_heuristics, show_virus_scanner,
 };
+pub use vault_guard::show_vault_guard;

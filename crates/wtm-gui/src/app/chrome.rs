@@ -296,6 +296,7 @@ impl Tab {
             Self::SecurityOverview
             | Self::PacketTrace
             | Self::VirusScanner
+            | Self::VaultGuard
             | Self::ThreatHeuristics
             | Self::SecurityUpdates
             | Self::SecuritySettings => Pillar::Security,
@@ -348,6 +349,7 @@ impl Tab {
             Self::SecurityOverview => "Protection summary and quick security controls",
             Self::PacketTrace => "Active app connections, domains, and firewall rules",
             Self::VirusScanner => "Real-time file shield, folder scanner, and quarantine",
+            Self::VaultGuard => "Locks browser cookies, saved logins, and app tokens to owner apps",
             Self::ThreatHeuristics => "Suspicious app behavior monitor and 24-hour log",
             Self::SecurityUpdates => "Virus definitions, rule feeds, and network blocklists",
             Self::SecuritySettings => "Protection toggles, tamper defense, and alert options",
@@ -1084,6 +1086,10 @@ pub(super) fn sub_tab_bar(ui: &mut Ui, data: &Data, state: &mut UiState) {
                                 .snapshot
                                 .as_ref()
                                 .map(|s| s.processes.len().to_string());
+                            let vault_hold_badge = {
+                                let n = state.security_center.pending_vault_holds_count();
+                                (n > 0).then(|| n.to_string())
+                            };
 
                             for (tab, _, label) in &NAV {
                                 if tab.pillar() != pillar {
@@ -1098,6 +1104,7 @@ pub(super) fn sub_tab_bar(ui: &mut Ui, data: &Data, state: &mut UiState) {
                                 }
                                 let badge = match tab {
                                     Tab::Processes => proc_count.as_deref(),
+                                    Tab::VaultGuard => vault_hold_badge.as_deref(),
                                     _ => None,
                                 };
                                 if sub_tab_pill(

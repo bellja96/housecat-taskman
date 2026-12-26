@@ -1518,8 +1518,23 @@ pub fn daemon_ping() -> bool {
 }
 
 /// Starts the resident fast-scan daemon in the background if signatures exist,
-/// no impostor holds port 3310, and it is not already running.
+/// no third-party AV is active (unless explicitly overridden), no impostor holds
+/// port 3310, and it is not already running.
 pub fn start_resident_daemon() -> Result<DaemonStatus, String> {
+    start_resident_daemon_with_override(false)
+}
+
+/// Starts `clamd.exe` while enforcing third-party AV coexistence: whenever any
+/// non-Defender AV (e.g. Bitdefender, Kaspersky, ESET, Norton) is running and
+/// `user_override` is false, `clamd.exe` is never spawned (and any lingering
+/// instance is shut down).
+pub fn start_resident_daemon_with_override(user_override: bool) -> Result<DaemonStatus, String> {
+    if !user_override && crate::av_coexistence::detect_running().has_third_party_av() {
+        if daemon_ping() {
+            stop_resident_daemon();
+        }
+        return Ok(DaemonStatus::LowMemoryMode);
+    }
     match verify_resident_daemon_owner() {
         ListenerVerification::Verified(_) if daemon_ping() => {
             return Ok(DaemonStatus::Running);
