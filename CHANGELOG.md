@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.5] - 2026-12-27
+
+### Fixed
+
+- **Fixed MSI `InstallExecuteSequence` Error `2613` (`1603`)**: Restored default `MajorUpgrade` sequencing in `HousecatTaskMan.wxs` and scheduled `HousecatUpgradePreStop` at `Before="StopServices"` alongside `util:CloseApplication` for standalone `hck-updater.exe` cleanup, fixing Windows Installer Error `2613` (`RemoveExistingProducts action sequenced incorrectly`) introduced in `v3.2.4`.
+
 ## [3.2.4] - 2026-12-27
 
 ### Security

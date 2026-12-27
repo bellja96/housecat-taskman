@@ -17,8 +17,7 @@
            Scope="perMachine"
            Compressed="yes">
 
-    <MajorUpgrade Schedule="afterInstallInitialize"
-                  DowngradeErrorMessage="A newer version of Housecat TaskMan is already installed." />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Housecat TaskMan is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Binary Id="NewServiceHelperBin" SourceFile="$(BinDir)\hck-service.exe" />
@@ -172,10 +171,16 @@
                            EndSessionMessage="yes"
                            RebootPrompt="no" />
 
-    <!-- Before Windows Installer removes an older version during a MajorUpgrade,
-         run the NEW MSI's embedded hck-service.exe as LocalSystem to unlock
-         Self-Defense, purge legacy plaintext *.yar files, close any stuck
-         standalone hck-updater.exe window, and stop wedged legacy services. -->
+    <util:CloseApplication Id="CloseStuckUpdater"
+                           Target="hck-updater.exe"
+                           CloseMessage="yes"
+                           EndSessionMessage="yes"
+                           RebootPrompt="no"
+                           Condition="NOT HCK_FROM_UPDATER" />
+
+    <!-- Run the NEW MSI's embedded hck-service.exe as LocalSystem before
+         StopServices to unlock Self-Defense, purge legacy plaintext *.yar files,
+         close any stuck standalone hck-updater.exe window, and stop services. -->
     <CustomAction Id="HousecatUpgradePreStopStandalone"
                   BinaryRef="NewServiceHelperBin"
                   ExeCommand="prepare-maintenance --standalone-msi"
@@ -235,10 +240,10 @@
                   Return="check" />
     <InstallExecuteSequence>
       <Custom Action="HousecatUpgradePreStopStandalone"
-              Before="RemoveExistingProducts"
+              Before="StopServices"
               Condition="NOT HCK_FROM_UPDATER AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="HousecatUpgradePreStopUpdater"
-              Before="RemoveExistingProducts"
+              Before="StopServices"
               Condition="HCK_FROM_UPDATER AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="HousecatTaskManPrepareMaintenance"
               Before="StopServices"
