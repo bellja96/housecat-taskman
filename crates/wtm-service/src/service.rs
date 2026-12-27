@@ -524,18 +524,69 @@ fn ensure_self_defense_allows_stop() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Invoked exclusively as `LocalSystem` by Windows Installer (`Before="StopServices"`)
-/// during an MSI upgrade or uninstall so both services re-advertise
-/// `SERVICE_ACCEPT_STOP` and unlock their SCM/registry DACLs cleanly.
-pub fn prepare_maintenance() -> anyhow::Result<()> {
+/// Invoked exclusively as `LocalSystem` by Windows Installer (`Before="RemoveExistingProducts"`
+/// and `Before="StopServices"`) during an MSI upgrade or uninstall so both services
+/// unlock Self-Defense, purge any legacy plaintext `*.yar` files that could trigger
+/// Windows Defender false positives, recover any wedged legacy service or stuck
+/// `hck-updater.exe` window (when `standalone_msi == true`), and stop cleanly.
+pub fn prepare_maintenance(standalone_msi: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         wtm_sys::self_defense::is_local_system().unwrap_or(false),
         "`prepare-maintenance` may only be invoked by Windows Installer running as LocalSystem"
     );
+    let _ = wtm_core::control::enable_debug_privilege();
     wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
     wtm_core::self_defense::apply_service_locks(false);
-    // Allow up to two 250 ms wait slices for both services to re-advertise STOP.
-    std::thread::sleep(Duration::from_millis(550));
+    // Purge/migrate any legacy plaintext `.yar` files immediately so Defender
+    // stops flagging `yara_forge_core.yar` during upgrade/repair.
+    wtm_core::av::migrate_and_purge_legacy_yara_files();
+
+    // Allow up to two 250 ms wait slices for both services to observe `updater_active`
+    // and relax their own process & SCM DACLs.
+    std::thread::sleep(Duration::from_millis(600));
+
+    // When the user ran the `.msi` directly (not spawned by `hck-updater.exe`),
+    // close/terminate any halted `hck-updater.exe` left over from a previous
+    // interrupted update attempt so its temp locks and UI window clear cleanly.
+    if standalone_msi
+        && let Ok(snap) = wtm_core::Sampler::new().sample()
+    {
+        let me = std::process::id();
+        for p in &snap.processes {
+            if p.pid != me
+                && p.name.eq_ignore_ascii_case("hck-updater.exe")
+                && let Ok(h) =
+                    wtm_sys::control::ProcessHandle::open(p.pid, wtm_sys::control::Access::TERMINATE)
+            {
+                let _ = h.terminate(0);
+            }
+        }
+    }
+
+    // Pre-stop `HousecatWatchdog` and `HousecatTaskMan` cleanly, recovering any
+    // wedged `<= v3.2.0` service instance so `StopServices` never hits Error 1921.
+    let _ = wtm_core::stop_service(WATCHDOG_SERVICE_NAME);
+    let _ = wtm_core::stop_service(SERVICE_NAME);
+    let graceful_deadline = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < graceful_deadline {
+        let (main_running, wd_running) = wtm_core::self_defense::service_health();
+        if !main_running && !wd_running {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    for svc in [WATCHDOG_SERVICE_NAME, SERVICE_NAME] {
+        if let Some(pid) = wtm_sys::services::service_pid(svc).filter(|&p| p > 0)
+            && let Ok(h) =
+                wtm_sys::control::ProcessHandle::open(pid, wtm_sys::control::Access::TERMINATE)
+        {
+            let _ = h.terminate(0);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let _ = wtm_core::stop_service(WATCHDOG_SERVICE_NAME);
+    let _ = wtm_core::stop_service(SERVICE_NAME);
     Ok(())
 }
 
@@ -724,7 +775,8 @@ mod tests {
 
     #[test]
     fn prepare_maintenance_refuses_non_system_callers() {
-        assert!(prepare_maintenance().is_err());
+        assert!(prepare_maintenance(false).is_err());
+        assert!(prepare_maintenance(true).is_err());
     }
 
     #[test]

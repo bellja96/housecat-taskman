@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.4] - 2026-12-27
+
+### Security
+
+- **Encrypted & Compressed Binary YARA Signature Packs (`HCKY\x01`, `.hcky`) & Plaintext `.yar` Purge**: Replaced on-disk plaintext `*.yar` rule files (`yara_forge_core.yar`, etc.) under `%ProgramData%\HousecatTaskMan\signatures\yara\` with zlib-compressed, Windows CNG **AES-256-GCM** authenticated binary signature packs (`*.hcky`) decrypted strictly in memory, and added automatic startup/installer migration and deletion of legacy `*.yar` files — permanently eliminating Windows Defender `Trojan:Script/Wacatac.B!ml` and third-party AV false positives on stored YARA rules while adding cryptographic tamper detection.
+
+### Fixed
+
+- **Self-Clearing MSI Major-Upgrade Pre-Stop Recovery (`HousecatUpgradePreStop`)**: Embedded the new `hck-service.exe` maintenance helper directly into the MSI `Binary` table (`Before="RemoveExistingProducts"`) so running a standalone `HousecatTaskMan-x64.msi` over an older install automatically closes any leftover/halted `hck-updater.exe` window, purges legacy plaintext `*.yar` files as `LocalSystem`, and cleanly stops or recovers wedged legacy background services before `StopServices` runs.
+- **Authenticode-Verified YARA Fast-Skip Against Auto-Generated Community Rule False Positives**: Extended the YARA-X signed-binary trust check to skip valid WinVerifyTrust Authenticode-signed non-LOLBin executables so auto-generated community YARA-Forge Core rules (`MALPEDIA_*_Auto`) never falsely quarantine legitimate signed commercial software or security agents.
+
 ## [3.2.3] - 2026-12-26
 
 ### Fixed

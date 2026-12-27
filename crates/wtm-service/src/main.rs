@@ -86,7 +86,12 @@ enum Command {
     Watchdog,
     /// Unlock Self-Defense service controls for MSI upgrade/uninstall (`LocalSystem` only)
     #[command(hide = true)]
-    PrepareMaintenance,
+    PrepareMaintenance {
+        /// Set when run from a standalone MSI rather than `hck-updater.exe`,
+        /// allowing cleanup of any stuck `hck-updater.exe` window.
+        #[arg(long)]
+        standalone_msi: bool,
+    },
     /// Make DIR a folder only SYSTEM and Administrators can change (used by
     /// install.ps1; elevated)
     #[command(hide = true)]
@@ -116,7 +121,9 @@ fn run(
         Command::Stop => service::stop(),
         Command::Service => service::dispatch(),
         Command::Watchdog => service::dispatch_watchdog(),
-        Command::PrepareMaintenance => service::prepare_maintenance(),
+        Command::PrepareMaintenance { standalone_msi } => {
+            service::prepare_maintenance(standalone_msi)
+        }
         Command::PrepareInstallDir { dir } => service::prepare_install_dir(&dir),
         Command::Console { data_dir } => {
             let paths = engine::Paths::under(&data_dir.unwrap_or_else(engine::default_data_dir));
@@ -144,6 +151,10 @@ mod tests {
             (&["service"], "Service"),
             (&["watchdog"], "Watchdog"),
             (&["prepare-maintenance"], "PrepareMaintenance"),
+            (
+                &["prepare-maintenance", "--standalone-msi"],
+                "PrepareMaintenanceStandalone",
+            ),
             (&["console"], "Console"),
             (
                 &["prepare-install-dir", r"C:\Program Files\Housecat TaskMan"],
@@ -158,7 +169,10 @@ mod tests {
                 Command::Stop => "Stop",
                 Command::Service => "Service",
                 Command::Watchdog => "Watchdog",
-                Command::PrepareMaintenance => "PrepareMaintenance",
+                Command::PrepareMaintenance { standalone_msi: false } => "PrepareMaintenance",
+                Command::PrepareMaintenance { standalone_msi: true } => {
+                    "PrepareMaintenanceStandalone"
+                }
                 Command::PrepareInstallDir { dir } => {
                     assert_eq!(dir, PathBuf::from(r"C:\Program Files\Housecat TaskMan"));
                     "PrepareInstallDir"

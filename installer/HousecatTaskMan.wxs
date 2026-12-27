@@ -17,8 +17,11 @@
            Scope="perMachine"
            Compressed="yes">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Housecat TaskMan is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Housecat TaskMan is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <Binary Id="NewServiceHelperBin" SourceFile="$(BinDir)\hck-service.exe" />
 
     <Icon Id="HousecatTaskMan.ico" SourceFile="assets\housecat-taskman.ico" />
     <Property Id="ARPPRODUCTICON" Value="HousecatTaskMan.ico" />
@@ -169,6 +172,24 @@
                            EndSessionMessage="yes"
                            RebootPrompt="no" />
 
+    <!-- Before Windows Installer removes an older version during a MajorUpgrade,
+         run the NEW MSI's embedded hck-service.exe as LocalSystem to unlock
+         Self-Defense, purge legacy plaintext *.yar files, close any stuck
+         standalone hck-updater.exe window, and stop wedged legacy services. -->
+    <CustomAction Id="HousecatUpgradePreStopStandalone"
+                  BinaryRef="NewServiceHelperBin"
+                  ExeCommand="prepare-maintenance --standalone-msi"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="HousecatUpgradePreStopUpdater"
+                  BinaryRef="NewServiceHelperBin"
+                  ExeCommand="prepare-maintenance"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <!-- Silently install the bundled signed PawnIO sensor driver during install
          or upgrade (before the governor service starts) so CPU temperatures work
          out of the box. Return="ignore" ensures a blocked or pre-installed driver
@@ -213,6 +234,12 @@
                   Impersonate="no"
                   Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="HousecatUpgradePreStopStandalone"
+              Before="RemoveExistingProducts"
+              Condition="NOT HCK_FROM_UPDATER AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="HousecatUpgradePreStopUpdater"
+              Before="RemoveExistingProducts"
+              Condition="HCK_FROM_UPDATER AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="HousecatTaskManPrepareMaintenance"
               Before="StopServices"
               Condition="REMOVE~=&quot;ALL&quot;" />

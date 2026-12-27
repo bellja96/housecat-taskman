@@ -445,6 +445,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     // Signal Self-Defense maintenance in ProgramData only AFTER the locked MSI is verified;
     // `wtm-service` (LocalSystem) observes this within 250 ms and unlocks SCM controls.
     wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(true);
+    wtm_core::av::migrate_and_purge_legacy_yara_files();
 
     // 4. Pre-stop background services cleanly (recovering any wedged legacy service)
     // before launching Windows Installer so `StopServices` never hits Error 1921.
@@ -465,7 +466,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     let mut child = match Command::new(&msiexec)
         .args(["/i"])
         .arg(&args.msi)
-        .args(["/qn", "/norestart"])
+        .args(["/qn", "/norestart", "HCK_FROM_UPDATER=1"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
