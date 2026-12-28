@@ -9335,9 +9335,9 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.2.5");
-        assert!(h.query_by_label("Version 3.2.5").is_some());
-        assert!(h.query_by_label("What's new in 3.2.5").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.2.6");
+        assert!(h.query_by_label("Version 3.2.6").is_some());
+        assert!(h.query_by_label("What's new in 3.2.6").is_some());
         assert!(h.query_by_label("24/7 Background Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
@@ -9399,7 +9399,7 @@ o-such-folder",
         d.service_security = Some(rep);
         d.service_security_rev = 7;
 
-        let (mut h, _rx) = overview_app(d);
+        let (mut h, rx) = overview_app(d);
         h.state_mut().state.ui_mode = UiMode::Basic;
         h.set_size(egui::vec2(1280.0, 960.0));
         h.run_steps(3);
@@ -9425,8 +9425,30 @@ o-such-folder",
         assert!(h.query_by_label("stealer.exe (PID 9440)").is_some());
         assert!(h.query_by_label("Network Blocked").is_some());
         assert!(h.query_by_label("Block & Terminate").is_some());
+        assert!(h.query_by_label("Allow always").is_some());
         assert!(h.query_by_label("Protected App Vaults").is_some());
         assert!(h.query_by_label("Discord").is_some());
+
+        // Clicking "Allow always" dispatches ResolveVaultHold with VaultDecision::AllowAlways.
+        while rx.try_recv().is_ok() {}
+        h.get_by_label("Allow always").click();
+        h.run_steps(2);
+        let mut saw_allow_always = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(
+                cmd,
+                UiCommand::SecurityAction(wtm_ipc::SecurityAction::ResolveVaultHold {
+                    ref hold_id,
+                    decision: wtm_core::vault_guard::VaultDecision::AllowAlways,
+                }) if hold_id == "vault-test-hold-1"
+            ) {
+                saw_allow_always = true;
+            }
+        }
+        assert!(
+            saw_allow_always,
+            "clicking 'Allow always' must dispatch ResolveVaultHold(AllowAlways)"
+        );
     }
 
     #[test]

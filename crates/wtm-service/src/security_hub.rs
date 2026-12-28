@@ -417,6 +417,18 @@ impl SecurityHub {
                 }
                 Ok("Custom vault folder removed.".to_owned())
             }
+            SecurityAction::AddVaultException { vault_id, exe_path } => {
+                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(vg) = &guard.vault_guard {
+                    vg.add_trusted_exception(&vault_id, &exe_path);
+                } else {
+                    VaultGuardEngine::add_trusted_exception_offline(&vault_id, &exe_path);
+                }
+                self.log_info(format!(
+                    "Vault Guard whitelisted application ({vault_id}): {exe_path}"
+                ));
+                Ok(format!("Allowed always through Vault Guard: {exe_path}"))
+            }
             SecurityAction::RemoveVaultException { vault_id, exe_path } => {
                 let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(vg) = &guard.vault_guard {

@@ -182,6 +182,22 @@ pub fn show_vault_guard(
                                             VaultDecision::TrustForVault,
                                         );
                                     }
+                                    if ui
+                                        .button(
+                                            RichText::new("Allow always")
+                                                .strong()
+                                                .color(crate::theme::text_color(ui, GOOD)),
+                                        )
+                                        .on_hover_text(
+                                            "Whitelist this application permanently across all Vault Guard folders",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.resolve_vault_hold(
+                                            &hold.id,
+                                            VaultDecision::AllowAlways,
+                                        );
+                                    }
                                 });
                             });
                         ui.add_space(6.0);
@@ -275,14 +291,18 @@ pub fn show_vault_guard(
 
             ui.add_space(10.0);
 
-            // 4. Trusted App Exceptions (when any exist)
+            // 4. Whitelisted & Trusted App Exceptions (when any exist)
             if !report.trusted_exceptions.is_empty() {
-                crate::theme::card(ui, "Trusted App Exceptions", |ui| {
-                    ui.weak("Apps you explicitly allowed to read a protected vault.");
+                crate::theme::card(ui, "Whitelisted & Trusted Apps", |ui| {
+                    ui.weak("Apps you whitelisted through Vault Guard ('Allow always' or per-vault trust).");
                     ui.add_space(6.0);
                     for ex in &report.trusted_exceptions {
                         ui.horizontal_wrapped(|ui| {
-                            status_badge(ui, &ex.vault_id, ACCENT);
+                            if ex.vault_id == "*" {
+                                status_badge(ui, "All Vaults (Allow always)", GOOD);
+                            } else {
+                                status_badge(ui, &ex.vault_id, ACCENT);
+                            }
                             ui.label(&ex.exe_path);
                             if ui.small_button("Remove").clicked() {
                                 state.remove_vault_exception(&ex.vault_id, &ex.exe_path);
@@ -299,6 +319,14 @@ pub fn show_vault_guard(
                     ui.weak("No unauthorized vault access attempts recorded.");
                 } else {
                     for ev in report.recent_events.iter().take(25) {
+                        let target_id = if !ev.process_path.is_empty() {
+                            ev.process_path.as_str()
+                        } else {
+                            ev.process_name.as_str()
+                        };
+                        let already_whitelisted = report.trusted_exceptions.iter().any(|ex| {
+                            ex.vault_id == "*" && ex.exe_path.eq_ignore_ascii_case(target_id)
+                        });
                         crate::theme::panel(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let col = if ev.action.starts_with("Allowed")
@@ -312,6 +340,21 @@ pub fn show_vault_guard(
                                 status_badge(ui, &ev.vault_label, ACCENT);
                                 ui.strong(format!("{} (PID {})", ev.process_name, ev.pid));
                                 ui.weak(format_ago(ev.detected_at_unix));
+                                if already_whitelisted {
+                                    status_badge(ui, "Whitelisted", GOOD);
+                                } else if !target_id.is_empty()
+                                    && ui
+                                        .small_button(
+                                            RichText::new("Allow always")
+                                                .color(crate::theme::text_color(ui, GOOD)),
+                                        )
+                                        .on_hover_text(
+                                            "Whitelist this application permanently across all Vault Guard folders",
+                                        )
+                                        .clicked()
+                                {
+                                    state.whitelist_vault_app_always(target_id);
+                                }
                             });
                             ui.add(
                                 egui::Label::new(

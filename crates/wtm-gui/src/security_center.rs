@@ -397,7 +397,7 @@ impl SecurityCenterState {
                     });
                 }
             }
-            // Surface interactive Windows 11 Allow/Block toasts once per new service Vault Guard hold.
+            // Surface interactive Windows 11 Allow Once / Allow always / Block toasts once per new service Vault Guard hold.
             for vh in &rep.vault_guard.pending_holds {
                 if self.toasted_service_holds.insert(vh.id.clone()) {
                     crate::backend::register_app_id();
@@ -406,10 +406,10 @@ impl SecurityCenterState {
                         vh.process_name, vh.vault_label
                     );
                     let body = format!(
-                        "{} (PID {}) tried to access {} and was paused.\nChoose Allow or Block.",
+                        "{} (PID {}) tried to access {} and was paused.\nChoose Allow Once, Allow always, or Block.",
                         vh.process_name, vh.pid, vh.target_file
                     );
-                    let notif = crate::backend::security_action_notification(
+                    let notif = crate::backend::vault_action_notification(
                         &title,
                         &body,
                         self.settings.quiet_notifications,
@@ -420,7 +420,7 @@ impl SecurityCenterState {
                     std::thread::spawn(move || {
                         if let Ok(handle) = notif.show() {
                             handle.wait_for_action(|action| {
-                                if matches!(action, "allow" | "block") {
+                                if matches!(action, "allow" | "allow_always" | "block") {
                                     let _ = tx.send(WorkerEvent::VaultToastAction {
                                         hold_id: id_for_thread.clone(),
                                         action: action.to_owned(),
@@ -634,6 +634,42 @@ impl SecurityCenterState {
         }
         self.offline_vault_preview = None;
         self.status_notice = Some((GOOD, "Removed custom protected folder.".into()));
+    }
+
+    pub fn whitelist_vault_app_always(&mut self, exe_path: &str) {
+        let trimmed = exe_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.is_service_managed() && self.service_admin {
+            if let Some(rep) = &mut self.service_report {
+                let exists = rep.vault_guard.trusted_exceptions.iter().any(|e| {
+                    e.vault_id == "*" && e.exe_path.eq_ignore_ascii_case(trimmed)
+                });
+                if !exists {
+                    rep.vault_guard.trusted_exceptions.push(
+                        wtm_core::vault_guard::TrustedVaultException {
+                            vault_id: "*".to_owned(),
+                            exe_path: trimmed.to_owned(),
+                        },
+                    );
+                }
+            }
+            self.pending_ipc_actions
+                .push(wtm_ipc::SecurityAction::AddVaultException {
+                    vault_id: "*".to_owned(),
+                    exe_path: trimmed.to_owned(),
+                });
+        } else if let Some(vg) = &self.local_vault_guard {
+            vg.add_trusted_exception("*", trimmed);
+        } else {
+            VaultGuardEngine::add_trusted_exception_offline("*", trimmed);
+        }
+        self.offline_vault_preview = None;
+        self.status_notice = Some((
+            GOOD,
+            format!("Allowed always through Vault Guard: {trimmed}"),
+        ));
     }
 
     pub fn remove_vault_exception(&mut self, vault_id: &str, exe_path: &str) {
@@ -1002,10 +1038,10 @@ impl SecurityCenterState {
                             hold.process_name, hold.vault_label
                         );
                         let body = format!(
-                            "{} (PID {}) tried to read {} and was paused.\nChoose Allow or Block.",
+                            "{} (PID {}) tried to read {} and was paused.\nChoose Allow Once, Allow always, or Block.",
                             hold.process_name, hold.pid, hold.target_file
                         );
-                        let notif = crate::backend::security_action_notification(
+                        let notif = crate::backend::vault_action_notification(
                             &title,
                             &body,
                             self.settings.quiet_notifications,
@@ -1016,7 +1052,7 @@ impl SecurityCenterState {
                         std::thread::spawn(move || {
                             if let Ok(handle) = notif.show() {
                                 handle.wait_for_action(|action| {
-                                    if matches!(action, "allow" | "block") {
+                                    if matches!(action, "allow" | "allow_always" | "block") {
                                         let _ = tx.send(WorkerEvent::VaultToastAction {
                                             hold_id: id_for_thread.clone(),
                                             action: action.to_owned(),
@@ -1036,6 +1072,9 @@ impl SecurityCenterState {
                 },
                 WorkerEvent::VaultToastAction { hold_id, action } => match action.as_str() {
                     "allow" => self.resolve_vault_hold(&hold_id, VaultDecision::AllowOnce),
+                    "allow_always" => {
+                        self.resolve_vault_hold(&hold_id, VaultDecision::AllowAlways);
+                    }
                     "block" => self.resolve_vault_hold(&hold_id, VaultDecision::BlockAndTerminate),
                     _ => {}
                 },

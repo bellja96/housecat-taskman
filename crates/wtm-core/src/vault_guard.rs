@@ -39,6 +39,7 @@ const MAX_PID_AUTH_CACHE: usize = 2048;
 pub enum VaultDecision {
     AllowOnce,
     TrustForVault,
+    AllowAlways,
     BlockAndTerminate,
 }
 
@@ -800,6 +801,17 @@ fn is_known_protected_vault_application(ident: &PidIdentity) -> bool {
     })
 }
 
+fn exception_matches_identity(ex: &TrustedVaultException, vault_id: &str, ident: &PidIdentity) -> bool {
+    if ex.vault_id != vault_id && ex.vault_id != "*" {
+        return false;
+    }
+    if ex.exe_path.contains(['\\', '/']) {
+        ex.exe_path.eq_ignore_ascii_case(&ident.exe_path)
+    } else {
+        ex.exe_path.eq_ignore_ascii_case(&ident.exe_name_lower)
+    }
+}
+
 /// Verifies whether `ident` is authorized for `vault`.
 fn is_authorized_vault_owner(
     ident: &PidIdentity,
@@ -809,10 +821,10 @@ fn is_authorized_vault_owner(
     if is_exempt_signed_trusted_binary(ident) || is_known_protected_vault_application(ident) {
         return true;
     }
-    if exceptions.iter().any(|ex| {
-        (ex.vault_id == vault.id || ex.vault_id == "*")
-            && ex.exe_path.eq_ignore_ascii_case(&ident.exe_path)
-    }) {
+    if exceptions
+        .iter()
+        .any(|ex| exception_matches_identity(ex, &vault.id, ident))
+    {
         return true;
     }
     if !vault.allowed_exes.contains(&ident.exe_name_lower) {
@@ -991,6 +1003,24 @@ impl VaultGuardEngine {
         pol.save();
     }
 
+    pub fn add_trusted_exception_offline(vault_id: &str, exe_path: &str) {
+        let trimmed = exe_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut pol = PersistedVaultPolicy::load();
+        let exists = pol.trusted_exceptions.iter().any(|e| {
+            e.vault_id == vault_id && e.exe_path.eq_ignore_ascii_case(trimmed)
+        });
+        if !exists {
+            pol.trusted_exceptions.push(TrustedVaultException {
+                vault_id: vault_id.to_owned(),
+                exe_path: trimmed.to_owned(),
+            });
+            pol.save();
+        }
+    }
+
     pub fn remove_trusted_exception_offline(vault_id: &str, exe_path: &str) {
         let mut pol = PersistedVaultPolicy::load();
         pol.trusted_exceptions.retain(|e| {
@@ -1073,6 +1103,58 @@ impl VaultGuardEngine {
         }
     }
 
+    pub fn add_trusted_exception(&self, vault_id: &str, exe_path: &str) {
+        let trimmed = exe_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut pol) = self.shared.policy.lock() {
+            let exists = pol.trusted_exceptions.iter().any(|e| {
+                e.vault_id == vault_id && e.exe_path.eq_ignore_ascii_case(trimmed)
+            });
+            if !exists {
+                pol.trusted_exceptions.push(TrustedVaultException {
+                    vault_id: vault_id.to_owned(),
+                    exe_path: trimmed.to_owned(),
+                });
+                pol.save();
+            }
+        }
+        // If any pending holds currently match this newly whitelisted app,
+        // automatically unblock and resume them immediately.
+        let mut matched_holds = Vec::new();
+        if let Ok(mut holds) = self.shared.pending_holds.lock() {
+            let mut i = 0;
+            while i < holds.len() {
+                let vault_ok = vault_id == "*" || holds[i].vault_id == vault_id;
+                let path_ok = if trimmed.contains(['\\', '/']) {
+                    holds[i].process_path.eq_ignore_ascii_case(trimmed)
+                } else {
+                    holds[i].process_name.eq_ignore_ascii_case(trimmed)
+                };
+                if vault_ok && path_ok {
+                    matched_holds.push(holds.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for h in matched_holds {
+            if h.firewall_blocked && !h.process_path.is_empty() {
+                let p = h.process_path.clone();
+                thread::spawn(move || {
+                    let _ = wtm_sys::firewall::unblock(&p);
+                });
+            }
+            let n = resume_pids(&h.held_pids);
+            if let Ok(mut rec) = self.shared.recent_events.lock()
+                && let Some(existing) = rec.iter_mut().find(|e| e.id == h.id)
+            {
+                existing.action = format!("Allowed always ({n} resumed)");
+            }
+        }
+    }
+
     pub fn remove_trusted_exception(&self, vault_id: &str, exe_path: &str) {
         if let Ok(mut pol) = self.shared.policy.lock() {
             pol.trusted_exceptions.retain(|e| {
@@ -1104,17 +1186,21 @@ impl VaultGuardEngine {
                 format!("Allowed once ({n} resumed)")
             }
             VaultDecision::TrustForVault => {
-                if !hold.process_path.is_empty()
+                let target = if !hold.process_path.is_empty() {
+                    hold.process_path.clone()
+                } else {
+                    hold.process_name.clone()
+                };
+                if !target.is_empty()
                     && let Ok(mut pol) = self.shared.policy.lock()
                 {
                     let exists = pol.trusted_exceptions.iter().any(|e| {
-                        e.vault_id == hold.vault_id
-                            && e.exe_path.eq_ignore_ascii_case(&hold.process_path)
+                        e.vault_id == hold.vault_id && e.exe_path.eq_ignore_ascii_case(&target)
                     });
                     if !exists {
                         pol.trusted_exceptions.push(TrustedVaultException {
                             vault_id: hold.vault_id.clone(),
-                            exe_path: hold.process_path.clone(),
+                            exe_path: target,
                         });
                         pol.save();
                     }
@@ -1127,6 +1213,68 @@ impl VaultGuardEngine {
                 }
                 let n = resume_pids(&hold.held_pids);
                 format!("Trusted for {} ({n} resumed)", hold.vault_label)
+            }
+            VaultDecision::AllowAlways => {
+                let target = if !hold.process_path.is_empty() {
+                    hold.process_path.clone()
+                } else {
+                    hold.process_name.clone()
+                };
+                if !target.is_empty()
+                    && let Ok(mut pol) = self.shared.policy.lock()
+                {
+                    // Remove narrower single-vault entries for the same binary
+                    // now superseded by the global `*` ("Allow always") whitelist.
+                    pol.trusted_exceptions.retain(|e| {
+                        !(e.vault_id != "*" && e.exe_path.eq_ignore_ascii_case(&target))
+                    });
+                    let exists = pol.trusted_exceptions.iter().any(|e| {
+                        e.vault_id == "*" && e.exe_path.eq_ignore_ascii_case(&target)
+                    });
+                    if !exists {
+                        pol.trusted_exceptions.push(TrustedVaultException {
+                            vault_id: "*".to_owned(),
+                            exe_path: target.clone(),
+                        });
+                        pol.save();
+                    }
+                }
+                if hold.firewall_blocked && !hold.process_path.is_empty() {
+                    let p = hold.process_path.clone();
+                    thread::spawn(move || {
+                        let _ = wtm_sys::firewall::unblock(&p);
+                    });
+                }
+                let mut resumed_total = resume_pids(&hold.held_pids);
+                // Also release any sibling pending holds for this same application across other vaults.
+                let mut sibling_holds = Vec::new();
+                if !target.is_empty()
+                    && let Ok(mut holds) = self.shared.pending_holds.lock()
+                {
+                    let mut i = 0;
+                    while i < holds.len() {
+                        let same = if !hold.process_path.is_empty() {
+                            holds[i].process_path.eq_ignore_ascii_case(&target)
+                        } else {
+                            holds[i].process_name.eq_ignore_ascii_case(&target)
+                        };
+                        if same {
+                            sibling_holds.push(holds.remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                for sib in sibling_holds {
+                    let n_sib = resume_pids(&sib.held_pids);
+                    resumed_total += n_sib;
+                    if let Ok(mut rec) = self.shared.recent_events.lock()
+                        && let Some(existing) = rec.iter_mut().find(|e| e.id == sib.id)
+                    {
+                        existing.action = format!("Allowed always ({n_sib} resumed)");
+                    }
+                }
+                format!("Allowed always ({resumed_total} resumed)")
             }
             VaultDecision::BlockAndTerminate => {
                 let n = terminate_pids(&hold.held_pids);
@@ -1548,5 +1696,73 @@ mod tests {
             catalog_or_ms_os: false,
         };
         assert!(!is_authorized_vault_access(&fake_discord, &steam, false, &[]));
+    }
+
+    #[test]
+    fn allow_always_whitelist_grants_access_across_all_vaults() {
+        let chrome = chrome_rule();
+        let steam = ActiveVaultRule {
+            id: "steam".into(),
+            label: "Steam".into(),
+            category: "Game Launcher".into(),
+            folder: r"C:\Program Files (x86)\Steam\config".into(),
+            folder_lower: r"c:\program files (x86)\steam\config\".into(),
+            allowed_exes: vec!["steam.exe".into()],
+            allowed_publishers: vec!["valve".into()],
+            allowed_path_hints: vec![r"\steam\".into()],
+            allowed_summary: "steam.exe (Valve)".into(),
+            guard_all_files: false,
+            custom: false,
+        };
+
+        let custom_tool = PidIdentity {
+            exe_name_lower: "my_backup_tool.exe".into(),
+            exe_path: r"C:\Tools\Backup\my_backup_tool.exe".into(),
+            exe_path_lower: r"c:\tools\backup\my_backup_tool.exe".into(),
+            signer: None,
+            signer_lower: String::new(),
+            has_valid_signature: false,
+            catalog_or_ms_os: false,
+        };
+
+        // Blocked by default before whitelisting
+        assert!(!is_authorized_vault_access(&custom_tool, &chrome, false, &[]));
+        assert!(!is_authorized_vault_access(&custom_tool, &steam, false, &[]));
+
+        // Single-vault trust allows Chrome only, not Steam
+        let chrome_only = [TrustedVaultException {
+            vault_id: "chrome".into(),
+            exe_path: r"C:\Tools\Backup\my_backup_tool.exe".into(),
+        }];
+        assert!(is_authorized_vault_access(
+            &custom_tool,
+            &chrome,
+            false,
+            &chrome_only
+        ));
+        assert!(!is_authorized_vault_access(
+            &custom_tool,
+            &steam,
+            false,
+            &chrome_only
+        ));
+
+        // Global `*` ("Allow always") whitelist allows the application across ALL vaults!
+        let allow_always = [TrustedVaultException {
+            vault_id: "*".into(),
+            exe_path: r"C:\Tools\Backup\my_backup_tool.exe".into(),
+        }];
+        assert!(is_authorized_vault_access(
+            &custom_tool,
+            &chrome,
+            false,
+            &allow_always
+        ));
+        assert!(is_authorized_vault_access(
+            &custom_tool,
+            &steam,
+            true,
+            &allow_always
+        ));
     }
 }

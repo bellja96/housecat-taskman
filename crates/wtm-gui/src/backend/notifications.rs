@@ -177,6 +177,28 @@ pub fn security_action_notification(
     n.finalize()
 }
 
+/// Interactive Windows 11 Notification Center alert for Vault Guard holds with
+/// "Allow Once", "Allow always", and "Block" action buttons.
+pub fn vault_action_notification(
+    title: &str,
+    body: &str,
+    quiet: bool,
+) -> notify_rust::Notification {
+    let mut n = notify_rust::Notification::new();
+    n.app_id(APP_ID)
+        .appname("TaskCat")
+        .summary(title)
+        .body(body)
+        .action("allow", "Allow Once")
+        .action("allow_always", "Allow always")
+        .action("block", "Block")
+        .urgency(notify_rust::Urgency::Critical);
+    if quiet {
+        n.sound_name("none");
+    }
+    n.finalize()
+}
+
 /// The toast shown when Windows starts us instead of a blocked program.
 pub fn blocked_notification(name: &str) -> notify_rust::Notification {
     notify_rust::Notification::new()

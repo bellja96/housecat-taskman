@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.6] - 2026-12-28
+
+### Security
+
+- **Vault Guard "Allow always" Application Whitelisting**: Added a permanent **Allow always** whitelist action (`VaultDecision::AllowAlways`, global `*` vault exception) across paused Vault Guard alerts, interactive Windows 11 desktop toast notifications, and **Recent Vault Activity** rows so users can whitelist trusted applications across all protected Vault Guard folders in one click (automatically unblocking any temporary firewall rule, resuming held processes, and managing entries under **Whitelisted & Trusted Apps**).
+
 ## [3.2.5] - 2026-12-27
 
 ### Fixed
