@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.7] - 2026-12-28
+
+### Fixed
+
+- **Updater Post-Install Verification, Completion Display & Guaranteed Application Relaunch**:
+  - Marked `HCK_FROM_UPDATER` and `RELAUNCH_APP` as `Secure="yes"` in the WiX MSI package, removed the `CloseStuckUpdater` `CloseApplication` rule (which ran inside `RemoveExistingProducts` without forwarded properties and prematurely closed `hck-updater.exe` mid-install), added an `msiexec.exe` parent-PID safety guard in `prepare-maintenance`, and blocked premature `WM_CLOSE` requests while the update pipeline is active.
+  - Added active post-install verification in `hck-updater.exe` (plus an `InstallFinalize` `--post-install` handoff for upgrades from `v3.2.5`/`v3.2.6`) that waits for both `HousecatTaskMan` and `HousecatWatchdog` services to respawn with live PIDs, waits for any exiting old `housecat-taskman.exe` instance to release the single-instance mutex, launches `housecat-taskman.exe` (falling back to direct spawn if Explorer drops `ShellExecute`), verifies the respawned `housecat-taskman.exe` process stays alive past startup, and holds the `100% Update complete!` screen long enough for clear visual confirmation before closing.
+
 ## [3.2.6] - 2026-12-28
 
 ### Security

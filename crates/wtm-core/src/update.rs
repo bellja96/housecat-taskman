@@ -378,15 +378,24 @@ pub fn install(msi: &Download, relaunch: &Path, version: Version) -> Result<(), 
     }
     let ver_str = format!("{}.{}.{}", version.0, version.1, version.2);
 
-    // Prefer our bundled branded borderless updater (`hck-updater.exe`).
+    // Prefer our bundled branded borderless updater (`hck-updater.exe`), staged
+    // in a unique per-attempt temp subfolder so a still-closing updater binary
+    // from an earlier run can never block `fs::copy` with `ERROR_SHARING_VIOLATION`.
     let installed_updater = relaunch
         .parent()
         .map(|d| d.join("hck-updater.exe"))
         .filter(|p| p.is_file());
     if let Some(src_updater) = installed_updater {
-        let temp_dir = std::env::temp_dir().join("TaskCat-update");
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let temp_updater = temp_dir.join("hck-updater.exe");
+        let base_temp = std::env::temp_dir().join("TaskCat-update");
+        if let Ok(entries) = std::fs::read_dir(&base_temp) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_dir_all(entry.path());
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let run_dir = base_temp.join(format!("v{ver_str}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&run_dir);
+        let temp_updater = run_dir.join("hck-updater.exe");
         if std::fs::copy(&src_updater, &temp_updater).is_ok() {
             let args = format!(
                 "--msi \"{}\" --sha256 \"{}\" --relaunch \"{}\" --version \"{}\"",

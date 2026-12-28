@@ -546,15 +546,23 @@ pub fn prepare_maintenance(standalone_msi: bool) -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(600));
 
     // When the user ran the `.msi` directly (not spawned by `hck-updater.exe`),
-    // close/terminate any halted `hck-updater.exe` left over from a previous
-    // interrupted update attempt so its temp locks and UI window clear cleanly.
+    // close/terminate any halted, orphaned `hck-updater.exe` left over from a
+    // previous interrupted update attempt — never touching an updater that is
+    // actively driving a live `msiexec.exe` child process.
     if standalone_msi
         && let Ok(snap) = wtm_core::Sampler::new().sample()
     {
         let me = std::process::id();
+        let active_msi_parents: std::collections::HashSet<u32> = snap
+            .processes
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case("msiexec.exe") && p.parent_pid > 0)
+            .map(|p| p.parent_pid)
+            .collect();
         for p in &snap.processes {
             if p.pid != me
                 && p.name.eq_ignore_ascii_case("hck-updater.exe")
+                && !active_msi_parents.contains(&p.pid)
                 && let Ok(h) =
                     wtm_sys::control::ProcessHandle::open(p.pid, wtm_sys::control::Access::TERMINATE)
             {

@@ -1,15 +1,16 @@
 //! Branded, borderless elevated updater for TaskCat (`hck-updater.exe`).
 //!
-//! Security guarantees (v3.0):
-//! - Requires a mandatory 64-hex-character `--sha256` digest (never optional).
+//! Security guarantees (v3.0+):
+//! - Requires a mandatory 64-hex-character `--sha256` digest in full-install mode.
 //! - Holds a write-denying file lock (`FILE_SHARE_READ` only) on the `.msi`
 //!   across SHA-256 verification, Authenticode `publisher_policy` verification,
 //!   and `msiexec.exe /qn /norestart` execution, eliminating TOCTOU races.
 //! - Resolves the post-update executable strictly from the verified MSI
 //!   `InstallDir` (`HKLM\Software\HousecatTaskMan\InstallDir`) rather than
-//!   trusting arbitrary `--relaunch` command-line paths, and launches TaskCat
-//!   de-elevated through the desktop Explorer shell unless administrator
-//!   startup is enabled.
+//!   trusting arbitrary `--relaunch` command-line paths, verifies that both
+//!   `HousecatTaskMan` and `HousecatWatchdog` services and the relaunched
+//!   `housecat-taskman.exe` application have genuinely respawned, and keeps the
+//!   completion window visible long enough for clear user confirmation.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -27,10 +28,16 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eframe::egui::{self, Color32, RichText};
-use wtm_core::{ServiceState, list_services, start_service, stop_service};
+use wtm_core::{Sampler, ServiceState, list_services, start_service, stop_service};
 use wtm_sys::control::{Access, ProcessHandle};
+use wtm_sys::window::InstanceLock;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const UPDATER_MUTEX: &str = r"Local\HousecatTaskManUpdaterActive";
+const MIN_SERVICE_VERIFY_DISPLAY: Duration = Duration::from_millis(1100);
+const GUI_STABILITY_WINDOW: Duration = Duration::from_millis(1200);
+const POST_DONE_HOLD: Duration = Duration::from_millis(2800);
+
 const BG_SURFACE: Color32 = Color32::from_rgb(20, 23, 31);
 const BG_BORDER: Color32 = Color32::from_rgb(46, 52, 68);
 const ACCENT: Color32 = Color32::from_rgb(249, 115, 22);
@@ -42,18 +49,22 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(154, 163, 180);
 #[derive(Parser, Debug, Clone)]
 #[command(name = "hck-updater", about = "TaskCat Updater")]
 struct Args {
-    /// Path to the downloaded `.msi` installer.
+    /// Path to the downloaded `.msi` installer (required unless `--post-install`).
     #[arg(long)]
-    msi: PathBuf,
-    /// Mandatory expected 64-hex-character SHA-256 of the `.msi`.
-    #[arg(long)]
+    msi: Option<PathBuf>,
+    /// Mandatory expected 64-hex-character SHA-256 of the `.msi` (required unless `--post-install`).
+    #[arg(long, default_value = "")]
     sha256: String,
     /// Installed `housecat-taskman.exe` path (validated against verified `InstallDir`).
     #[arg(long)]
-    relaunch: PathBuf,
-    /// Target version label (e.g. `3.0.0`).
+    relaunch: Option<PathBuf>,
+    /// Target version label (e.g. `3.2.7`).
     #[arg(long, default_value = "")]
     version: String,
+    /// Post-install verification & relaunch handoff invoked after `InstallFinalize`
+    /// if no primary updater window is currently active.
+    #[arg(long)]
+    post_install: bool,
 }
 
 #[derive(Clone)]
@@ -85,10 +96,16 @@ struct UpdaterApp {
     hwnd: Option<isize>,
     behind_fullscreen: bool,
     pushed_back_once: bool,
+    _instance_lock: Option<InstanceLock>,
 }
 
 impl UpdaterApp {
-    fn new(cc: &eframe::CreationContext<'_>, args: Args, behind_fullscreen: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        args: Args,
+        behind_fullscreen: bool,
+        instance_lock: Option<InstanceLock>,
+    ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_SURFACE;
         visuals.window_fill = BG_SURFACE;
@@ -105,13 +122,29 @@ impl UpdaterApp {
             wtm_sys::window::send_to_back(h);
         }
 
-        let state = Arc::new(Mutex::new(ProgressState::default()));
+        let initial = if args.post_install {
+            ProgressState {
+                stage: "Verifying services…".into(),
+                detail: "Confirming TaskCat background services have respawned".into(),
+                progress: 0.80,
+                done: false,
+                error: None,
+            }
+        } else {
+            ProgressState::default()
+        };
+
+        let state = Arc::new(Mutex::new(initial));
         let worker_state = Arc::clone(&state);
         let worker_args = args.clone();
         let ctx = cc.egui_ctx.clone();
 
         std::thread::spawn(move || {
-            run_update_pipeline(worker_args, worker_state, ctx);
+            if worker_args.post_install {
+                verify_services_and_relaunch(&worker_args, &worker_state, &ctx);
+            } else {
+                run_update_pipeline(worker_args, worker_state, ctx);
+            }
         });
 
         let logo_tex = Some(cc.egui_ctx.load_texture(
@@ -128,6 +161,7 @@ impl UpdaterApp {
             hwnd,
             behind_fullscreen,
             pushed_back_once: false,
+            _instance_lock: instance_lock,
         }
     }
 }
@@ -145,10 +179,19 @@ impl eframe::App for UpdaterApp {
 
         if snap.done {
             let started = *self.done_at.get_or_insert_with(Instant::now);
-            if started.elapsed() >= Duration::from_millis(1100) {
+            if started.elapsed() >= POST_DONE_HOLD {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
+        }
+
+        // Prevent accidental or external WM_CLOSE messages from tearing down
+        // the updater window while the MSI, service verification, or GUI
+        // relaunch is still completing.
+        let allow_close = snap.error.is_some()
+            || (snap.done && self.done_at.is_some_and(|t| t.elapsed() >= POST_DONE_HOLD));
+        if ctx.input(|i| i.viewport().close_requested()) && !allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
         let frame = egui::Frame::new()
@@ -174,24 +217,33 @@ impl eframe::App for UpdaterApp {
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
+                        let heading = if snap.done {
+                            "TaskCat Updated"
+                        } else {
+                            "Updating TaskCat"
+                        };
                         ui.label(
-                            RichText::new("Updating TaskCat")
+                            RichText::new(heading)
                                 .size(20.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         if !self.args.version.is_empty() {
                             ui.add_space(4.0);
+                            let badge_color = if snap.done { GOOD } else { ACCENT };
                             egui::Frame::new()
-                                .fill(ACCENT.gamma_multiply(0.18))
+                                .fill(badge_color.gamma_multiply(0.18))
                                 .corner_radius(5.0)
                                 .inner_margin(egui::Margin::symmetric(7, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!("v{}", self.args.version))
-                                            .small()
-                                            .strong()
-                                            .color(ACCENT),
+                                        RichText::new(format!(
+                                            "v{}",
+                                            self.args.version.trim_start_matches('v')
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(badge_color),
                                     );
                                 });
                         }
@@ -297,25 +349,33 @@ fn set_error(state: &Arc<Mutex<ProgressState>>, ctx: &egui::Context, err: String
 
 /// Resolves the authoritative installed `housecat-taskman.exe` binary inside
 /// the verified MSI `InstallDir` (`HKLM\Software\HousecatTaskMan\InstallDir`).
-/// Never trusts arbitrary paths outside `InstallDir`.
-fn verified_installed_gui_exe(requested_relaunch: &Path) -> Option<PathBuf> {
+/// Never trusts arbitrary paths outside an admin/SYSTEM-controlled directory.
+fn verified_installed_gui_exe(requested_relaunch: Option<&Path>) -> Option<PathBuf> {
     if let Some(install_dir) = wtm_core::self_defense::verified_install_dir() {
         let canonical_gui = install_dir.join("housecat-taskman.exe");
         if canonical_gui.is_file() {
             return Some(canonical_gui);
         }
     }
-    // Accept `requested_relaunch` only if it is `housecat-taskman.exe` inside an
-    // admin/SYSTEM-controlled folder.
-    let is_gui_name = requested_relaunch
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("housecat-taskman.exe"));
-    if is_gui_name
-        && requested_relaunch.is_file()
-        && wtm_sys::security::only_admins_control(requested_relaunch).unwrap_or(false)
+    if let Ok(self_exe) = std::env::current_exe()
+        && let Some(parent) = self_exe.parent()
     {
-        return Some(requested_relaunch.to_path_buf());
+        let sibling = parent.join("housecat-taskman.exe");
+        if sibling.is_file() && wtm_sys::security::only_admins_control(&sibling).unwrap_or(false) {
+            return Some(sibling);
+        }
+    }
+    if let Some(requested_relaunch) = requested_relaunch {
+        let is_gui_name = requested_relaunch
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("housecat-taskman.exe"));
+        if is_gui_name
+            && requested_relaunch.is_file()
+            && wtm_sys::security::only_admins_control(requested_relaunch).unwrap_or(false)
+        {
+            return Some(requested_relaunch.to_path_buf());
+        }
     }
     None
 }
@@ -325,6 +385,43 @@ fn parse_expected_sha256(raw: &str) -> Result<[u8; 32], String> {
     wtm_core::update::parse_sha256(trimmed).ok_or_else(|| {
         "Missing or invalid 64-character SHA-256 checksum; update aborted.".to_owned()
     })
+}
+
+/// Returns all currently running `housecat-taskman.exe` PIDs on the machine.
+fn live_gui_pids() -> Vec<u32> {
+    Sampler::new()
+        .sample()
+        .map(|snap| {
+            snap.processes
+                .into_iter()
+                .filter(|p| p.name.eq_ignore_ascii_case("housecat-taskman.exe"))
+                .map(|p| p.pid)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn spawn_gui_direct(gui_exe: &Path) -> bool {
+    let work_dir = gui_exe.parent().unwrap_or_else(|| Path::new("."));
+    Command::new(gui_exe).current_dir(work_dir).spawn().is_ok()
+}
+
+fn cleanup_temp_msi_downloads(explicit_msi: Option<&Path>) {
+    if let Some(p) = explicit_msi {
+        let _ = std::fs::remove_file(p);
+    }
+    let download_dir = std::env::temp_dir().join("HousecatTaskMan-update");
+    if let Ok(entries) = std::fs::read_dir(&download_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+            {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
 }
 
 /// Pre-stops `HousecatWatchdog` and `HousecatTaskMan` cleanly after Self-Defense
@@ -383,7 +480,225 @@ fn pre_stop_services_for_upgrade(state: &Arc<Mutex<ProgressState>>, ctx: &egui::
     }
 }
 
+/// Verifies both `HousecatTaskMan` and `HousecatWatchdog` services have respawned
+/// with active PIDs, clears updater maintenance mode, relaunches
+/// `housecat-taskman.exe`, actively confirms the GUI process spawned and stayed
+/// alive past startup initialization, and transitions to the completion screen.
+fn verify_services_and_relaunch(
+    args: &Args,
+    state: &Arc<Mutex<ProgressState>>,
+    ctx: &egui::Context,
+) {
+    // 1. Verify BOTH HousecatTaskMan and HousecatWatchdog services have respawned.
+    let verify_start = Instant::now();
+    set_state(
+        state,
+        ctx,
+        "Verifying services…",
+        "Waiting for TaskCat Governor & Self-Defense Watchdog to respawn",
+        0.80,
+    );
+
+    let mut service_ok = false;
+    let svc_deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_main_start: Option<Instant> = None;
+    let mut last_wd_start: Option<Instant> = None;
+
+    while Instant::now() < svc_deadline {
+        if let Ok(svcs) = list_services() {
+            let main_svc = svcs
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::MAIN_SERVICE));
+            let wd_svc = svcs
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::WATCHDOG_SERVICE));
+
+            let main_pid =
+                wtm_sys::services::service_pid(wtm_core::self_defense::MAIN_SERVICE).unwrap_or(0);
+            let wd_pid = wtm_sys::services::service_pid(wtm_core::self_defense::WATCHDOG_SERVICE)
+                .unwrap_or(0);
+
+            let main_ok =
+                main_svc.is_some_and(|s| s.state == ServiceState::Running) && main_pid > 0;
+            let wd_ok = wd_svc.is_none_or(|s| s.state == ServiceState::Running && wd_pid > 0);
+
+            if main_ok && wd_ok {
+                service_ok = true;
+                break;
+            }
+            if main_svc.is_some_and(|s| s.state == ServiceState::Stopped)
+                && last_main_start.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+            {
+                last_main_start = Some(Instant::now());
+                let _ = start_service(wtm_core::self_defense::MAIN_SERVICE);
+            }
+            if wd_svc.is_some_and(|s| s.state == ServiceState::Stopped)
+                && last_wd_start.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+            {
+                last_wd_start = Some(Instant::now());
+                let _ = start_service(wtm_core::self_defense::WATCHDOG_SERVICE);
+            }
+        }
+        let elapsed_frac = (verify_start.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0);
+        set_state(
+            state,
+            ctx,
+            "Verifying services…",
+            "Confirming TaskCat Governor & Self-Defense Watchdog have respawned",
+            0.80 + 0.08 * elapsed_frac,
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    if service_ok {
+        set_state(
+            state,
+            ctx,
+            "Verifying services…",
+            "Governor & Self-Defense Watchdog services respawned and active",
+            0.89,
+        );
+    }
+    let verify_elapsed = verify_start.elapsed();
+    if verify_elapsed < MIN_SERVICE_VERIFY_DISPLAY {
+        std::thread::sleep(MIN_SERVICE_VERIFY_DISPLAY - verify_elapsed);
+    }
+
+    // Re-engage Self-Defense once services are verified & operational.
+    wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(false);
+    cleanup_temp_msi_downloads(args.msi.as_deref());
+
+    // 2. Ensure any exiting pre-update `housecat-taskman.exe` instance has finished
+    // releasing the single-instance mutex before launching the updated binary.
+    if !args.post_install {
+        let exit_deadline = Instant::now() + Duration::from_millis(3500);
+        while Instant::now() < exit_deadline && !live_gui_pids().is_empty() {
+            set_state(
+                state,
+                ctx,
+                "Starting TaskCat…",
+                "Waiting for previous TaskCat window to finish closing",
+                0.91,
+            );
+            std::thread::sleep(Duration::from_millis(180));
+        }
+    }
+
+    // 3. Relaunch ONLY the verified installed GUI and actively confirm it respawned.
+    set_state(
+        state,
+        ctx,
+        "Starting TaskCat…",
+        "Launching updated TaskCat application",
+        0.94,
+    );
+
+    let mut gui_ok = !live_gui_pids().is_empty();
+    if !gui_ok && let Some(verified_gui) = verified_installed_gui_exe(args.relaunch.as_deref()) {
+        let want_admin = wtm_core::gui_startup::settings().administrator;
+        let gui_str = verified_gui.to_string_lossy();
+
+        // Attempt 1: Launch de-elevated via Explorer shell (unless admin startup is configured).
+        let mut used_direct = false;
+        if want_admin {
+            used_direct = true;
+            let _ = spawn_gui_direct(&verified_gui);
+        } else if let Err(err) = wtm_sys::shell::launch_as_desktop_user(&gui_str, "")
+            && !wtm_sys::shell::is_timeout(&err)
+        {
+            used_direct = true;
+            let _ = spawn_gui_direct(&verified_gui);
+        }
+
+        let first_wait = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < first_wait {
+            if !live_gui_pids().is_empty() {
+                gui_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // Attempt 2: If Explorer dropped `ShellExecute` right after MSI registration,
+        // spawn `housecat-taskman.exe` directly and wait up to 5 s for its PID.
+        if !gui_ok && !used_direct {
+            set_state(
+                state,
+                ctx,
+                "Starting TaskCat…",
+                "Respawning TaskCat desktop window",
+                0.96,
+            );
+            let _ = spawn_gui_direct(&verified_gui);
+            let second_wait = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < second_wait {
+                if !live_gui_pids().is_empty() {
+                    gui_ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+
+        // Confirm the respawned `housecat-taskman.exe` stays alive across startup
+        // initialization (catching any tail-end single-instance mutex handoff).
+        if gui_ok {
+            set_state(
+                state,
+                ctx,
+                "Starting TaskCat…",
+                "Confirming TaskCat interface is active",
+                0.98,
+            );
+            let stability_deadline = Instant::now() + GUI_STABILITY_WINDOW;
+            while Instant::now() < stability_deadline {
+                std::thread::sleep(Duration::from_millis(200));
+                if live_gui_pids().is_empty() {
+                    gui_ok = false;
+                    break;
+                }
+            }
+            if !gui_ok {
+                let _ = spawn_gui_direct(&verified_gui);
+                let retry_wait = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < retry_wait {
+                    if !live_gui_pids().is_empty() {
+                        gui_ok = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    let ver_label = args.version.trim().trim_start_matches('v');
+    let app_name = if ver_label.is_empty() {
+        "TaskCat".to_owned()
+    } else {
+        format!("TaskCat v{ver_label}")
+    };
+    let detail = match (service_ok, gui_ok) {
+        (true, true) => format!("{app_name} and all background services have respawned."),
+        (false, true) => format!("{app_name} is running (services are finishing startup)."),
+        (true, false) => "Background services are running; open TaskCat from the Start menu.".into(),
+        (false, false) => "Package installed; open TaskCat from the Start menu.".into(),
+    };
+
+    if let Ok(mut s) = state.lock() {
+        s.stage = "Update complete!".to_owned();
+        s.detail = detail;
+        s.progress = 1.0;
+        s.done = true;
+    }
+    ctx.request_repaint();
+}
+
 fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::Context) {
+    let Some(msi_path) = args.msi.as_deref() else {
+        set_error(&state, &ctx, "Missing --msi installer path; update aborted.".into());
+        return;
+    };
     // 1. Validate mandatory SHA-256 argument up front before touching Self-Defense.
     let expected_sha = match parse_expected_sha256(&args.sha256) {
         Ok(digest) => digest,
@@ -403,7 +718,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
         "Locking package and checking SHA-256 & publisher signature",
         0.10,
     );
-    let mut msi_lock = match wtm_sys::crypto::open_read_locked(&args.msi) {
+    let mut msi_lock = match wtm_sys::crypto::open_read_locked(msi_path) {
         Ok(f) => f,
         Err(e) => {
             set_error(&state, &ctx, format!("Cannot lock installer for verification: {e}"));
@@ -433,9 +748,9 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     drop(bytes); // Free buffer while keeping `msi_lock` file handle held!
 
     // 3. Re-verify Authenticode `publisher_policy` against the currently installed GUI binary.
-    if let Some(installed_gui) = verified_installed_gui_exe(&args.relaunch) {
+    if let Some(installed_gui) = verified_installed_gui_exe(args.relaunch.as_deref()) {
         let cur_pub = wtm_core::update::publisher(&installed_gui);
-        let upd_pub = wtm_core::update::publisher(&args.msi);
+        let upd_pub = wtm_core::update::publisher(msi_path);
         if let Err(policy_err) = wtm_core::update::publisher_policy(&cur_pub, &upd_pub) {
             set_error(&state, &ctx, policy_err);
             return;
@@ -459,13 +774,13 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
         0.26,
     );
 
-    // 5. Run msiexec silently (/qn /norestart) while `msi_lock` prevents concurrent writes
+    // 5. Run msiexec silently (/qn /norestart) while `msi_lock` prevents concurrent writes.
     let msiexec = wtm_sys::shell::system_directory()
         .map(|d| d.join("msiexec.exe"))
         .unwrap_or_else(|_| PathBuf::from("msiexec.exe"));
     let mut child = match Command::new(&msiexec)
         .args(["/i"])
-        .arg(&args.msi)
+        .arg(msi_path)
         .args(["/qn", "/norestart", "HCK_FROM_UPDATER=1"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
@@ -496,7 +811,7 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
             }
             Ok(None) => {
                 let elapsed = install_start.elapsed().as_secs_f32();
-                let p = 0.24 + (0.54 * (1.0 - (-elapsed / 14.0).exp()));
+                let p = 0.26 + (0.52 * (1.0 - (-elapsed / 12.0).exp()));
                 set_state(
                     &state,
                     &ctx,
@@ -517,82 +832,18 @@ fn run_update_pipeline(args: Args, state: Arc<Mutex<ProgressState>>, ctx: egui::
     // Release the read lock now that msiexec has completed so we can delete the MSI.
     drop(msi_lock);
 
-    // 6. Verify BOTH HousecatTaskMan and HousecatWatchdog services are operational
-    set_state(
-        &state,
-        &ctx,
-        "Verifying services…",
-        "Ensuring TaskCat Governor & Self-Defense Watchdog are running",
-        0.82,
-    );
-    let mut service_ok = false;
-    let svc_deadline = Instant::now() + Duration::from_secs(15);
-    let mut started_main = false;
-    let mut started_wd = false;
-    while Instant::now() < svc_deadline {
-        if let Ok(svcs) = list_services() {
-            let main_svc = svcs
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::MAIN_SERVICE));
-            let wd_svc = svcs
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(wtm_core::self_defense::WATCHDOG_SERVICE));
-
-            let main_ok = main_svc.is_some_and(|s| s.state == ServiceState::Running);
-            let wd_ok = wd_svc.is_none_or(|s| s.state == ServiceState::Running);
-
-            if main_ok && wd_ok {
-                service_ok = true;
-                break;
-            }
-            if !started_main && main_svc.is_some_and(|s| s.state == ServiceState::Stopped) {
-                started_main = true;
-                let _ = start_service(wtm_core::self_defense::MAIN_SERVICE);
-            }
-            if !started_wd && wd_svc.is_some_and(|s| s.state == ServiceState::Stopped) {
-                started_wd = true;
-                let _ = start_service(wtm_core::self_defense::WATCHDOG_SERVICE);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(350));
-    }
-
-    // Re-engage Self-Defense once services are verified & operational
-    wtm_core::self_defense::SelfDefenseState::signal_updater_maintenance(false);
-
-    // 7. Clean up the downloaded MSI and relaunch ONLY the verified installed GUI
-    set_state(
-        &state,
-        &ctx,
-        "Starting TaskCat…",
-        if service_ok {
-            "All services operational — launching TaskCat"
-        } else {
-            "Launching TaskCat"
-        },
-        0.95,
-    );
-    let _ = std::fs::remove_file(&args.msi);
-
-    if let Some(verified_gui) = verified_installed_gui_exe(&args.relaunch) {
-        let want_admin = wtm_core::gui_startup::settings().administrator;
-        let gui_str = verified_gui.to_string_lossy();
-        if want_admin || wtm_sys::shell::launch_as_desktop_user(&gui_str, "").is_err() {
-            let _ = Command::new(&verified_gui).spawn();
-        }
-    }
-
-    if let Ok(mut s) = state.lock() {
-        s.stage = "Update complete!".to_owned();
-        s.detail = "All TaskCat services are running.".to_owned();
-        s.progress = 1.0;
-        s.done = true;
-    }
-    ctx.request_repaint();
+    // 6. Verify both background services and relaunched GUI have respawned.
+    verify_services_and_relaunch(&args, &state, &ctx);
 }
 
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
+    let instance_lock = wtm_core::window::single_instance(UPDATER_MUTEX);
+    if args.post_install && instance_lock.is_none() {
+        // Primary updater window is still active and driving verification + relaunch.
+        return Ok(());
+    }
+
     let behind_fullscreen =
         wtm_sys::window::foreground_fullscreen().is_some_and(|(_, fullscreen)| fullscreen);
     let mut viewport = egui::ViewportBuilder::default()
@@ -617,7 +868,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "TaskCat Updater",
         options,
-        Box::new(move |cc| Ok(Box::new(UpdaterApp::new(cc, args, behind_fullscreen)))),
+        Box::new(move |cc| {
+            Ok(Box::new(UpdaterApp::new(
+                cc,
+                args,
+                behind_fullscreen,
+                instance_lock,
+            )))
+        }),
     )
 }
 
@@ -631,5 +889,28 @@ mod tests {
         assert!(parse_expected_sha256("1234").is_err());
         assert!(parse_expected_sha256(&"z".repeat(64)).is_err());
         assert_eq!(parse_expected_sha256(&"a".repeat(64)).unwrap(), [0xaa; 32]);
+    }
+
+    #[test]
+    fn parses_both_full_update_and_post_install_cli_modes() {
+        let full = Args::try_parse_from([
+            "hck-updater",
+            "--msi",
+            r"C:\Temp\HousecatTaskMan-3.2.7-x64.msi",
+            "--sha256",
+            &"b".repeat(64),
+            "--relaunch",
+            r"C:\Program Files\Housecat TaskMan\housecat-taskman.exe",
+            "--version",
+            "3.2.7",
+        ])
+        .unwrap();
+        assert!(!full.post_install);
+        assert_eq!(full.version, "3.2.7");
+
+        let post = Args::try_parse_from(["hck-updater", "--post-install", "--version", "3.2.7"])
+            .unwrap();
+        assert!(post.post_install);
+        assert_eq!(post.version, "3.2.7");
     }
 }
