@@ -538,6 +538,23 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                 Ok(text) => Response::Text(text),
                 Err(e) => Response::Error(e),
             },
+            Request::StartSignatureUpdate { engine_enabled } => {
+                let (busy, progress, status) =
+                    shared.security.start_signature_update(engine_enabled);
+                Response::SignatureUpdateState {
+                    busy,
+                    progress,
+                    status: status.map(Box::new),
+                }
+            }
+            Request::PollSignatureUpdate => {
+                let (busy, progress, status) = shared.security.poll_signature_update();
+                Response::SignatureUpdateState {
+                    busy,
+                    progress,
+                    status: status.map(Box::new),
+                }
+            }
         };
         write_frame(&mut conn, &response)?;
     }

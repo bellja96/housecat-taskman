@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use wtm_sys::control::{Access, ProcessHandle};
@@ -235,24 +235,70 @@ fn candidate_signature_dirs() -> Vec<PathBuf> {
 }
 
 pub fn engine_db_dir() -> Option<PathBuf> {
-    // Prefer whichever directory already holds downloaded .cvd/.cld files.
-    for dir in candidate_signature_dirs() {
+    // Prefer the authoritative machine-wide ProgramData database when populated,
+    // or whichever candidate directory holds the newest downloaded .cvd/.cld files.
+    let mut best: Option<(u64, PathBuf)> = None;
+    for dir in [system_signatures_dir(), user_signatures_dir()]
+        .into_iter()
+        .flatten()
+    {
         let db = dir.join("engine").join("db");
         if !list_db_files_in(&db).is_empty() {
-            return Some(db);
+            let mtime = newest_mtime_in(&db, &["cvd", "cld", "cud"]);
+            if best.as_ref().is_none_or(|(prev_m, _)| mtime > *prev_m) {
+                best = Some((mtime, db));
+            }
         }
+    }
+    if let Some((_, db)) = best {
+        return Some(db);
     }
     Some(signatures_dir()?.join("engine").join("db"))
 }
 
 /// Ensures a valid, self-contained updater config and database directory exist
-/// so signature updates work without manual `.conf` editing.
+/// so signature updates work without manual `.conf` editing. When running
+/// unelevated standalone (without `wtm-service`) against an empty user database
+/// folder while `%ProgramData%\HousecatTaskMan\signatures\engine\db` already has
+/// definitions on disk, seeds the user folder from `%ProgramData%` to avoid a
+/// redundant 113 MiB full download.
 pub fn ensure_engine_config() -> Result<(PathBuf, PathBuf), String> {
-    let base = signatures_dir()
-        .ok_or_else(|| "Signature directory unavailable".to_owned())?
-        .join("engine");
+    let primary_root =
+        signatures_dir().ok_or_else(|| "Signature directory unavailable".to_owned())?;
+    let base = primary_root.join("engine");
     let db = base.join("db");
     fs::create_dir_all(&db).map_err(|e| format!("cannot create signature db dir: {e}"))?;
+
+    if list_db_files_in(&db).is_empty()
+        && let Some(sys_root) = system_signatures_dir()
+        && sys_root != primary_root
+    {
+        let sys_db = sys_root.join("engine").join("db");
+        if !list_db_files_in(&sys_db).is_empty()
+            && let Ok(entries) = fs::read_dir(&sys_db)
+        {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                if lower == "freshclam.dat"
+                    || lower.ends_with(".cvd")
+                    || lower.ends_with(".cld")
+                    || lower.ends_with(".cud")
+                    || lower.ends_with(".sign")
+                {
+                    let dst = db.join(&name);
+                    if !dst.exists() {
+                        let _ = fs::copy(&src, &dst);
+                    }
+                }
+            }
+        }
+    }
+
     let conf = base.join("updater.conf");
     let db_str = db.to_string_lossy();
     let contents = format!(
@@ -542,17 +588,38 @@ pub fn migrate_and_purge_legacy_yara_files() {
             }
         }
     }
+
+    // Clean up any empty orphaned `%LOCALAPPDATA%\HousecatTaskMan\signatures\engine`
+    // directory when `%ProgramData%\HousecatTaskMan\signatures\engine\db` is populated.
+    if let (Some(sys), Some(usr)) = (system_signatures_dir(), user_signatures_dir())
+        && sys != usr
+        && !list_db_files_in(&sys.join("engine").join("db")).is_empty()
+        && list_db_files_in(&usr.join("engine").join("db")).is_empty()
+    {
+        let _ = fs::remove_dir_all(usr.join("engine"));
+    }
 }
 
 fn find_yara_feed_file(feed_id: &str) -> Option<PathBuf> {
     let fname = format!("{feed_id}.hcky");
-    for dir in candidate_signature_dirs() {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for dir in [system_signatures_dir(), user_signatures_dir()]
+        .into_iter()
+        .flatten()
+    {
         let p = dir.join("yara").join(&fname);
         if p.is_file() {
-            return Some(p);
+            let mtime = fs::metadata(&p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            if best.as_ref().is_none_or(|(prev_m, _)| mtime > *prev_m) {
+                best = Some((mtime, p));
+            }
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 #[derive(Clone)]
@@ -1120,6 +1187,7 @@ pub fn update_signatures_with_progress(
                 Ok((conf, db_dir)) => {
                     let mut cmd = Command::new(&bin);
                     cmd.arg(format!("--config-file={}", conf.display()))
+                        .arg("--stdout")
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .creation_flags(CREATE_NO_WINDOW);
@@ -1128,48 +1196,72 @@ pub fn update_signatures_with_progress(
                     }
                     match cmd.spawn() {
                         Ok(mut child) => {
+                            // CRITICAL: Drain stdout and stderr concurrently on dedicated
+                            // reader threads so `freshclam.exe` (~1.71 MiB of `\r`-delimited
+                            // progress lines during initial database downloads) can never fill
+                            // Windows's 4 KiB pipe buffer and deadlock `WriteFile(stdout)`.
+                            let live = Arc::new(Mutex::new(FreshclamLiveState::new()));
+                            let out_handle = child
+                                .stdout
+                                .take()
+                                .map(|out| spawn_freshclam_drainer(out, Arc::clone(&live), false));
+                            let err_handle = child
+                                .stderr
+                                .take()
+                                .map(|err| spawn_freshclam_drainer(err, Arc::clone(&live), true));
+
+                            let started_at = Instant::now();
+                            let mut prev_disk_bytes = recursive_dir_bytes(&db_dir);
                             let mut ticks = 0u32;
+                            let mut timed_out = false;
+                            let mut exit_ok = false;
+
                             loop {
                                 match child.try_wait() {
-                                    Ok(Some(_)) => {
-                                        if let Ok(out) = child.wait_with_output() {
-                                            if out.status.success() {
-                                                engine_updated = now;
-                                                reload_resident_daemon();
-                                                messages.push(
-                                                    "Signature database up to date".to_owned(),
-                                                );
-                                            } else {
-                                                let combined = format!(
-                                                    "{}\n{}",
-                                                    String::from_utf8_lossy(&out.stderr),
-                                                    String::from_utf8_lossy(&out.stdout)
-                                                );
-                                                let snippet = combined
-                                                    .lines()
-                                                    .find(|l| !l.trim().is_empty())
-                                                    .unwrap_or("updater exited with an error");
-                                                messages.push(format!(
-                                                    "Signature database: {snippet}"
-                                                ));
-                                            }
-                                        }
+                                    Ok(Some(status)) => {
+                                        exit_ok = status.success();
                                         break;
                                     }
                                     Ok(None) => {
                                         ticks = ticks.saturating_add(1);
-                                        let creep = 1.0 - (-f64::from(ticks) * 0.045).exp() as f32;
-                                        let frac = base_frac + (end_frac - base_frac) * 0.9 * creep;
-                                        let files = list_db_files_in(&db_dir);
-                                        let total_mb: f64 = files
-                                            .iter()
-                                            .map(|f| f.bytes as f64)
-                                            .sum::<f64>()
-                                            / (1024.0 * 1024.0);
-                                        let detail = if total_mb > 0.1 {
+                                        let disk_bytes = recursive_dir_bytes(&db_dir);
+                                        let (sub_frac, live_detail, idle_secs) = {
+                                            let mut st = live
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if disk_bytes != prev_disk_bytes {
+                                                prev_disk_bytes = disk_bytes;
+                                                st.last_activity = Instant::now();
+                                            }
+                                            (
+                                                st.sub_fraction,
+                                                st.detail.clone(),
+                                                st.last_activity.elapsed().as_secs(),
+                                            )
+                                        };
+
+                                        if idle_secs > 120
+                                            || started_at.elapsed() > Duration::from_secs(600)
+                                        {
+                                            timed_out = true;
+                                            let _ = child.kill();
+                                            let _ = child.wait();
+                                            break;
+                                        }
+
+                                        let frac = if let Some(sf) = sub_frac {
+                                            base_frac + (end_frac - base_frac) * 0.96 * sf
+                                        } else {
+                                            let creep =
+                                                1.0 - (-f64::from(ticks) * 0.04).exp() as f32;
+                                            base_frac + (end_frac - base_frac) * 0.85 * creep
+                                        };
+                                        let total_mb = disk_bytes as f64 / (1024.0 * 1024.0);
+                                        let detail = if !live_detail.is_empty() {
+                                            live_detail
+                                        } else if total_mb > 0.1 {
                                             format!(
-                                                "Syncing malware definitions ({:.1} MiB stored)…",
-                                                total_mb
+                                                "Syncing malware definitions ({total_mb:.1} MiB on disk)…"
                                             )
                                         } else {
                                             "Downloading malware definition packages…".into()
@@ -1179,7 +1271,7 @@ pub fn update_signatures_with_progress(
                                             detail,
                                             step: db_step,
                                             total_steps,
-                                            fraction: frac.clamp(base_frac, 0.95),
+                                            fraction: frac.clamp(base_frac, 0.96),
                                         });
                                         std::thread::sleep(Duration::from_millis(120));
                                     }
@@ -1188,6 +1280,35 @@ pub fn update_signatures_with_progress(
                                         break;
                                     }
                                 }
+                            }
+
+                            if let Some(h) = out_handle {
+                                let _ = h.join();
+                            }
+                            if let Some(h) = err_handle {
+                                let _ = h.join();
+                            }
+
+                            if timed_out {
+                                messages.push(
+                                    "Signature database mirror timed out (using cached definitions)"
+                                        .to_owned(),
+                                );
+                            } else if exit_ok {
+                                engine_updated = now;
+                                reload_resident_daemon();
+                                messages.push("Signature database up to date".to_owned());
+                            } else {
+                                let st = live
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let snippet = st
+                                    .error_lines
+                                    .last()
+                                    .or_else(|| st.summary_lines.last())
+                                    .map(String::as_str)
+                                    .unwrap_or("updater exited with an error");
+                                messages.push(format!("Signature database: {snippet}"));
                             }
                         }
                         Err(e) => messages.push(format!("Signature updater error: {e}")),
@@ -1212,8 +1333,9 @@ pub fn update_signatures_with_progress(
     let yara_mtime = if yara_updated > 0 {
         yara_updated
     } else {
-        candidate_signature_dirs()
+        [system_signatures_dir(), user_signatures_dir()]
             .into_iter()
+            .flatten()
             .map(|d| newest_mtime_in(&d.join("yara"), &["hcky"]))
             .max()
             .unwrap_or(0)
@@ -1243,6 +1365,229 @@ pub fn update_signatures_with_progress(
         engine_updated_at_unix: engine_mtime,
         last_message: messages.join(" · "),
     }
+}
+
+struct FreshclamLiveState {
+    current_db: String,
+    completed_dbs: usize,
+    detail: String,
+    sub_fraction: Option<f32>,
+    last_activity: Instant,
+    summary_lines: Vec<String>,
+    error_lines: Vec<String>,
+}
+
+impl FreshclamLiveState {
+    fn new() -> Self {
+        Self {
+            current_db: String::new(),
+            completed_dbs: 0,
+            detail: String::new(),
+            sub_fraction: None,
+            last_activity: Instant::now(),
+            summary_lines: Vec::with_capacity(16),
+            error_lines: Vec::with_capacity(8),
+        }
+    }
+
+    fn ingest_line(&mut self, raw: &str, is_stderr: bool) {
+        let line = raw.trim();
+        if line.is_empty() {
+            return;
+        }
+        self.last_activity = Instant::now();
+
+        // Parse `\r`-delimited `Time: 1.8s, ETA: 0m 11s [====>   ] 9.14MiB/22.36MiB` frames
+        // in place without storing millions of bytes of progress bars in memory.
+        if line.starts_with("Time:")
+            && let Some(bracket_end) = line.rfind(']')
+        {
+            let tail = line[bracket_end + 1..].trim();
+            if let Some((done_s, total_s)) = tail.split_once('/') {
+                let done_s = done_s.trim();
+                let total_s = total_s.trim();
+                if let (Some(done_b), Some(total_b)) = (
+                    parse_freshclam_unit_bytes(done_s),
+                    parse_freshclam_unit_bytes(total_s),
+                ) && total_b > 0.0
+                {
+                    let file_frac = (done_b / total_b).clamp(0.0, 1.0) as f32;
+                    let overall = ((self.completed_dbs.min(2) as f32) + file_frac) / 3.0;
+                    self.sub_fraction = Some(overall.clamp(0.02, 0.98));
+                    self.detail = if self.current_db.is_empty() {
+                        format!("Downloading malware definitions ({done_s} / {total_s})…")
+                    } else {
+                        format!("Downloading {} ({done_s} / {total_s})…", self.current_db)
+                    };
+                    return;
+                }
+            }
+            return;
+        }
+
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("daily database available")
+            || lower.contains("daily incremental")
+            || (lower.contains("retrieving") && lower.contains("daily"))
+        {
+            self.current_db = "daily.cvd".into();
+            self.detail = "Downloading daily.cvd malware definitions…".into();
+        } else if lower.contains("main database available")
+            || lower.contains("main incremental")
+            || (lower.contains("retrieving") && lower.contains("main"))
+        {
+            self.current_db = "main.cvd".into();
+            self.detail = "Downloading main.cvd malware definitions…".into();
+        } else if lower.contains("bytecode database available")
+            || lower.contains("bytecode incremental")
+            || (lower.contains("retrieving") && lower.contains("bytecode"))
+        {
+            self.current_db = "bytecode.cvd".into();
+            self.detail = "Downloading bytecode.cvd malware definitions…".into();
+        } else if lower.contains("testing database") {
+            let label = if self.current_db.is_empty() {
+                "downloaded"
+            } else {
+                self.current_db.as_str()
+            };
+            self.detail = format!("Verifying {label} signature package…");
+        } else if lower.contains("daily.cvd updated")
+            || lower.contains("daily.cld updated")
+            || lower.contains("daily.cvd database is up-to-date")
+            || lower.contains("daily.cld database is up-to-date")
+        {
+            self.completed_dbs = self.completed_dbs.max(1);
+            self.sub_fraction = Some((self.completed_dbs as f32 / 3.0).clamp(0.33, 0.99));
+            self.detail = "Daily definitions verified — checking main database…".into();
+        } else if lower.contains("main.cvd updated")
+            || lower.contains("main.cld updated")
+            || lower.contains("main.cvd database is up-to-date")
+            || lower.contains("main.cld database is up-to-date")
+        {
+            self.completed_dbs = self.completed_dbs.max(2);
+            self.sub_fraction = Some((self.completed_dbs as f32 / 3.0).clamp(0.66, 0.99));
+            self.detail = "Main definitions verified — checking bytecode database…".into();
+        } else if lower.contains("bytecode.cvd updated")
+            || lower.contains("bytecode.cld updated")
+            || lower.contains("bytecode.cvd database is up-to-date")
+            || lower.contains("bytecode.cld database is up-to-date")
+        {
+            self.completed_dbs = 3;
+            self.sub_fraction = Some(0.99);
+            self.detail = "All malware definition packages verified.".into();
+        }
+
+        if is_stderr || lower.starts_with("error:") || lower.starts_with("warning:") {
+            if self.error_lines.len() >= 32 {
+                self.error_lines.remove(0);
+            }
+            self.error_lines.push(line.to_owned());
+        } else {
+            if self.summary_lines.len() >= 32 {
+                self.summary_lines.remove(0);
+            }
+            self.summary_lines.push(line.to_owned());
+        }
+    }
+}
+
+fn parse_freshclam_unit_bytes(token: &str) -> Option<f64> {
+    let t = token.trim();
+    for (suffix, mult) in [
+        ("GiB", 1024.0 * 1024.0 * 1024.0),
+        ("MiB", 1024.0 * 1024.0),
+        ("KiB", 1024.0),
+        ("GB", 1_000_000_000.0),
+        ("MB", 1_000_000.0),
+        ("KB", 1_000.0),
+        ("B", 1.0),
+    ] {
+        if let Some(num) = t.strip_suffix(suffix) {
+            let val: f64 = num.trim().parse().ok()?;
+            if val.is_finite() && val >= 0.0 {
+                return Some(val * mult);
+            }
+        }
+    }
+    None
+}
+
+fn drain_freshclam_stream(
+    mut reader: impl Read,
+    shared: &Arc<Mutex<FreshclamLiveState>>,
+    is_stderr: bool,
+) {
+    let mut buf = [0u8; 4096];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !line_buf.is_empty() {
+                            let s = String::from_utf8_lossy(&line_buf);
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.ingest_line(&s, is_stderr);
+                            }
+                            line_buf.clear();
+                        }
+                    } else if line_buf.len() < 8192 {
+                        line_buf.push(b);
+                    }
+                }
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        let s = String::from_utf8_lossy(&line_buf);
+        if let Ok(mut guard) = shared.lock() {
+            guard.ingest_line(&s, is_stderr);
+        }
+    }
+}
+
+fn spawn_freshclam_drainer(
+    reader: impl Read + Send + 'static,
+    shared: Arc<Mutex<FreshclamLiveState>>,
+    is_stderr: bool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(if is_stderr {
+            "freshclam-stderr".into()
+        } else {
+            "freshclam-stdout".into()
+        })
+        .spawn(move || drain_freshclam_stream(reader, &shared, is_stderr))
+        .expect("spawn freshclam pipe drainer")
+}
+
+/// Counts bytes inside `db` including `freshclam`'s active `tmp.*` staging
+/// subdirectories so partial download progress is visible on disk immediately.
+fn recursive_dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::metadata(&p) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir()
+                && let Ok(sub) = fs::read_dir(&p)
+            {
+                for sub_entry in sub.flatten() {
+                    if let Ok(sm) = fs::metadata(sub_entry.path())
+                        && sm.is_file()
+                    {
+                        total = total.saturating_add(sm.len());
+                    }
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Scans a file or directory using YARA-X rules and (when enabled) the bundled
@@ -1909,5 +2254,41 @@ rule YARA_Forge_Core_Sample {
         let mid = corrupted.len() / 2;
         corrupted[mid] ^= 0xFF;
         assert!(extract_yar_from_zip(&corrupted, 64 * 1024).is_err());
+    }
+
+    #[test]
+    fn freshclam_progress_parser_and_pipe_drainer_handle_megabyte_cr_streams_without_deadlock() {
+        let shared = Arc::new(Mutex::new(FreshclamLiveState::new()));
+        let mut stream = Vec::with_capacity(512 * 1024);
+        stream.extend_from_slice(
+            b"ClamAV update process started\ndaily database available for download (remote version: 28224)\n",
+        );
+        // Simulate >4,000 `\r`-delimited progress lines (>320 KiB, 80x larger than
+        // Windows's 4 KiB pipe buffer) followed by database verification and main.cvd.
+        for i in 1..=4000u32 {
+            let mib = (f64::from(i) / 4000.0) * 22.36;
+            let frame = format!("Time: 1.2s, ETA: 0m 10s [=====>    ] {mib:.2}MiB/22.36MiB\r");
+            stream.extend_from_slice(frame.as_bytes());
+        }
+        stream.extend_from_slice(
+            b"\nTesting database: 'C:\\db\\tmp\\daily.cvd' ...\ndaily.cvd updated (version: 28224)\n",
+        );
+        stream.extend_from_slice(
+            b"main database available for download (remote version: 63)\nTime: 2.0s, ETA: 0m 08s [===>  ] 42.50MiB/85.00MiB\r",
+        );
+
+        let handle = spawn_freshclam_drainer(std::io::Cursor::new(stream), Arc::clone(&shared), false);
+        handle.join().unwrap();
+
+        let st = shared.lock().unwrap();
+        assert_eq!(st.current_db, "main.cvd");
+        assert_eq!(st.completed_dbs, 1);
+        assert_eq!(st.detail, "Downloading main.cvd (42.50MiB / 85.00MiB)…");
+        let sf = st.sub_fraction.expect("sub_fraction parsed");
+        assert!((sf - 0.50).abs() < 0.02, "expected ~0.50, got {sf}");
+        assert!(
+            st.summary_lines.len() <= 32,
+            "summary buffer stays strictly bounded"
+        );
     }
 }

@@ -1376,6 +1376,50 @@ impl SecurityCenterState {
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let ctx_prog = ctx.clone();
+
+            // Prefer running Housecat Security Updates inside `wtm-service` (`LocalSystem`)
+            // over IPC whenever the service is reachable so unelevated and elevated GUI
+            // sessions always update the single canonical `%ProgramData%\HousecatTaskMan\signatures`
+            // database without duplicating 113 MiB into `%LOCALAPPDATA%`.
+            if let Ok(mut client) = wtm_ipc::Client::connect()
+                && let Ok(wtm_ipc::Response::SignatureUpdateState {
+                    mut busy,
+                    mut progress,
+                    mut status,
+                }) = client.call(&wtm_ipc::Request::StartSignatureUpdate {
+                    engine_enabled: clam_on,
+                })
+            {
+                loop {
+                    if let Some(p) = progress.take() {
+                        let _ = tx_prog.send(WorkerEvent::SignatureUpdateProgress(p));
+                        ctx_prog.request_repaint();
+                    }
+                    if !busy {
+                        let final_status = status
+                            .map(|b| *b)
+                            .unwrap_or_else(wtm_core::av::current_signature_status);
+                        let _ = tx.send(WorkerEvent::SignaturesUpdated(final_status));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    match client.call(&wtm_ipc::Request::PollSignatureUpdate) {
+                        Ok(wtm_ipc::Response::SignatureUpdateState {
+                            busy: next_busy,
+                            progress: next_prog,
+                            status: next_status,
+                        }) => {
+                            busy = next_busy;
+                            progress = next_prog;
+                            status = next_status;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            // Standalone / portable `Mode::Local` fallback when `wtm-service` is offline.
             let status = wtm_core::av::update_signatures_with_progress(clam_on, move |p| {
                 let _ = tx_prog.send(WorkerEvent::SignatureUpdateProgress(p));
                 ctx_prog.request_repaint();

@@ -30,7 +30,7 @@ pub const SERVICE_NAME: &str = "HousecatTaskMan";
 /// nobody else can serve its name alongside the service.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;IU)";
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// A service answered Hello with a different protocol version.
 #[derive(Debug)]
@@ -153,6 +153,13 @@ pub enum Request {
     /// Admin-authenticated Security Center control executed by `wtm-service`
     /// as `LocalSystem` (protocol 21).
     SecurityControl(SecurityAction),
+    /// Starts (or joins an in-flight) `LocalSystem` signature & YARA feed update
+    /// inside `wtm-service` into `%ProgramData%\HousecatTaskMan\signatures` (protocol 24).
+    StartSignatureUpdate {
+        engine_enabled: bool,
+    },
+    /// Polls live progress and completion status of the service signature updater (protocol 24).
+    PollSignatureUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +310,12 @@ pub enum Response {
     SecurityChanged {
         revision: u64,
         report: Box<ServiceSecurityReport>,
+    },
+    /// Live state of the `LocalSystem` signature & YARA feed updater (protocol 24).
+    SignatureUpdateState {
+        busy: bool,
+        progress: Option<wtm_core::av::SignatureUpdateProgress>,
+        status: Option<Box<wtm_core::av::SignatureStatus>>,
     },
 }
 

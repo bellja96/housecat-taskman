@@ -11,11 +11,12 @@
 //! whenever no counters, events, holds, or settings have changed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wtm_core::ProcessInfo;
+use wtm_core::av::{SignatureStatus, SignatureUpdateProgress};
 use wtm_core::heuristics::{
     HeuristicExceptions, HeuristicLog, HeuristicLogEntry, Severity, analyze_processes,
     collect_tree_pids_to_hold, resume_pids, suspend_pids, terminate_pids,
@@ -45,11 +46,22 @@ struct Inner {
     last_stats_fingerprint: (u64, u64, u64, usize, u64, u64, usize, usize),
 }
 
+#[derive(Default)]
+struct SigUpdateShared {
+    busy: bool,
+    progress: Option<SignatureUpdateProgress>,
+    last_status: Option<SignatureStatus>,
+    last_run_at: Option<Instant>,
+    last_schedule_probe: Option<Instant>,
+}
+
 pub struct SecurityHub {
     active_in_service: bool,
     revision: Arc<AtomicU64>,
     inner: Mutex<Inner>,
     events: Mutex<Option<EventLog>>,
+    sig_updater: Arc<Mutex<SigUpdateShared>>,
+    needs_rule_reload: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for SecurityHub {
@@ -71,6 +83,8 @@ impl Default for SecurityHub {
             revision: Arc::new(AtomicU64::new(1)),
             inner: Mutex::new(Inner::default()),
             events: Mutex::new(None),
+            sig_updater: Arc::new(Mutex::new(SigUpdateShared::default())),
+            needs_rule_reload: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -158,6 +172,97 @@ impl SecurityHub {
         }
     }
 
+    /// Starts (or joins an already running) `LocalSystem` signature & YARA update
+    /// inside `wtm-service` so unelevated and elevated clients share one
+    /// canonical `%ProgramData%\HousecatTaskMan\signatures` store.
+    pub fn start_signature_update(
+        &self,
+        requested_engine_enabled: bool,
+    ) -> (
+        bool,
+        Option<SignatureUpdateProgress>,
+        Option<SignatureStatus>,
+    ) {
+        let rt_engine_on = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .realtime
+                .as_ref()
+                .map(|rt| rt.config().engine_enabled)
+                .unwrap_or(false)
+        };
+        let engine_enabled = requested_engine_enabled || rt_engine_on;
+        let total_steps =
+            wtm_core::av::YARA_COMMUNITY_FEEDS.len() + 1 + if engine_enabled { 2 } else { 1 };
+
+        let mut st = self
+            .sig_updater
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.busy {
+            return (true, st.progress.clone(), st.last_status.clone());
+        }
+        let initial_prog = SignatureUpdateProgress {
+            stage: "Starting Housecat Security Updates…".into(),
+            detail: "Connecting to signature and YARA rule feeds…".into(),
+            step: 0,
+            total_steps,
+            fraction: 0.03,
+        };
+        st.busy = true;
+        st.last_run_at = Some(Instant::now());
+        st.progress = Some(initial_prog.clone());
+        let prev_status = st.last_status.clone();
+        drop(st);
+
+        let sig_arc = Arc::clone(&self.sig_updater);
+        let reload_flag = Arc::clone(&self.needs_rule_reload);
+        let rev_arc = Arc::clone(&self.revision);
+
+        let _ = std::thread::Builder::new()
+            .name("service-sig-updater".into())
+            .spawn(move || {
+                let sig_prog = Arc::clone(&sig_arc);
+                let status =
+                    wtm_core::av::update_signatures_with_progress(engine_enabled, move |p| {
+                        let mut g = sig_prog.lock().unwrap_or_else(PoisonError::into_inner);
+                        g.progress = Some(p);
+                    });
+                {
+                    let mut g = sig_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.busy = false;
+                    g.progress = None;
+                    g.last_run_at = Some(Instant::now());
+                    g.last_status = Some(status);
+                }
+                reload_flag.store(true, Ordering::Release);
+                rev_arc.fetch_add(1, Ordering::AcqRel);
+            });
+
+        (true, Some(initial_prog), prev_status)
+    }
+
+    pub fn poll_signature_update(
+        &self,
+    ) -> (
+        bool,
+        Option<SignatureUpdateProgress>,
+        Option<SignatureStatus>,
+    ) {
+        if self.needs_rule_reload.swap(false, Ordering::AcqRel) {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(rt) = &guard.realtime {
+                rt.reload_rules();
+            }
+            self.bump_revision();
+        }
+        let st = self
+            .sig_updater
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (st.busy, st.progress.clone(), st.last_status.clone())
+    }
+
     /// Evaluates behavioral threat heuristics once per service tick (when live)
     /// and auto-resumes protection once a timed pause expires.
     pub fn on_tick(
@@ -167,6 +272,62 @@ impl SecurityHub {
         paths: &HashMap<(u32, i64), String>,
         cmdlines: &HashMap<(u32, i64), String>,
     ) {
+        if self.needs_rule_reload.swap(false, Ordering::AcqRel) {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(rt) = &guard.realtime {
+                rt.reload_rules();
+            }
+            self.bump_revision();
+        }
+        if live_mode {
+            let should_trigger = {
+                let mut st = self
+                    .sig_updater
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if st.busy
+                    || st
+                        .last_schedule_probe
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                {
+                    false
+                } else {
+                    st.last_schedule_probe = Some(Instant::now());
+                    let hourly = Duration::from_secs(3600);
+                    if let Some(last) = st.last_run_at {
+                        last.elapsed() >= hourly
+                            && SecuritySettings::load().auto_update_signatures_hourly
+                    } else {
+                        let settings = SecuritySettings::load();
+                        if !settings.auto_update_signatures_hourly {
+                            st.last_run_at = Some(Instant::now());
+                            false
+                        } else {
+                            let cur = wtm_core::av::current_signature_status();
+                            let latest = cur.yara_updated_at_unix.max(cur.engine_updated_at_unix);
+                            let missing = cur.yara_community_count == 0
+                                || (settings.clamav_enabled && cur.engine_db_files.is_empty());
+                            let now_u = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs());
+                            if !missing && latest > 0 && now_u.saturating_sub(latest) < 3600 {
+                                let age = Duration::from_secs(now_u.saturating_sub(latest));
+                                st.last_run_at = Some(
+                                    Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    }
+                }
+            };
+            if should_trigger {
+                let clam_on = SecuritySettings::load().clamav_enabled;
+                let _ = self.start_signature_update(clam_on);
+            }
+        }
         let mut changed = false;
         let mut alerts_to_log = Vec::new();
         {

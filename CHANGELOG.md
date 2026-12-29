@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.8] - 2026-12-29
+
+### Fixed
+
+- **Fixed Housecat Security Updates Signature Database Hang at Step 8/9 (`88%`)**:
+  - Fixed a 4 KiB Windows anonymous-pipe deadlock in `update_signatures_with_progress` where `freshclam.exe` was spawned with piped `stdout`/`stderr` (~1.71 MiB of `\r`-delimited progress output during initial `daily.cvd`/`main.cvd` downloads) without concurrent reader threads, causing `freshclam.exe` to block in `WriteFile(stdout)` at Step 8/9 (`88%`).
+  - Added dedicated concurrent `stdout`/`stderr` drainer threads, real-time `freshclam` MiB download/verification progress parsing (`Downloading daily.cvd (X MiB / Y MiB)…`, `Verifying main.cvd signature package…`), recursive staging-directory byte tracking, and a bounded inactivity/overall stall timeout.
+  - Routed GUI **Housecat Security Updates** (and automatic 24/7 hourly checks) through `wtm-service` (`LocalSystem`) over IPC so unelevated GUI sessions update the canonical `%ProgramData%\HousecatTaskMan\signatures` store directly without re-downloading 113 MiB into an empty `%LOCALAPPDATA%` shadow directory.
+
 ## [3.2.7] - 2026-12-28
 
 ### Fixed

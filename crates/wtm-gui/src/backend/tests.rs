@@ -1270,6 +1270,13 @@
                 report: Box::new(wtm_ipc::ServiceSecurityReport::default()),
             },
             Request::SecurityControl(_) => Response::Text("ok".into()),
+            Request::StartSignatureUpdate { .. } | Request::PollSignatureUpdate => {
+                Response::SignatureUpdateState {
+                    busy: false,
+                    progress: None,
+                    status: None,
+                }
+            }
         })
     }
 
@@ -1783,6 +1790,13 @@
                 report: Box::new(wtm_ipc::ServiceSecurityReport::default()),
             },
             Request::SecurityControl(_) => Response::Error("refused".into()),
+            Request::StartSignatureUpdate { .. } | Request::PollSignatureUpdate => {
+                Response::SignatureUpdateState {
+                    busy: false,
+                    progress: None,
+                    status: None,
+                }
+            }
         });
 
         let mut w = worker();
