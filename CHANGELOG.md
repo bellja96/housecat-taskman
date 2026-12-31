@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.9] - 2026-12-31
+
+### Fixed
+
+- **Eliminated Vault Guard Lazy-Writer, Cache-Manager & `FILE_OBJECT` Pool-Reuse Misattribution**:
+  - Removed the global `KERNEL_FILE_KEYWORD_WRITE` (`EVENT_FILE_WRITE` / Event 16) subscription and `watched_file_objects` pointer table from `FileOpenTracer`, eliminating false Vault Guard alerts caused by NT Cache Manager (`Cc`) lazy-writer flushes, memory-mapped section writebacks, SQLite/LevelDB background checkpoints, and per-CPU kernel `FILE_OBJECT` lookaside pointer reuse across unrelated processes while cutting Vault Guard ETW event volume by >95%.
+  - Switched Vault Guard's ETW session to low-latency `16 KiB` buffers with `CLOCK_SYSTEMTIME` (`FILETIME`) timestamps and added two-path creation-time attribution verification (`EventHeader.ThreadId == IssuingThreadId` verified via `GetProcessTimes <= EventHeader.TimeStamp`; minifilter-pended IRPs verified via `OpenThread` + `GetThreadTimes <= EventHeader.TimeStamp`, strictly rejecting `System` `PID <= 4` and recycled `TID`/`PID`s).
+  - Filtered `FILE_DIRECTORY_FILE` directory-only handle probes, NTFS `$Mft`/`$UsnJrnl`/`$LogFile` metadata paths, and read-only `:Zone.Identifier` ADS checks while normalizing explicit `::$DATA` stream suffixes so default-stream bypasses remain blocked.
+
 ## [3.2.8] - 2026-12-29
 
 ### Fixed

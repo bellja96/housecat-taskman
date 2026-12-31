@@ -597,7 +597,16 @@ fn build_active_rules(custom: &[CustomVaultRule]) -> Vec<ActiveVaultRule> {
 /// root) targets sensitive credentials, cookies, DPAPI `Local State`, tokens,
 /// or session databases rather than benign cache/font/crashpad files.
 pub fn is_sensitive_vault_subpath(rel_lower: &str, guard_all_files: bool) -> bool {
+    let rel_lower = rel_lower
+        .trim_end_matches("::$data")
+        .trim_end_matches(['\\', '/']);
     if rel_lower.is_empty() {
+        return false;
+    }
+    if rel_lower.ends_with(":zone.identifier")
+        || rel_lower.ends_with(":encryptable")
+        || rel_lower.ends_with(":favicon")
+    {
         return false;
     }
     // Never trigger on benign crash reports, HTTP/shader/font caches, or web extensions.
@@ -1354,7 +1363,9 @@ impl Drop for VaultGuardEngine {
 }
 
 fn vault_worker_loop(shared: Arc<SharedVaultState>, rx: mpsc::Receiver<FileOpenEvent>) {
-    let mut pid_cache: HashMap<u32, PidIdentity> = HashMap::new();
+    // Keyed by `(pid, process_create_filetime)` so PID recycling never hits a
+    // stale cached identity and cached lookups require zero extra path syscalls.
+    let mut pid_cache: HashMap<(u32, i64), PidIdentity> = HashMap::new();
 
     while !shared.stop.load(Ordering::Relaxed) {
         let ev = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -1397,32 +1408,31 @@ fn vault_worker_loop(shared: Arc<SharedVaultState>, rx: mpsc::Receiver<FileOpenE
             continue;
         }
 
-        // Resolve and cache PID executable path & Authenticode signature
-        let ident = if let Some(cached) = pid_cache.get(&ev.pid) {
-            // Re-verify image path cheaply in case PID was recycled
-            let still_same = ProcessHandle::open(ev.pid, Access::QUERY)
-                .ok()
-                .and_then(|h| h.image_path().ok())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&cached.exe_path));
-            if still_same {
-                Some(cached.clone())
-            } else {
-                let fresh = inspect_pid_identity(ev.pid);
-                if let Some(f) = &fresh {
-                    if pid_cache.len() >= MAX_PID_AUTH_CACHE {
-                        pid_cache.clear();
-                    }
-                    pid_cache.insert(ev.pid, f.clone());
-                }
-                fresh
-            }
+        // Open process and verify its creation FILETIME predates the kernel ETW
+        // event timestamp (50 ms coarse-clock tolerance) so a process spawned
+        // after an earlier process exited and recycled its PID is never blamed.
+        let Ok(proc_handle) = ProcessHandle::open(ev.pid, Access::QUERY) else {
+            continue;
+        };
+        let Ok(proc_created) = proc_handle.create_time() else {
+            continue;
+        };
+        if ev.timestamp_filetime > 0 && proc_created > ev.timestamp_filetime.saturating_add(500_000)
+        {
+            continue;
+        }
+
+        // Resolve and cache PID executable path & Authenticode signature by `(pid, create_time)`.
+        let cache_key = (ev.pid, proc_created);
+        let ident = if let Some(cached) = pid_cache.get(&cache_key) {
+            Some(cached.clone())
         } else {
             let fresh = inspect_pid_identity(ev.pid);
             if let Some(f) = &fresh {
                 if pid_cache.len() >= MAX_PID_AUTH_CACHE {
                     pid_cache.clear();
                 }
-                pid_cache.insert(ev.pid, f.clone());
+                pid_cache.insert(cache_key, f.clone());
             }
             fresh
         };
@@ -1552,6 +1562,8 @@ mod tests {
     #[test]
     fn sensitive_vault_subpaths_flag_cookies_and_keys_but_ignore_shader_and_http_caches() {
         assert!(is_sensitive_vault_subpath(r"default\network\cookies", false));
+        assert!(is_sensitive_vault_subpath(r"default\network\cookies::$data", false));
+        assert!(!is_sensitive_vault_subpath(r"default\network\cookies:zone.identifier", false));
         assert!(is_sensitive_vault_subpath(r"default\login data", false));
         assert!(is_sensitive_vault_subpath(r"local state", false));
         assert!(is_sensitive_vault_subpath(r"profile 1\local storage\leveldb\000005.ldb", false));

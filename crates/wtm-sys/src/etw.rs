@@ -49,6 +49,9 @@ const MAX_BUFFERS: u32 = 64;
 const FLUSH_SECONDS: u32 = 1;
 /// `WNODE_HEADER::ClientContext`: timestamps from the performance counter.
 const CLOCK_QPC: u32 = 1;
+/// `WNODE_HEADER::ClientContext`: timestamps in 100-ns `FILETIME` system time
+/// (directly comparable to `GetThreadTimes` / `GetProcessTimes`).
+const CLOCK_SYSTEMTIME: u32 = 2;
 
 /// An `EVENT_TRACE_PROPERTIES` followed by space for the two names ETW
 /// writes after it, in a buffer aligned for the structure.
@@ -283,7 +286,27 @@ impl Session {
     /// behind by an earlier run (sessions outlive a killed process) is
     /// stopped first.
     pub fn start(name: &str) -> crate::Result<Self> {
-        Self::open(name, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_FLAG(0))
+        Self::open(
+            name,
+            EVENT_TRACE_REAL_TIME_MODE,
+            EVENT_TRACE_FLAG(0),
+            CLOCK_QPC,
+            BUFFER_KB,
+        )
+    }
+
+    /// Starts a low-latency real-time session stamped with `FILETIME` system
+    /// timestamps (`ClientContext = 2`) and smaller `buffer_kb` buffers so
+    /// caller thread/process creation times can be validated directly against
+    /// `EVENT_HEADER::TimeStamp`.
+    pub fn start_low_latency_filetime(name: &str, buffer_kb: u32) -> crate::Result<Self> {
+        Self::open(
+            name,
+            EVENT_TRACE_REAL_TIME_MODE,
+            EVENT_TRACE_FLAG(0),
+            CLOCK_SYSTEMTIME,
+            buffer_kb.clamp(4, 64),
+        )
     }
 
     /// A kernel (system logger) session with the classic kernel event
@@ -293,19 +316,27 @@ impl Session {
             name,
             EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE,
             EVENT_TRACE_FLAG(flags),
+            CLOCK_QPC,
+            BUFFER_KB,
         )
     }
 
-    fn open(name: &str, mode: u32, flags: EVENT_TRACE_FLAG) -> crate::Result<Self> {
+    fn open(
+        name: &str,
+        mode: u32,
+        flags: EVENT_TRACE_FLAG,
+        clock: u32,
+        buffer_kb: u32,
+    ) -> crate::Result<Self> {
         let name = wide(name);
         let start = || {
             let mut props = Properties::new();
             let p = props.get();
             p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-            p.Wnode.ClientContext = CLOCK_QPC;
+            p.Wnode.ClientContext = clock;
             p.LogFileMode = mode;
             p.EnableFlags = flags;
-            p.BufferSize = BUFFER_KB;
+            p.BufferSize = buffer_kb;
             p.MinimumBuffers = MIN_BUFFERS;
             p.MaximumBuffers = MAX_BUFFERS;
             p.FlushTimer = FLUSH_SECONDS;
