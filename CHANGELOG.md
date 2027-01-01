@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.5] - 2027-01-01
+
+### Changed
+
+- **Skip Redundant PawnIO Driver Setup on Upgrades**:
+  - Added an `HKLM\SYSTEM\CurrentControlSet\Services\PawnIO` MSI `RegistrySearch` check (`PAWNIO_INSTALLED`) so upgrades skip re-running `PawnIO_setup.exe` when the signed PawnIO hardware sensor driver is already installed on the system, speeding up background MSI upgrades and ensuring zero extra installer helper processes run.
+
 ## [4.0.4] - 2027-01-01
 
 ### Fixed
