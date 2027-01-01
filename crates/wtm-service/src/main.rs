@@ -18,6 +18,7 @@ mod device_keys;
 mod engine;
 mod events;
 mod executor;
+mod focus_services;
 mod hardware;
 mod history;
 mod ipc_server;
@@ -25,8 +26,7 @@ mod logging;
 mod rescue;
 mod security_hub;
 mod service;
-#[cfg(feature = "telegram")]
-mod telegram;
+mod discord;
 
 #[cfg(test)]
 mod test_util {
@@ -53,7 +53,11 @@ use clap::{Parser, Subcommand};
 use crate::ipc_server::EngineMsg;
 
 #[derive(Parser)]
-#[command(name = "wtm-service", version, about = "Housecat TaskMan governor service")]
+#[command(
+    name = "wtm-service",
+    version,
+    about = "TaskCat performance and security service"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

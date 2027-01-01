@@ -27,7 +27,14 @@ enum Tab {
     Performance,
     Disks,
     Sensors,
-    Governor,
+    #[serde(
+        alias = "Governor",
+        alias = "Limits",
+        alias = "Cores",
+        alias = "AppPower",
+        alias = "KillList"
+    )]
+    Focus,
     Events,
     History,
     Startup,
@@ -35,12 +42,8 @@ enum Tab {
     Services,
     Network,
     Ports,
-    Limits,
-    KillList,
     Settings,
     About,
-    Cores,
-    AppPower,
     Toolkit,
     SecurityOverview,
     PacketTrace,
@@ -69,6 +72,8 @@ impl Tab {
                 | Self::SecurityUpdates
                 | Self::SecuritySettings
                 | Self::Toolkit
+                | Self::Focus
+                | Self::Events
                 | Self::Settings
                 | Self::About
         )
@@ -95,13 +100,13 @@ pub enum UiMode {
     Advanced,
 }
 
-/// Navigation follows the 3 pillars: Monitor, Secure, Optimize (+ Housecat).
-const NAV: [(Tab, crate::navigation::Icon, &str); 25] = {
+/// Navigation follows the 4 primary Command Deck pillars: Monitor, Security, Optimize, Performance (+ TaskCat).
+const NAV: [(Tab, crate::navigation::Icon, &str); 21] = {
     use crate::navigation::Icon as I;
     [
         (Tab::Overview, I::Overview, "Overview"),
         (Tab::Processes, I::Processes, "Processes"),
-        (Tab::Performance, I::Performance, "Performance"),
+        (Tab::Performance, I::Performance, "Resources"),
         (Tab::Disks, I::Disk, "Disks"),
         (Tab::Hardware, I::Cpu, "Hardware specifications"),
         (Tab::Services, I::Services, "Services"),
@@ -111,16 +116,12 @@ const NAV: [(Tab, crate::navigation::Icon, &str); 25] = {
         (Tab::SecurityOverview, I::Shield, "Security overview"),
         (Tab::PacketTrace, I::Network, "Firewall"),
         (Tab::VirusScanner, I::Shield, "Anti-Virus"),
-        (Tab::VaultGuard, I::Shield, "Vault Guard"),
+        (Tab::VaultGuard, I::Shield, "Data Defence"),
         (Tab::ThreatHeuristics, I::Events, "Threat heuristics"),
         (Tab::SecurityUpdates, I::History, "Security Updates"),
         (Tab::SecuritySettings, I::Settings, "Security settings"),
         (Tab::Toolkit, I::Toolkit, "Toolkit & Optimizer"),
-        (Tab::Governor, I::Shield, "Governor"),
-        (Tab::Limits, I::Limits, "Limits"),
-        (Tab::Cores, I::Cpu, "Cores"),
-        (Tab::AppPower, I::Power, "App power"),
-        (Tab::KillList, I::Stop, "Kill list"),
+        (Tab::Focus, I::Power, "Focus Modes"),
         (Tab::Events, I::Events, "Events"),
         (Tab::Settings, I::Settings, "Settings"),
         (Tab::About, I::About, "About"),
@@ -163,8 +164,7 @@ struct UiState {
     onboarding: crate::onboarding::View,
     numeric_tray: crate::numeric_tray::Preferences,
     experience: crate::experience::View,
-    rules: crate::rules::View,
-    governor_rules: bool,
+    focus: crate::focus_view::FocusView,
     incidents: crate::incidents::View,
     history_incidents: bool,
     packages: crate::packages::View,
@@ -219,13 +219,7 @@ struct UiState {
     history_session: Option<u64>,
     selected_service: Option<String>,
     config: crate::settings::ConfigView,
-    telegram: crate::telegram_settings::TelegramView,
-    ai_settings: crate::ai_assistant::AiSettingsView,
-    ai: crate::ai_assistant::AiChat,
-    limits: crate::limits_tab::LimitsView,
-    cores: crate::cores_view::CoresView,
-    app_power: crate::app_power_view::AppPowerView,
-    kill: crate::kill_tab::KillView,
+    discord: crate::discord_settings::DiscordView,
     ports: crate::ports_tab::PortsView,
     disks: crate::disks_tab::DisksView,
     /// The panic confirmation is open.
@@ -640,8 +634,7 @@ impl Default for UiState {
             numeric_tray: crate::numeric_tray::Preferences::default(),
             experience: crate::experience::View::default(),
             file_locks: crate::file_locks::View::default(),
-            rules: crate::rules::View::default(),
-            governor_rules: false,
+            focus: crate::focus_view::FocusView::default(),
             incidents: crate::incidents::View::default(),
             history_incidents: false,
             packages: crate::packages::View::default(),
@@ -685,13 +678,7 @@ impl Default for UiState {
             history_session: None,
             selected_service: None,
             config: crate::settings::ConfigView::default(),
-            telegram: crate::telegram_settings::TelegramView::default(),
-            ai_settings: Default::default(),
-            ai: Default::default(),
-            limits: crate::limits_tab::LimitsView::default(),
-            cores: crate::cores_view::CoresView::default(),
-            app_power: crate::app_power_view::AppPowerView::default(),
-            kill: crate::kill_tab::KillView::default(),
+            discord: crate::discord_settings::DiscordView::default(),
             ports: crate::ports_tab::PortsView::default(),
             disks: crate::disks_tab::DisksView::default(),
             panic: false,
@@ -1134,6 +1121,23 @@ impl eframe::App for App {
                                         .strong(),
                                 )
                                 .on_hover_text(crate::overview::game_text(game));
+                            } else if let Some(focus) = data
+                                .status
+                                .as_ref()
+                                .map(|s| &s.focus)
+                                .filter(|f| {
+                                    f.config.enabled && f.active_mode != wtm_policy::FocusMode::General
+                                })
+                            {
+                                ui.label(
+                                    RichText::new(format!("⚡ {} Focus", focus.active_mode.label()))
+                                        .color(crate::theme::text_color(
+                                            ui,
+                                            crate::theme::ACCENT,
+                                        ))
+                                        .strong(),
+                                )
+                                .on_hover_text(focus.active_mode.tagline());
                             }
                             if let Some(rescue) =
                                 data.status.as_ref().and_then(|s| s.rescue_core.as_ref())
@@ -1335,9 +1339,7 @@ impl eframe::App for App {
                         if let Some(sel) = &selected {
                             details_panel(ui, &data, snap, sel, &mut intents);
                         } else {
-                            if crate::workspace_inspector::show(ui, &data) {
-                                state.ai.open_system();
-                            }
+                            crate::workspace_inspector::show(ui, &data);
                         }
                     });
                     let fill = ui.visuals().panel_fill;
@@ -1401,7 +1403,11 @@ impl eframe::App for App {
                     ui.multiply_opacity(STALE_OPACITY);
                 }
                 if state.tab == Tab::Settings {
-                    crate::settings::page_bar(ui, &mut state.config.page);
+                    crate::settings::page_bar_for_mode(
+                        ui,
+                        &mut state.config.page,
+                        state.ui_mode == UiMode::Advanced,
+                    );
                 }
                 let scroll_page = match state.tab {
                     Tab::Settings => state.config.page.scrolls(),
@@ -1410,11 +1416,7 @@ impl eframe::App for App {
                         state.tab,
                         Tab::Overview
                             | Tab::Sensors
-                            | Tab::Governor
-                            | Tab::Limits
-                            | Tab::Cores
-                            | Tab::AppPower
-                            | Tab::KillList
+                            | Tab::Focus
                             | Tab::Hardware
                             | Tab::InstalledApps
                     ),
@@ -1560,28 +1562,13 @@ impl eframe::App for App {
                     Tab::Sensors => {
                         service_cmds.extend(crate::sensors::sensors(ui, &data, &mut state.sensors))
                     }
-                    Tab::Governor => {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::theme::choice(
-                                ui,
-                                &mut state.governor_rules,
-                                false,
-                                crate::i18n::tr("Protection status"),
-                            );
-                            crate::theme::choice(
-                                ui,
-                                &mut state.governor_rules,
-                                true,
-                                crate::i18n::tr("Rules and profiles"),
-                            );
-                        });
-                        if state.governor_rules {
-                            if let Some(cmd) = state.rules.show(ui, &data) {
-                                service_cmds.push(cmd);
-                            }
-                        } else {
-                            governor(ui, &data, &mut intents);
-                        }
+                    Tab::Focus => {
+                        service_cmds.extend(crate::focus_view::focus_tab(
+                            ui,
+                            &data,
+                            &mut state.focus,
+                            &mut intents,
+                        ));
                     }
                     Tab::Containers => {
                         crate::container_alerts::notices(ui, &mut data.container_alerts);
@@ -1613,14 +1600,8 @@ impl eframe::App for App {
                             if let Some(process) = state.incidents.show(ui, &data) {
                                 intents.push(Intent::Reveal(process));
                             }
-                        } else {
-                            if views::app_history(ui, &data, &mut state.history) {
-                                state.history_dirty = true;
-                            }
-                            if let Some((app, cores)) = state.history.limit_request.take() {
-                                state.limits.prefill_cores(&app, cores);
-                                state.tab = Tab::Limits;
-                            }
+                        } else if views::app_history(ui, &data, &mut state.history) {
+                            state.history_dirty = true;
                         }
                     }
                     Tab::Startup => {
@@ -1854,35 +1835,6 @@ impl eframe::App for App {
                             crate::about::Asked::Nothing => {}
                         }
                     }
-                    Tab::Limits => {
-                        service_cmds.extend(crate::limits_tab::limits_tab(
-                            ui,
-                            &data,
-                            &mut state.limits,
-                        ));
-                    }
-                    Tab::Cores => {
-                        service_cmds.extend(crate::cores_view::cores_tab(
-                            ui,
-                            &data,
-                            &mut state.cores,
-                        ));
-                    }
-                    Tab::AppPower => {
-                        service_cmds.extend(crate::app_power_view::app_power_tab(
-                            ui,
-                            &data,
-                            &mut state.app_power,
-                        ));
-                    }
-                    Tab::KillList => {
-                        service_cmds.extend(crate::kill_tab::kill_tab(
-                            ui,
-                            &data,
-                            &mut state.kill,
-                            &mut state.panic,
-                        ));
-                    }
                     Tab::Settings => match state.config.page {
                         crate::settings::Page::Appearance => {
                             crate::theme::option_group(ui, crate::i18n::tr("Language and theme"));
@@ -1927,15 +1879,12 @@ impl eframe::App for App {
                                 state.tab = Tab::Sensors;
                             }
                         }
-                        crate::settings::Page::Telegram => {
-                            service_cmds.extend(crate::telegram_settings::telegram(
+                        crate::settings::Page::Discord => {
+                            service_cmds.extend(crate::discord_settings::discord(
                                 ui,
                                 &data,
-                                &mut state.telegram,
+                                &mut state.discord,
                             ));
-                        }
-                        crate::settings::Page::Ai => {
-                            crate::ai_assistant::settings(ui, &mut state.ai_settings);
                         }
                         crate::settings::Page::Service | crate::settings::Page::File => {
                             service_cmds.extend(crate::settings::settings(
@@ -2030,8 +1979,7 @@ impl eframe::App for App {
                     state.tab = Tab::InstalledApps;
                 }
                 Destination::Rules => {
-                    state.tab = Tab::Governor;
-                    state.governor_rules = true;
+                    state.tab = Tab::Focus;
                 }
                 Destination::History => {
                     state.tab = Tab::History;
@@ -2041,10 +1989,6 @@ impl eframe::App for App {
         }
         quick_navigation(&ctx, state);
         state.installed_apps.dialog(&ctx);
-        if crate::ai_assistant::chat_window(&ctx, &mut state.ai) {
-            state.tab = Tab::Settings;
-            state.config.page = crate::settings::Page::Ai;
-        }
         match crate::find_view::window(&ctx, &mut state.processes.find, &data) {
             Some(crate::find_view::FindAction::Search(query)) => {
                 backend.send(UiCommand::Find(Some(query)));
@@ -2467,12 +2411,9 @@ impl eframe::App for App {
             Tab::Services => Some((Panel::Services, Duration::from_secs(5))),
             Tab::History => None,
             Tab::Startup => Some((Panel::Startup, Duration::from_secs(10))),
-            Tab::Settings
-            | Tab::Limits
-            | Tab::Cores
-            | Tab::AppPower
-            | Tab::Overview
-            | Tab::KillList => Some((Panel::Config, Duration::from_secs(30))),
+            Tab::Settings | Tab::Focus | Tab::Overview => {
+                Some((Panel::Config, Duration::from_secs(30)))
+            }
             // The panic button needs the kill list on every tab.
             _ if service_mode => Some((Panel::Config, Duration::from_secs(30))),
             _ => None,
@@ -2570,14 +2511,6 @@ impl eframe::App for App {
                     state.processes.reveal(target);
                     state.tab = Tab::Processes;
                 }
-                Intent::AddToKillList(name) => {
-                    state.kill.prefill(&name, "");
-                    state.tab = Tab::KillList;
-                }
-                Intent::LimitApp(name) => {
-                    state.limits.prefill(&name);
-                    state.tab = Tab::Limits;
-                }
                 Intent::ShowContainers => state.tab = Tab::Containers,
                 Intent::ShowSensors => state.tab = Tab::Sensors,
                 Intent::CustomizeOverview => {
@@ -2606,7 +2539,6 @@ impl eframe::App for App {
                 }
                 Intent::MemoryMap(target) => backend.send(UiCommand::MemoryMap(target)),
                 Intent::Threads(target) => backend.send(UiCommand::Threads(target)),
-                Intent::AskAi(target) => state.ai.open_process(target),
                 Intent::Network(target, block) => {
                     let path = backend
                         .data()

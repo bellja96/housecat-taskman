@@ -32,9 +32,12 @@ pub struct Paths {
     pub config: PathBuf,
     pub logs: PathBuf,
     pub history: PathBuf,
-    /// Telegram bot settings (holds the bot token).
-    #[cfg(feature = "telegram")]
-    pub telegram: PathBuf,
+    /// Discord channel webhook alert settings (holds the webhook URL).
+    pub discord: PathBuf,
+    /// Automated Performance Focus Mode preferences (`focus.json`).
+    pub focus: PathBuf,
+    /// Crash-safe lease of allowlisted Windows services paused by Focus Modes.
+    pub focus_lease: PathBuf,
     /// The power plan in use before game mode or a `[[while_running]]`
     /// entry switched it, while it is switched.
     pub power_plan: PathBuf,
@@ -63,8 +66,9 @@ impl Paths {
             config: data_dir.join("config.toml"),
             logs: data_dir.join("logs"),
             history: data_dir.join("history.sqlite"),
-            #[cfg(feature = "telegram")]
-            telegram: data_dir.join("telegram.toml"),
+            discord: data_dir.join("discord.toml"),
+            focus: data_dir.join("focus.json"),
+            focus_lease: data_dir.join("focus-services-lease.json"),
             power_plan: data_dir.join("power-plan.txt"),
             placement: data_dir.join("placement.json"),
             pipe: wtm_ipc::PIPE_NAME.to_owned(),
@@ -214,6 +218,25 @@ fn status(
         }),
         power: Box::new(power.clone()),
         config_error: None,
+        focus: Default::default(),
+    }
+}
+
+fn build_focus_state(
+    focus: &wtm_policy::FocusEngine,
+    services: &crate::focus_services::FocusServiceKeeper,
+    fullscreen: bool,
+) -> wtm_ipc::FocusState {
+    wtm_ipc::FocusState {
+        config: focus.config().clone(),
+        active_mode: focus.active_mode(),
+        detected_mode: focus.detected_mode(),
+        trigger_app: focus.trigger_app().map(str::to_owned),
+        foreground_boosted: focus.is_foreground_boosted(),
+        calmed_processes: focus.calmed_count(),
+        paused_services: services.paused_labels(),
+        high_perf_plan_active: focus.wants_high_perf_plan(),
+        keep_display_awake: focus.wants_display_awake(fullscreen),
     }
 }
 
@@ -287,19 +310,15 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         }
     };
 
-    #[cfg(feature = "telegram")]
-    let telegram_stop = Arc::new(AtomicBool::new(false));
-    #[cfg(feature = "telegram")]
-    if let Err(e) = crate::telegram::spawn(
-        paths.telegram.clone(),
+    let discord_stop = Arc::new(AtomicBool::new(false));
+    if let Err(e) = crate::discord::spawn(
+        paths.discord.clone(),
         shared.clone(),
-        #[cfg(feature = "telegram-control")]
-        tx.clone(),
-        telegram_stop.clone(),
+        discord_stop.clone(),
     ) {
         shared
             .events
-            .warn(None, format!("Telegram bot unavailable: {e}"));
+            .warn(None, format!("Discord webhook notifier unavailable: {e}"));
     }
     let mut sampler = Sampler::new();
     // Network bytes per process (ETW). The session name carries our PID so a
@@ -317,6 +336,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
     // Dry run: when each swarm's cleanup was last reported.
     let mut swarm_previewed: HashMap<String, Instant> = HashMap::new();
     let mut executor = Executor::new(config.dry_run, shared.events.clone());
+    executor.set_focus_live(live_security);
     let mut rescue = Rescue::new(
         config.reserve.clone(),
         config.dry_run,
@@ -363,6 +383,13 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
     // The foreground window covers its monitor.
     let mut fullscreen = false;
     let mut game_mode = GameMode::new(config.game_mode.clone());
+    let mut focus_engine =
+        wtm_policy::FocusEngine::new(wtm_policy::FocusPolicyConfig::load(&paths.focus));
+    let mut focus_services = crate::focus_services::FocusServiceKeeper::start(
+        paths.focus_lease.clone(),
+        shared.events.clone(),
+        live_security,
+    );
     // The plan active before game mode or an entry switched it; one left
     // by a crash is put back first.
     restore_saved_plan(&paths.power_plan, &mut |line| {
@@ -374,6 +401,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         config.dry_run,
         shared.events.clone(),
     );
+    let mut focus_power_was_active = false;
     let mut app_power = wtm_policy::AppPower::new(config.while_running.clone());
     let mut power_status = wtm_ipc::PowerStatus::default();
     let mut last_snapshot: Option<Arc<Snapshot>> = None;
@@ -414,6 +442,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                     let _ = reply.send(outcomes);
                     shared.publish_status(Status {
                         config_error: config_error.clone(),
+                        focus: build_focus_state(&focus_engine, &focus_services, fullscreen),
                         ..status(
                             &config,
                             paths,
@@ -429,6 +458,11 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                 Ok(EngineMsg::Foreground(pid, full)) => {
                     foreground = Some((pid, Instant::now()));
                     fullscreen = full;
+                }
+                Ok(EngineMsg::FocusConfig(new_focus_cfg)) => {
+                    focus_engine.set_config(new_focus_cfg);
+                    // Trigger an immediate sampling & status refresh so the UI sees the mode change right away.
+                    next_tick = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => break,
             }
@@ -592,15 +626,69 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         cmdline_cache.retain(|k, _| live.contains(k));
 
         let now = Instant::now();
+        let active_fg_pid = foreground
+            .filter(|(_, at)| at.elapsed() < FOREGROUND_TTL)
+            .map(|(pid, _)| pid);
         let (keys, app) = foreground_keys(foreground, &snap.processes);
+        let fg_path = active_fg_pid
+            .and_then(|pid| snap.processes.iter().find(|p| p.pid == pid))
+            .and_then(|p| cached_path(&mut paths_cache, p));
+        // Resolve running screen-recording, streaming, and screenshare processes
+        // (including install-path matches for Medal.TV, OBS, Discord, etc. and child encoders)
+        // so they are never deprioritized by Game Mode, Focus Modes, or CPU Governor.
+        let mut capture_paths: HashMap<(u32, i64), String> = HashMap::new();
+        for p in &snap.processes {
+            if p.session_id != 0
+                && p.pid > 4
+                && (p.cpu_percent >= 1.0 || wtm_policy::is_screen_capture_or_comms(&p.name, None))
+                && let Some(img) = cached_path(&mut paths_cache, p)
+            {
+                capture_paths.insert((p.pid, p.create_time), img);
+            }
+        }
+        let capture_exempt = wtm_policy::collect_capture_and_comms_keys(&snap.processes, |p| {
+            capture_paths
+                .get(&(p.pid, p.create_time))
+                .map(String::as_str)
+        });
         memory_guard.set_foreground(keys.clone());
         let game = app
             .clone()
             .filter(|_| fullscreen)
             .map(|name| (name, keys.clone()));
-        governor.set_foreground(keys);
+        governor.set_foreground(keys.clone());
+        governor.set_capture_exempt(capture_exempt.clone());
         foreground_app = app;
         let mut decisions = governor.tick(now, &snap);
+        let (focus_decisions, focus_change) = focus_engine.tick(
+            wtm_policy::FocusTickInput {
+                foreground_pid: active_fg_pid,
+                foreground_name: foreground_app.as_deref(),
+                foreground_path: fg_path.as_deref(),
+                foreground_keys: &keys,
+                fullscreen,
+                capture_exempt_keys: Some(&capture_exempt),
+            },
+            &snap.processes,
+        );
+        decisions.extend(focus_decisions);
+        if let Some(fc) = focus_change {
+            let suffix = fc
+                .trigger_app
+                .as_deref()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default();
+            shared.events.info(
+                None,
+                format!("Focus mode: switched to {} focus{suffix}", fc.to.label()),
+            );
+        }
+        // Focus Modes are governed by `FocusPolicyConfig::enabled` (enabled by default)
+        // when running in the live service.
+        focus_services.sync(
+            focus_engine.desired_paused_services(),
+            !live_security && config.dry_run,
+        );
         decisions.extend(memory_guard.tick(now, &snap));
         if config.insights.enabled {
             decisions.extend(insights.tick(&snap.processes, &config.insights));
@@ -626,7 +714,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         }
         // So does the sensor helper, unless it is driving a fan.
         shared.hardware.stop_if_idle(HARDWARE_IDLE);
-        let (calm, change) = game_mode.tick(game, &snap.processes);
+        let (calm, change) = game_mode.tick_with_exempt(game, &snap.processes, &capture_exempt);
         decisions.extend(calm);
         if let Some(change) = change {
             game_changed(&change, &shared.events);
@@ -635,9 +723,21 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
             started.1.elapsed().as_secs(),
             snap.processes.iter().map(|p| p.name.as_str()),
         );
-        let game_plan = (config.game_mode.power_plan && game_mode.game().is_some())
+        let focus_wants_plan = focus_engine.wants_high_perf_plan();
+        let focus_wants_awake = focus_engine.wants_display_awake(fullscreen);
+        let focus_power_active = live_security && (focus_wants_plan || focus_wants_awake);
+        keeper.set_dry_run(config.dry_run && !focus_power_active && !focus_power_was_active);
+        focus_power_was_active = focus_power_active;
+        let game_plan = ((config.game_mode.power_plan && game_mode.game().is_some())
+            || focus_wants_plan)
             .then_some(wtm_sys::power::HIGH_PERFORMANCE);
-        let awake = wtm_policy::keep_awake(&active);
+        let mut awake = wtm_policy::keep_awake(&active);
+        if focus_wants_awake && awake.is_none() {
+            awake = Some((
+                wtm_policy::KeepAwake::Display,
+                vec![format!("{} Focus", focus_engine.active_mode().label())],
+            ));
+        }
         keeper.tick(
             wtm_policy::choose_plan(game_plan, &active),
             awake_reason(awake.as_ref()),
@@ -690,6 +790,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
             .unwrap_or_else(PoisonError::into_inner) = Some(snap.clone());
         shared.publish_status(Status {
             config_error: config_error.clone(),
+            focus: build_focus_state(&focus_engine, &focus_services, fullscreen),
             ..status(
                 &config,
                 paths,
@@ -707,6 +808,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
     shared
         .events
         .info(None, "stopping; restoring all processes");
+    focus_services.release();
     shared.security.stop();
     shared.hardware.stop();
     executor.restore_all("service stopping");
@@ -726,9 +828,7 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         let _ = h.flush();
     }
     watcher_stop.store(true, Ordering::SeqCst);
-    // Not joined: it may be waiting on Telegram for a few seconds.
-    #[cfg(feature = "telegram")]
-    telegram_stop.store(true, Ordering::SeqCst);
+    discord_stop.store(true, Ordering::SeqCst);
     let _ = watcher.join();
     if let Some(s) = server {
         s.shutdown();

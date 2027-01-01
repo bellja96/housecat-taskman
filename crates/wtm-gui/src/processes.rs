@@ -31,7 +31,17 @@ pub fn limit_labels(status: Option<&wtm_ipc::Status>) -> ManagedMap {
     let mut out = ManagedMap::new();
     let Some(status) = status else { return out };
     for m in &status.managed {
-        let sources: Vec<String> = m.sources.iter().map(crate::i18n::debug).collect();
+        let sources: Vec<String> = m
+            .sources
+            .iter()
+            .map(|s| match s {
+                wtm_policy::Source::Governor => "Auto-balance".to_owned(),
+                wtm_policy::Source::FocusMode | wtm_policy::Source::GameMode => {
+                    "Focus mode".to_owned()
+                }
+                other => crate::i18n::debug(other),
+            })
+            .collect();
         out.insert(
             (m.target.pid, m.target.create_time),
             format!(
@@ -537,12 +547,8 @@ pub enum Intent {
     OpenLocation(ProcessRef),
     /// Scan the process executable with Microsoft Defender.
     DefenderScan(ProcessRef),
-    /// Open the Limits tab with a new limit for this image name.
-    LimitApp(String),
     /// Select the process and show it in the Processes tab.
     Reveal(ProcessRef),
-    /// Open the Kill list tab with a new entry for this image name.
-    AddToKillList(String),
     /// Destructive, for several processes (every instance of an app).
     ConfirmMany(Vec<ProcessRef>, Command),
     /// Open the Ports tab.
@@ -583,8 +589,6 @@ pub enum Intent {
     Threads(Option<ProcessRef>),
     /// Block (`true`) or unblock the program's network access with Windows Firewall.
     Network(ProcessRef, bool),
-    /// Ask the AI assistant what the process is and what to do about it.
-    AskAi(ProcessRef),
     /// Select the process and make sure its details are on screen (Enter).
     Details(ProcessRef),
     /// Ask before restarting the desktop's Explorer.
@@ -1861,7 +1865,7 @@ impl ProcessView {
                 (
                     QuickFilter::Managed,
                     crate::i18n::tr("Managed"),
-                    crate::i18n::tr("Processes with a governor action, manual limit or app budget"),
+                    "Processes with an active Focus Mode adjustment, auto-balance, or manual limit",
                 ),
                 (
                     QuickFilter::NotResponding,
@@ -3148,20 +3152,6 @@ fn app_menu(ui: &mut Ui, g: &AppGroup, procs: &[ProcessInfo], intents: &mut Vec<
     each(ui, crate::i18n::tr("Resume all"), Command::Resume);
     crate::theme::divider(ui);
     if ui
-        .button({
-            let __wtm_i18n_0 = &(g.total.name);
-            crate::i18n::format("Limit all {0}…", std::slice::from_ref(__wtm_i18n_0))
-        })
-        .clicked()
-    {
-        intents.push(Intent::LimitApp(g.total.name.clone()));
-        ui.close();
-    }
-    if ui.button(crate::i18n::tr("Add to kill list…")).clicked() {
-        intents.push(Intent::AddToKillList(g.total.name.clone()));
-        ui.close();
-    }
-    if ui
         .button(
             RichText::new({
                 let __wtm_i18n_0 = &(all.len());
@@ -3397,20 +3387,6 @@ pub fn context_menu(
         ui.close();
     }
     if ui
-        .button({
-            let __wtm_i18n_0 = &(t.name);
-            crate::i18n::format("Limit all {0}…", std::slice::from_ref(__wtm_i18n_0))
-        })
-        .clicked()
-    {
-        intents.push(Intent::LimitApp(t.name.clone()));
-        ui.close();
-    }
-    if ui.button(crate::i18n::tr("Add to kill list…")).clicked() {
-        intents.push(Intent::AddToKillList(t.name.clone()));
-        ui.close();
-    }
-    if ui
         .button(crate::i18n::tr("Block network access"))
         .on_hover_text(crate::i18n::tr(
             "Windows Firewall rules that cut this program off the network; undo in the Network tab",
@@ -3440,16 +3416,6 @@ pub fn context_menu(
             .clicked()
         {
             intents.push(Intent::Dump(t.clone()));
-            ui.close();
-        }
-        if ui
-            .button(crate::i18n::tr("Ask AI about it"))
-            .on_hover_text(crate::i18n::tr(
-                "What it is, whether it is safe and whether to end it, from your AI provider",
-            ))
-            .clicked()
-        {
-            intents.push(Intent::AskAi(t.clone()));
             ui.close();
         }
         if ui.button(crate::i18n::tr("Search online")).clicked() {

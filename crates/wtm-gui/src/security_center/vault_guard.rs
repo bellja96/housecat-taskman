@@ -1,9 +1,9 @@
-//! Dedicated Infostealer Vault Guard tab inside Security Center.
+//! Dedicated Data Defence tab inside Security Center.
 //!
-//! Shows live cookie, credential, token, and game-launcher vault isolation,
-//! interactive Allow Once / Trust App / Block & Terminate prompts when an
-//! unauthorized process touches a protected vault, custom protected folders,
-//! trusted app exceptions, and recent vault activity.
+//! Shows live cookie, credential, token, and game-launcher isolation,
+//! interactive Allow Once / Trust App / Allow always / Block & Terminate prompts
+//! when an unauthorized process touches a protected folder, custom protected
+//! folders, trusted app exceptions, and recent Data Defence activity.
 
 use wtm_core::vault_guard::VaultDecision;
 
@@ -27,23 +27,23 @@ pub fn show_vault_guard(
     let (hero_color, hero_title, hero_sub) = if hold_count > 0 {
         (
             BAD,
-            format!("Vault Guard: {hold_count} Unauthorized Access Blocked"),
+            format!("Data Defence: {hold_count} Unauthorized Access Blocked"),
             "An unfamiliar app tried to read protected cookies, saved logins, or session tokens and was paused.",
         )
     } else if !active {
         (
             WARN,
             if paused {
-                "Vault Guard: Paused".to_owned()
+                "Data Defence: Paused".to_owned()
             } else {
-                "Vault Guard: Off".to_owned()
+                "Data Defence: Off".to_owned()
             },
             "Browser cookies, saved logins, and app tokens are not currently isolated.",
         )
     } else {
         (
             GOOD,
-            "Vault Guard: Active".to_owned(),
+            "Data Defence: Active".to_owned(),
             "Only signed owner browsers, messengers, and launchers can read their own cookies and login tokens.",
         )
     };
@@ -89,7 +89,7 @@ pub fn show_vault_guard(
                     ui.horizontal_wrapped(|ui| {
                         status_badge(
                             ui,
-                            &format!("Guarded vaults: {}", report.protected_vaults.len()),
+                            &format!("Protected apps: {}", report.protected_vaults.len()),
                             GOOD,
                         );
                         status_badge(
@@ -105,7 +105,7 @@ pub fn show_vault_guard(
                         );
                         status_badge(
                             ui,
-                            &format!("Vault accesses checked: {}", report.accesses_inspected),
+                            &format!("Accesses checked: {}", report.accesses_inspected),
                             ACCENT,
                         );
                         status_badge(
@@ -189,7 +189,7 @@ pub fn show_vault_guard(
                                                 .color(crate::theme::text_color(ui, GOOD)),
                                         )
                                         .on_hover_text(
-                                            "Whitelist this application permanently across all Vault Guard folders",
+                                            "Whitelist this application permanently across all Data Defence folders",
                                         )
                                         .clicked()
                                     {
@@ -207,21 +207,21 @@ pub fn show_vault_guard(
             }
 
             // 3. Guarded Browsers, Messengers, Game Launchers & Keys
-            crate::theme::card(ui, "Protected App Vaults", |ui| {
+            crate::theme::card(ui, "Protected App Data", |ui| {
                 ui.weak(
                     "TaskCat automatically detects installed browsers, chat apps, game launchers, and developer keys on this PC and locks their login files to their signed owner app.",
                 );
                 ui.add_space(8.0);
 
                 if report.protected_vaults.is_empty() {
-                    ui.weak("No browser or app vaults detected yet. Add a custom folder below.");
+                    ui.weak("No browser or app folders detected yet. Add a custom folder below.");
                 } else {
                     egui::Grid::new("vault_guard_protected_grid")
                         .num_columns(5)
                         .spacing([14.0, 8.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            ui.strong("App / Vault");
+                            ui.strong("App / Folder");
                             ui.strong("Type");
                             ui.strong("Allowed Owner");
                             ui.strong("Protected Folder");
@@ -294,12 +294,12 @@ pub fn show_vault_guard(
             // 4. Whitelisted & Trusted App Exceptions (when any exist)
             if !report.trusted_exceptions.is_empty() {
                 crate::theme::card(ui, "Whitelisted & Trusted Apps", |ui| {
-                    ui.weak("Apps you whitelisted through Vault Guard ('Allow always' or per-vault trust).");
+                    ui.weak("Apps you whitelisted through Data Defence ('Allow always' or per-app trust).");
                     ui.add_space(6.0);
                     for ex in &report.trusted_exceptions {
                         ui.horizontal_wrapped(|ui| {
                             if ex.vault_id == "*" {
-                                status_badge(ui, "All Vaults (Allow always)", GOOD);
+                                status_badge(ui, "All Folders (Allow always)", GOOD);
                             } else {
                                 status_badge(ui, &ex.vault_id, ACCENT);
                             }
@@ -313,10 +313,10 @@ pub fn show_vault_guard(
                 ui.add_space(10.0);
             }
 
-            // 5. Recent Vault Activity
-            crate::theme::card(ui, "Recent Vault Activity", |ui| {
+            // 5. Recent Data Defence Activity
+            crate::theme::card(ui, "Recent Data Defence Activity", |ui| {
                 if report.recent_events.is_empty() {
-                    ui.weak("No unauthorized vault access attempts recorded.");
+                    ui.weak("No unauthorized access attempts recorded.");
                 } else {
                     for ev in report.recent_events.iter().take(25) {
                         let target_id = if !ev.process_path.is_empty() {
@@ -349,7 +349,7 @@ pub fn show_vault_guard(
                                                 .color(crate::theme::text_color(ui, GOOD)),
                                         )
                                         .on_hover_text(
-                                            "Whitelist this application permanently across all Vault Guard folders",
+                                            "Whitelist this application permanently across all Data Defence folders",
                                         )
                                         .clicked()
                                 {

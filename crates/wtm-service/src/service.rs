@@ -27,9 +27,9 @@ use wtm_sys::security::Secured;
 
 pub const SERVICE_NAME: &str = "HousecatTaskMan";
 pub const WATCHDOG_SERVICE_NAME: &str = "HousecatWatchdog";
-const DISPLAY_NAME: &str = "Housecat TaskMan Governor";
+const DISPLAY_NAME: &str = "TaskCat Performance & Security Service";
 const DESCRIPTION: &str =
-    "Keeps the system responsive by throttling processes that overload the CPU.";
+    "Keeps Windows responsive with automated Focus Modes and 24/7 background security.";
 
 define_windows_service!(ffi_service_main, service_main);
 define_windows_service!(ffi_watchdog_main, watchdog_main);
@@ -170,7 +170,7 @@ fn guard_peer_service(peer: &str, record_tamper: bool) {
 }
 
 /// SYSTEM and Administrators: full control; Users: read. Keeps the config
-/// (which decides what gets throttled or killed) and the Telegram settings
+/// (which decides what gets throttled or killed) and the Discord webhook settings
 /// out of reach of standard users.
 const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
@@ -632,11 +632,12 @@ pub fn cleanup() -> anyhow::Result<()> {
     // cleanly remove both services and files.
     wtm_core::self_defense::SelfDefenseState::set_updater_maintenance(true);
     wtm_core::self_defense::apply_service_locks(false);
-    // A power plan game mode replaced before a crash.
-    engine::restore_saved_plan(
-        &Paths::under(&engine::default_data_dir()).power_plan,
-        &mut |line| println!("{line}"),
-    );
+    // A power plan or non-essential service lease left before a crash.
+    let data_paths = Paths::under(&engine::default_data_dir());
+    engine::restore_saved_plan(&data_paths.power_plan, &mut |line| println!("{line}"));
+    crate::focus_services::restore_saved_service_leases(&data_paths.focus_lease, &mut |line| {
+        println!("{line}")
+    });
     let mut failures = clean(
         Blocker::system(String::new()),
         wtm_sys::firewall::unblock_all,

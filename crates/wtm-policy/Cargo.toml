@@ -1,6 +1,6 @@
 [package]
 name = "wtm-policy"
-description = "Configuration, rule engine and CPU governor decisions for Housecat TaskMan"
+description = "Configuration, automated Focus Modes, and resource policy engine for Housecat TaskMan"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ repository.workspace = true
 [dependencies]
 wtm-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 toml_edit.workspace = true

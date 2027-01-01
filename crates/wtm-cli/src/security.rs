@@ -120,7 +120,7 @@ pub fn run_av(cmd: AvCommand) -> ExitCode {
                 );
             } else {
                 println!(
-                    "YARA-X Rules:       {} ({} built-in, {} community)",
+                    "Protection Rules:   {} ({} built-in, {} downloaded)",
                     sig.yara_rule_count, sig.yara_builtin_count, sig.yara_community_count
                 );
                 println!(
@@ -154,7 +154,7 @@ pub fn run_av(cmd: AvCommand) -> ExitCode {
                 );
             } else {
                 println!(
-                    "Scanned {} file(s) ({} YARA-X rules, engine_used={}) -> {} detection(s)",
+                    "Scanned {} file(s) ({} protection rules, engine_used={}) -> {} detection(s)",
                     report.files_scanned,
                     report.yara_rules_loaded,
                     report.engine_used,
@@ -184,7 +184,7 @@ pub fn run_av(cmd: AvCommand) -> ExitCode {
             } else {
                 println!("{}", status.last_message);
                 println!(
-                    "Active YARA-X rules: {} | Engine DB files: {}",
+                    "Active protection rules: {} | Engine DB files: {}",
                     status.yara_rule_count,
                     status.engine_db_files.len()
                 );

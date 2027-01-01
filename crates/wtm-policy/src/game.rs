@@ -37,7 +37,15 @@ impl Default for GameModeConfig {
             power_plan: false,
             exempt: vec![
                 "obs*.exe".into(),
-                "discord.exe".into(),
+                "medal*.exe".into(),
+                "discord*.exe".into(),
+                "streamlabs*.exe".into(),
+                "sharex.exe".into(),
+                "overwolf*.exe".into(),
+                "outplayed*.exe".into(),
+                "nvsphelper64.exe".into(),
+                "nvidia share.exe".into(),
+                "nvidia overlay.exe".into(),
                 "audiodg.exe".into(),
                 "explorer.exe".into(),
             ],
@@ -107,6 +115,18 @@ impl GameMode {
         game: Option<(String, HashSet<Key>)>,
         procs: &[ProcessInfo],
     ) -> (Vec<Decision>, Option<GameChange>) {
+        let auto_exempt = crate::focus::collect_capture_and_comms_keys_by_name(procs);
+        self.tick_with_exempt(game, procs, &auto_exempt)
+    }
+
+    /// Variant of [`Self::tick`] accepting precomputed screen-recording &
+    /// screenshare process keys (including path-matched helper binaries).
+    pub fn tick_with_exempt(
+        &mut self,
+        game: Option<(String, HashSet<Key>)>,
+        procs: &[ProcessInfo],
+        capture_exempt: &HashSet<Key>,
+    ) -> (Vec<Decision>, Option<GameChange>) {
         let game = game.filter(|_| self.cfg.enabled);
         let before = self.game().map(str::to_owned);
         let now = game.as_ref().map(|(n, _)| n.clone());
@@ -133,19 +153,24 @@ impl GameMode {
             }
             return (out, change);
         };
-        // Processes that became part of the game are handed back.
+        // Processes that became part of the game or are protected screen-recording/comms apps are handed back.
         let joined: Vec<Key> = self
             .calmed
             .keys()
-            .filter(|k| keys.contains(k))
+            .filter(|k| keys.contains(k) || capture_exempt.contains(k))
             .copied()
             .collect();
         for k in joined {
             if let Some(target) = self.calmed.remove(&k) {
+                let reason = if keys.contains(&k) {
+                    "part of the game"
+                } else {
+                    "exempt screen recorder"
+                };
                 out.push(Decision::Restore {
                     source: Source::GameMode,
                     target,
-                    reason: "part of the game".into(),
+                    reason: reason.into(),
                 });
             }
         }
@@ -160,12 +185,14 @@ impl GameMode {
         for p in procs {
             let key = (p.pid, p.create_time);
             if keys.contains(&key)
+                || capture_exempt.contains(&key)
                 || Some(p.session_id) != session
                 || self.calmed.contains_key(&key)
                 || !p.cpu_percent.is_finite()
                 || p.cpu_percent < self.cfg.background_cpu_percent
                 || protection_reason(p.pid, &p.name).is_some()
                 || OWN_IMAGES.iter().any(|n| n.eq_ignore_ascii_case(&p.name))
+                || crate::focus::is_screen_capture_or_comms(&p.name, None)
                 || self.cfg.exempt.iter().any(|g| glob_match(g, &p.name))
             {
                 continue;
@@ -233,6 +260,9 @@ mod tests {
             proc(20, "indexer.exe", 8.0),
             proc(30, "idle.exe", 0.5),
             proc(40, "obs64.exe", 9.0),
+            proc(41, "Medal.exe", 7.5),
+            proc(42, "MedalEncoder.exe", 16.0),
+            proc(43, "Discord.exe", 6.0),
             proc(50, "csrss.exe", 5.0),
             proc(60, "housecat-taskman.exe", 3.0),
         ];

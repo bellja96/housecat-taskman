@@ -329,8 +329,9 @@ pub struct SecuritySettings {
     /// Optional additional folders or drive roots (e.g. `C:\`) watched by the
     /// Real-Time File Shield alongside the default Smart Protection folders.
     pub extra_watched_paths: Vec<String>,
-    /// Real-time Infostealer Vault Guard protecting browser cookies/tokens and
+    /// Real-time Data Defence protecting browser cookies/tokens and
     /// launcher/messaging session stores from unauthorized processes.
+    #[serde(alias = "data_defence_enabled")]
     pub vault_guard_enabled: bool,
 }
 

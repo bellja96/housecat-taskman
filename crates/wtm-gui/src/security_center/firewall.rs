@@ -384,11 +384,11 @@ pub fn show_packet_trace(
                                 }
                             }
 
-                            // Also include any YARA-blocked apps even if their sockets closed
+                            // Also include any threat-rule-blocked apps even if their sockets closed
                             let mut rows: Vec<AppGroup<'_>> = groups.into_values().collect();
                             for r in &mut rows {
-                                if let Some(rule) = state.fw_yara_blocked.get(&r.key) {
-                                    let label = format!("YARA-X: {rule}");
+                                if state.fw_yara_blocked.contains_key(&r.key) {
+                                    let label = "Blocked: threat protection match".to_owned();
                                     if !r.threats.contains(&label) {
                                         r.threats.push(label);
                                     }
@@ -563,7 +563,7 @@ pub fn show_packet_trace(
                             if shown == 0 {
                                 ui.add_space(6.0);
                                 ui.weak(if state.threats_only {
-                                    "No apps match threat intelligence or YARA-X alerts."
+                                    "No apps match active security or blocklist alerts."
                                 } else {
                                     "No apps match the current filter."
                                 });

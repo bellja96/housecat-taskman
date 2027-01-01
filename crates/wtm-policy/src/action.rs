@@ -159,6 +159,8 @@ pub enum Source {
     MemoryGuard,
     /// Calms background apps while a full-screen app is in front.
     GameMode,
+    /// Automated Performance Focus Modes (`Game`, `Productivity`, `Media`, `General`).
+    FocusMode,
 }
 
 #[derive(Debug, Clone, PartialEq)]

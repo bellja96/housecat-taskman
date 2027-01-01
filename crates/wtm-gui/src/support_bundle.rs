@@ -148,7 +148,7 @@ pub struct Options {
 /// Who is hidden whatever was chosen: the account name and the profile
 /// folder, which can differ from it and can contain spaces.
 pub struct Account {
-    pub redactor: wtm_ai::Redactor,
+    pub redactor: crate::redact::Redactor,
     /// `%USERPROFILE%`, e.g. `C:\Users\John Smith`.
     pub profile: Option<String>,
 }
@@ -156,7 +156,7 @@ pub struct Account {
 impl Account {
     pub fn current() -> Self {
         Self {
-            redactor: wtm_ai::Redactor::for_current_user(),
+            redactor: crate::redact::Redactor::for_current_user(),
             profile: std::env::var("USERPROFILE").ok(),
         }
     }
@@ -225,11 +225,35 @@ fn command_patterns(text: &str) -> String {
     out
 }
 
-/// Masks a Telegram bot token in a URL path (`/bot123:abc/`) and the
-/// values of `key=`, `token=` and similar query parameters.
+/// Masks Discord webhook tokens (`/api/webhooks/123/abc`), legacy bot tokens
+/// (`/bot123:abc/`), and values of `key=`, `token=` and similar query parameters.
 fn secret_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    while let Some(at) = rest.find("/api/webhooks/") {
+        let (head, tail) = rest.split_at(at + "/api/webhooks/".len());
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '?' || c.is_whitespace() || c == '"')
+            .unwrap_or(tail.len());
+        let path_part = &tail[..end];
+        if let Some((id, tok)) = path_part.split_once('/')
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && !tok.is_empty()
+        {
+            out.push_str(id);
+            out.push_str("/<token>");
+        } else {
+            out.push_str(path_part);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    let masked_webhooks = out;
+
+    let mut out = String::with_capacity(masked_webhooks.len());
+    let mut rest = masked_webhooks.as_str();
     while let Some(at) = rest.find("/bot") {
         let (head, tail) = rest.split_at(at + "/bot".len());
         out.push_str(head);
@@ -482,12 +506,17 @@ fn build_with(input: &Input<'_>, options: Options, account: Account) -> String {
             let yes = |b: bool| if b { "yes" } else { "no" };
             line(&format!("Dry run: {}", yes(st.dry_run)));
             line(&format!(
-                "Governor: {}",
+                "Background CPU protection: {}",
                 if st.governor_enabled { "on" } else { "off" }
             ));
             line(&format!(
-                "Governor thresholds: {:.0}% high, {:.0}% recovered",
+                "CPU protection thresholds: {:.0}% high, {:.0}% recovered",
                 st.high_cpu_percent, st.recover_cpu_percent
+            ));
+            line(&format!(
+                "Focus mode: {} (auto={})",
+                st.focus.active_mode.label(),
+                yes(st.focus.config.auto_detect)
             ));
             line(&format!("Rules: {}", st.rules));
             line(&format!("Processes held by limits: {}", st.managed.len()));
@@ -570,7 +599,7 @@ fn build_with(input: &Input<'_>, options: Options, account: Account) -> String {
     line("");
     line("== Not included ==");
     line(
-        "config.toml, telegram.toml and ai.toml; secrets and keys; command lines; \
+        "config.toml and discord.toml; secrets and keys; command lines; \
          environment variables; window titles; container logs; the account name.",
     );
     s
@@ -818,7 +847,7 @@ mod tests {
 
     fn account() -> Account {
         Account {
-            redactor: wtm_ai::Redactor {
+            redactor: crate::redact::Redactor {
                 user_name: Some("kaanuser".into()),
             },
             profile: Some(r"C:\Users\Kaan Ersoy".into()),
@@ -976,6 +1005,10 @@ mod tests {
         assert_eq!(
             secret_urls("https://x.test/?Key=abc&x=1"),
             "https://x.test/?Key=<secret>&x=1"
+        );
+        assert_eq!(
+            secret_urls("https://discord.com/api/webhooks/123456789012345678/abcDEF_123-xyz"),
+            "https://discord.com/api/webhooks/123456789012345678/<token>"
         );
         assert_eq!(
             secret_urls("https://api.telegram.org/bot42:plainvalue/getMe"),
@@ -1202,7 +1235,7 @@ mod tests {
     fn hides_non_ascii_process_names_case_insensitively() {
         let r = Redaction {
             account: Account {
-                redactor: wtm_ai::Redactor {
+                redactor: crate::redact::Redactor {
                     user_name: Some("alice".into()),
                 },
                 profile: None,

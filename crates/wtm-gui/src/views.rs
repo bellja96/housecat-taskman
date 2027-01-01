@@ -904,8 +904,6 @@ pub fn services(
 pub struct HistoryView {
     pub hours: u32,
     pub selected: Option<String>,
-    /// Set when the user asks to limit an app: (name, suggested cores).
-    pub limit_request: Option<(String, f32)>,
 }
 
 impl Default for HistoryView {
@@ -913,7 +911,6 @@ impl Default for HistoryView {
         Self {
             hours: 24,
             selected: None,
-            limit_request: None,
         }
     }
 }
@@ -1188,27 +1185,6 @@ pub fn app_history(ui: &mut Ui, data: &Data, view: &mut HistoryView) -> bool {
 
     if let Some(app) = view.selected.clone() {
         crate::theme::divider(ui);
-        if let Some(s) = stats.iter().find(|s| s.app == app) {
-            let cpus = data.snapshot.as_ref().map_or(1, |s| s.system.logical_cpus);
-            let cores = suggested_cores(s.cpu_p95, cpus);
-            ui.horizontal(|ui| {
-                if ui
-                    .button(crate::i18n::format(
-                        "Limit {0}…",
-                        std::slice::from_ref(&app),
-                    ))
-                    .on_hover_text({
-                        crate::i18n::format(
-                            "Create an app limit; suggested from its p95 usage: {0} cores.",
-                            &[format!("{}", cores)],
-                        )
-                    })
-                    .clicked()
-                {
-                    view.limit_request = Some((app.clone(), cores));
-                }
-            });
-        }
         let app = &app;
         // Only a reply for this app and this period; another one is old.
         match &data.series {
@@ -1257,6 +1233,7 @@ fn source_label(source: wtm_core::startup::StartupSource) -> &'static str {
 
 /// A budget that covers normal use (p95, a share of the machine) with some
 /// headroom, in half cores, at least half a core.
+#[cfg(test)]
 pub fn suggested_cores(p95_percent: f32, logical_cpus: u32) -> f32 {
     let cores = p95_percent / 100.0 * logical_cpus.max(1) as f32 * 1.25;
     ((cores * 2.0).ceil() / 2.0).clamp(0.5, logical_cpus.max(1) as f32)

@@ -482,6 +482,7 @@ pub fn data() -> Data {
             placement: None,
             game: None,
             power: Default::default(),
+            focus: Default::default(),
             config_error: None,
         }),
         details: Some((
@@ -636,8 +637,6 @@ fn describe_intent(i: &Intent) -> String {
         Intent::Command(t, c) => format!("command {} {c:?}", t.pid),
         Intent::Confirm(t, c) => format!("confirm {} {c:?}", t.pid),
         Intent::OpenLocation(t) => format!("open {}", t.pid),
-        Intent::LimitApp(name) => format!("limit app {name}"),
-        Intent::AddToKillList(name) => format!("kill list {name}"),
         Intent::Reveal(t) => format!("reveal {}", t.pid),
         Intent::ConfirmMany(ts, c) => format!("confirm {} processes {c:?}", ts.len()),
         Intent::ShowContainers => "show containers".into(),
@@ -658,7 +657,6 @@ fn describe_intent(i: &Intent) -> String {
         Intent::MemoryMap(t) => format!("memory map {:?}", t.as_ref().map(|t| t.pid)),
         Intent::Threads(t) => format!("threads {:?}", t.as_ref().map(|t| t.pid)),
         Intent::Network(t, block) => format!("network {} {block}", t.pid),
-        Intent::AskAi(t) => format!("ask ai {}", t.pid),
         Intent::ManageAccounts => "manage accounts".into(),
         Intent::SignOut(session, user) => format!("sign out {session} {user}"),
         Intent::Details(t) => format!("details {}", t.pid),
@@ -1065,8 +1063,6 @@ fn processes_row_click_and_context_menu_produce_intents() {
         ("Limits", "Remove limits", "command 200 Unlimit"),
         ("", "Free memory", "command 200 TrimMemory"),
         ("", "Open file location", "open 200"),
-        ("", "Limit all beta.exe…", "limit app beta.exe"),
-        ("", "Add to kill list…", "kill list beta.exe"),
         ("Diagnostics", "Create memory dump file", "dump 200"),
         ("Diagnostics", "Notify me when it exits", "watch exit 200"),
         ("Diagnostics", "Properties", "details 200"),
@@ -1980,11 +1976,6 @@ fn app_history_view_switches_window_sort_and_selection() {
     h.get_by_label("alpha.exe").click();
     h.run_steps(3);
     assert_eq!(h.state().1.selected.as_deref(), Some("alpha.exe"));
-    h.get_by_label("Limit alpha.exe…").click();
-    h.run();
-    let (app, cores) = h.state_mut().1.limit_request.take().expect("requested");
-    assert_eq!(app, "alpha.exe");
-    assert!(cores >= 0.5);
     assert!(h.state().2 >= 2);
 
     // The app's chart: a reply for 24 h is not shown under 7 days, and an
@@ -2050,7 +2041,7 @@ fn processes_show_limits_and_fit_cpu_limits_to_the_machine() {
             view.ui(ui, &snap, &extra(&managed));
         });
     h.run();
-    assert!(h.query_by_label("Governor: below normal").is_some());
+    assert!(h.query_by_label("Auto-balance: below normal").is_some());
     assert!(h.query_by_label("App limit: 1.5 cores, 8 GiB").is_some());
     h.get_by_label("beta.exe").click_secondary();
     h.run();
@@ -2563,7 +2554,6 @@ fn apps_view_groups_processes_and_acts_on_all_of_them() {
         ("Efficiency mode for all", "command 302 EcoQos(On)"),
         ("Free memory of all", "command 301 TrimMemory"),
         ("End all 3 processes", "confirm 3 processes Kill"),
-        ("Limit all chrome.exe…", "limit app chrome.exe"),
     ] {
         h.get_by_label("chrome.exe (3)").click_secondary();
         h.run();

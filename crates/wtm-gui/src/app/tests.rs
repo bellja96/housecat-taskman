@@ -1232,7 +1232,7 @@
             .into_iter()
             .flat_map(|language| {
                 [
-                    (language, Tab::Cores, true),
+                    (language, Tab::Focus, true),
                     (language, Tab::Processes, false),
                 ]
             });
@@ -2868,8 +2868,8 @@
         h.step();
 
         for tab in [
-            "Performance",
-            "Governor",
+            "Resources",
+            "Focus Modes",
             "App history",
             "Toolkit & Optimizer",
             "Firewall",
@@ -3039,7 +3039,8 @@
                 let mut intents = Vec::new();
                 ui.columns(2, |cols| {
                     details_panel(&mut cols[0], &d, &snap, &sel, &mut intents);
-                    governor(&mut cols[0], &d, &mut Vec::new());
+                    let mut fv = crate::focus_view::FocusView::default();
+                    let _ = crate::focus_view::focus_tab(&mut cols[0], &d, &mut fv, &mut Vec::new());
                     let _ = service_bar(&mut cols[0], &d, Some("Spooler"));
                     let _ = service_bar(&mut cols[0], &d, None);
                     for mode in [
@@ -3083,10 +3084,7 @@
                 });
             });
         h.run_steps(3);
-        assert!(
-            h.query_by_label("Monitoring only (decisions are only logged)")
-                .is_some()
-        );
+        assert!(h.query_by_label_contains("General Focus").is_some());
         assert!(h.query_by_label("Last two minutes").is_some());
         assert!(h.query_by_label(r"C:\Apps\alpha.exe").is_some());
         // alpha.exe listens on 127.0.0.1:8080.
@@ -3099,16 +3097,17 @@
         d.events.clear();
         d.snapshot = None;
         let mut h = Harness::builder().allow_missing_glyphs().build_ui(|ui| {
-            governor(ui, &d, &mut Vec::new());
+            let mut fv = crate::focus_view::FocusView::default();
+            let _ = crate::focus_view::focus_tab(ui, &d, &mut fv, &mut Vec::new());
             let _ = events(ui, &d, &mut EventsView::default());
             performance(ui, &d);
         });
         h.run_steps(2);
-        assert!(h.query_by_label("Service not running").is_some());
+        assert!(h.query_by_label_contains("Focus Modes").is_some());
         assert!(h.query_by_label("No events yet.").is_some());
         drop(h);
 
-        // Enforcing governor without managed processes; no memory figures.
+        // Active Focus without managed processes; no memory figures.
         let mut d = data();
         let status = d.status.as_mut().unwrap();
         status.dry_run = false;
@@ -3121,16 +3120,12 @@
             .allow_missing_glyphs()
             .with_size([900.0, 1200.0])
             .build_ui(|ui| {
-                governor(ui, &d, &mut Vec::new());
+                let mut fv = crate::focus_view::FocusView::default();
+                let _ = crate::focus_view::focus_tab(ui, &d, &mut fv, &mut Vec::new());
                 performance(ui, &d);
             });
         h.run_steps(2);
-        assert!(h.query_by_label("Enforcing").is_some());
-        assert!(h.query_by_label("disabled").is_some());
-        assert!(
-            h.query_by_label("No process is currently limited.")
-                .is_some()
-        );
+        assert!(h.query_by_label("Auto-Detect On").is_some());
         assert!(h.query_by_label_contains("(0%)").is_some());
     }
 
@@ -3224,34 +3219,6 @@
                     _ => unreachable!(),
                 }
             }
-        }
-    }
-
-    #[test]
-    fn compact_rule_lists_keep_edit_and_remove_reachable() {
-        for tab in [Tab::Limits, Tab::KillList] {
-            let (mut h, _) = kill_app(tab);
-            if tab == Tab::Limits {
-                h.state().backend.data().config = Some(Ok(("config.toml".into(),
-                    "dry_run = true\n[[limit]]\nname = \"alpha.exe\"\ncpu_cores = 2.0\nmemory_gb = 8.0\n".into())));
-            }
-            h.set_size(egui::vec2(820.0, 500.0));
-            h.run_steps(3);
-            let row = h.get_all_by_label("Remove").next().unwrap().rect();
-            h.event(egui::Event::PointerMoved(egui::pos2(400.0, row.center().y)));
-            h.event(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(-10_000.0, 0.0),
-                modifiers: egui::Modifiers::NONE,
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Unknown,
-            });
-            h.run_steps(20);
-            let remove = h.get_all_by_label("Remove").next().unwrap().rect();
-            assert!(
-                remove.min.x >= 0.0 && remove.max.x <= 820.0,
-                "{tab:?}: {remove:?}"
-            );
         }
     }
 
@@ -3677,7 +3644,7 @@
                     Pillar::Monitor => "Monitor",
                     Pillar::Security => "Security Center",
                     Pillar::Optimize => "Toolkit & Optimizer",
-                    Pillar::Governor => crate::i18n::tr("Governor"),
+                    Pillar::Performance => "Performance",
                     Pillar::Housecat => label,
                 };
                 h.get_all_by_role(egui::accesskit::Role::Button)
@@ -3744,8 +3711,8 @@
             }
             UiCommand::Service { name, op } => format!("service {name} {op:?}"),
             UiCommand::SaveConfig { toml, .. } => format!("save config {}", toml.len()),
-            UiCommand::SaveTelegram { config, .. } => format!("save telegram {}", config.enabled),
-            UiCommand::TestTelegram { .. } => "test telegram".into(),
+            UiCommand::SaveDiscord { config, .. } => format!("save discord {}", config.enabled),
+            UiCommand::TestDiscord { .. } => "test discord".into(),
             UiCommand::SetCooling { channel, .. } => format!("cooling {channel}"),
             UiCommand::SetFrequency(request) => {
                 format!("frequency {} {}", request.class, request.mhz)
@@ -3772,6 +3739,12 @@
                 format!("test security notification quiet={quiet}")
             }
             UiCommand::SecurityAction(action) => format!("security action {action:?}"),
+            UiCommand::SetFocusConfig(cfg) => {
+                format!(
+                    "focus enabled={} auto={} mode={:?}",
+                    cfg.enabled, cfg.auto_detect, cfg.manual_mode
+                )
+            }
         }
     }
 
@@ -3950,140 +3923,6 @@ o-such-folder",
         h.get_by_label("Close").click();
         h.run_steps(2);
         assert!(!h.state().state.panic);
-    }
-
-    #[test]
-    fn kill_list_tab_lists_adds_edits_and_removes_entries() {
-        let (mut h, rx) = kill_app(Tab::KillList);
-        let saved = |h: &mut Harness<'_, App>| {
-            h.run_steps(2);
-            rx.try_iter().find_map(|c| match c {
-                UiCommand::SaveConfig { toml: t, .. } => {
-                    Some(wtm_policy::Config::from_toml(&t).unwrap())
-                }
-                _ => None,
-            })
-        };
-        h.run_steps(2);
-        assert!(h.query_by_label("alpha.exe running \"vitest\"").is_some());
-        assert!(
-            h.query_by_label("automatically after 60 s at 50% CPU or more")
-                .is_some()
-        );
-        assert!(h.query_by_label("only with the panic button").is_some());
-        h.get_by_label("🚨 Panic: end 2 processes now").click();
-        h.run_steps(2);
-        assert!(h.state().state.panic);
-        h.get_by_label("Cancel").click();
-        h.run_steps(2);
-
-        // A new entry; the preview shows what it matches.
-        let inputs =
-            |h: &Harness<'_, App>| h.get_all_by_role(egui::accesskit::Role::TextInput).count();
-        assert_eq!(inputs(&h), 2);
-        h.get_all_by_role(egui::accesskit::Role::TextInput)
-            .next()
-            .unwrap()
-            .click();
-        h.run_steps(1);
-        h.get_all_by_role(egui::accesskit::Role::TextInput)
-            .next()
-            .unwrap()
-            .type_text("beta.exe");
-        h.run_steps(2);
-        assert!(
-            h.query_by_label("Matches 1 running now: beta.exe (200)")
-                .is_some()
-        );
-        h.get_by_label("only while the PC is above").click();
-        h.get_by_label("Also end the processes it started").click();
-        h.run_steps(1);
-        h.get_by_label("Add entry").click();
-        let c = saved(&mut h).expect("saved");
-        assert_eq!(c.kill.len(), 3);
-        let added = &c.kill[2];
-        assert_eq!(added.name, "beta.exe");
-        assert_eq!(added.cpu_above, Some(50.0));
-        assert_eq!(added.system_cpu_above, Some(85.0));
-        assert!(!added.tree && added.cmdline.is_none());
-
-        // Edit the first entry in place.
-        h.get_all_by_label("Edit").next().unwrap().click();
-        h.run_steps(2);
-        assert!(h.query_by_label("Change entry").is_some());
-        h.get_by_label("End it automatically at").click();
-        h.run_steps(1);
-        h.get_by_label("Save entry").click();
-        let c = saved(&mut h).expect("saved");
-        assert_eq!(c.kill.len(), 2);
-        assert_eq!(c.kill[0].name, "alpha.exe");
-        assert_eq!(c.kill[0].cpu_above, None, "now panic button only");
-
-        // Cancel an edit, then remove the second entry.
-        h.get_all_by_label("Edit").nth(1).unwrap().click();
-        h.run_steps(2);
-        h.get_by_label("Cancel").click();
-        h.run_steps(2);
-        assert!(h.query_by_label("Add to the kill list").is_some());
-        h.get_all_by_label("Remove").nth(1).unwrap().click();
-        let c = saved(&mut h).expect("saved");
-        assert_eq!(c.kill.len(), 1);
-        assert_eq!(c.kill[0].name, "alpha.exe");
-
-        // Invalid input is explained, not saved.
-        h.get_all_by_role(egui::accesskit::Role::TextInput)
-            .nth(1)
-            .unwrap()
-            .click();
-        h.run_steps(1);
-        h.get_all_by_role(egui::accesskit::Role::TextInput)
-            .nth(1)
-            .unwrap()
-            .type_text("vitest");
-        h.run_steps(1);
-        h.get_by_label("Add entry").click();
-        h.run_steps(2);
-        assert!(h.query_by_label("name must not be empty").is_some());
-    }
-
-    #[test]
-    fn add_to_kill_list_from_a_process_and_states_without_a_config() {
-        let (mut h, _rx) = kill_app(Tab::Processes);
-        h.run_steps(2);
-        h.get_by_label("beta.exe").click_secondary();
-        h.run_steps(2);
-        h.get_by_label("Add to kill list…").scroll_to_me();
-        h.run_steps(3);
-        h.get_by_label("Add to kill list…").click();
-        h.run_steps(3);
-        assert_eq!(h.state().state.tab, Tab::KillList);
-        assert!(
-            h.query_by_label("Matches 1 running now: beta.exe (200)")
-                .is_some()
-        );
-
-        // Read-only, loading and broken configuration.
-        h.state().backend.data().mode = Mode::Service {
-            admin: false,
-            verified: true,
-        };
-        h.run_steps(2);
-        assert!(
-            h.query_by_label("Run TaskCat as administrator to change the kill list.")
-                .is_some()
-        );
-        h.state().backend.data().config = Some(Err("no service".into()));
-        h.run_steps(2);
-        assert!(h.query_by_label("no service").is_some());
-        h.get_by_label("Retry").click();
-        h.run_steps(2);
-        h.state().backend.data().config = None;
-        h.state().backend.data().kill_list.clear();
-        h.run_steps(2);
-        assert!(
-            h.query_by_label("🚨 Panic").is_none(),
-            "no kill list, no button"
-        );
     }
 
     #[test]
@@ -6548,6 +6387,12 @@ o-such-folder",
                 frames: Default::default(),
             });
         h.run_steps(2);
+        assert!(
+            h.query_by_label("config.toml").is_none(),
+            "raw config.toml tab is hidden in Basic mode"
+        );
+        h.state_mut().state.ui_mode = UiMode::Advanced;
+        h.run_steps(2);
         h.get_by_label("config.toml").click();
         h.run_steps(2);
         let editor =
@@ -6588,136 +6433,6 @@ o-such-folder",
             rx.try_iter()
                 .any(|c| matches!(c, UiCommand::Load(Panel::Config)))
         );
-    }
-
-    #[test]
-    fn limits_tab_lists_edits_and_removes_app_limits() {
-        let mut d = data();
-        d.mode = Mode::Service {
-            admin: true,
-            verified: true,
-        };
-        let text =
-            "dry_run = true\n[[limit]]\nname = \"beta.exe\"\ncpu_cores = 2.0\nmemory_gb = 8.0\n";
-        d.config = Some(Ok(("config.toml".into(), text.into())));
-        let (backend, rx) = Backend::offline(d);
-        let state = UiState {
-            tab: Tab::Limits,
-            ..Default::default()
-        };
-        let mut h = Harness::builder()
-            .allow_missing_glyphs()
-            .with_size([1400.0, 900.0])
-            .build_eframe(|_| App {
-                backend,
-                state,
-                tray: None,
-                frames: Default::default(),
-            });
-        h.run_steps(2);
-        assert!(h.query_by_label_contains("2 cores, 8 GiB").is_some());
-        assert!(h.query_by_label("1 (1 outside)").is_some());
-        // 3.5% of 8 CPUs against a 2-core budget; 1 GiB of 8 GB.
-        assert!(h.query_by_label_contains("0.28 cores (14%)").is_some());
-        assert!(h.query_by_label_contains("1.0 GiB (12%)").is_some());
-        assert!(h.query_by_label_contains("Monitoring only:").is_some());
-        // What was saved, loaded back as the service does after saving.
-        let saved = |h: &mut Harness<'_, App>, rx: &std::sync::mpsc::Receiver<UiCommand>| {
-            let text = rx.try_iter().find_map(|c| match c {
-                UiCommand::SaveConfig { toml: t, .. } => Some(t),
-                _ => None,
-            })?;
-            h.state().backend.data().config = Some(Ok(("config.toml".into(), text.clone())));
-            h.run_steps(2);
-            Some(wtm_policy::Config::from_toml(&text).unwrap())
-        };
-
-        h.get_by_label("Edit").click();
-        h.run_steps(2);
-        assert!(h.query_by_label("Change limit").is_some());
-        h.get_by_label("Each instance separately").click();
-        h.run_steps(1);
-        h.get_by_label("Save limit").click();
-        h.run_steps(2);
-        let c = saved(&mut h, &rx).expect("saved");
-        assert_eq!(c.limits.len(), 1);
-        assert_eq!(c.limits[0].scope, wtm_policy::LimitScope::Each);
-        // Loaded with the change: the form is done.
-        assert!(h.query_by_label("Change limit").is_none());
-
-        h.get_by_label("Remove").click();
-        h.run_steps(2);
-        assert!(saved(&mut h, &rx).expect("saved").limits.is_empty());
-
-        // A new limit from the form.
-        h.get_all_by_role(egui::accesskit::Role::TextInput)
-            .next()
-            .unwrap()
-            .click();
-        h.run();
-        h.get_all_by_role(egui::accesskit::Role::TextInput)
-            .next()
-            .unwrap()
-            .type_text("node.exe");
-        h.run_steps(2);
-        h.get_by_label("Save limit").click();
-        h.run_steps(2);
-        let c = saved(&mut h, &rx).expect("saved");
-        assert_eq!(c.limits.len(), 1);
-        assert_eq!(c.limits[0].name, "node.exe");
-
-        // Back to the first configuration.
-        h.state().backend.data().config = Some(Ok(("config.toml".into(), text.into())));
-        h.run_steps(2);
-
-        // Picking a running app fills in its name; the existing entry is replaced.
-        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "or a running app")
-            .click();
-        h.run_steps(2);
-        h.get_by_label_contains("beta.exe  (").click();
-        h.run_steps(2);
-        h.get_by_label("Save limit").click();
-        h.run_steps(2);
-        let c = saved(&mut h, &rx).expect("saved");
-        assert_eq!(c.limits.len(), 1);
-        assert_eq!(c.limits[0].name, "beta.exe");
-        assert_eq!(c.limits[0].memory_gb, None);
-    }
-
-    #[test]
-    fn limits_tab_handles_missing_and_invalid_configuration() {
-        for config in [
-            None,
-            Some(Err("service not running".to_owned())),
-            Some(Ok(("c".to_owned(), "dry_run = 3".to_owned()))),
-            Some(Ok(("c".to_owned(), String::new()))),
-        ] {
-            let mut d = data();
-            d.config = config;
-            let (backend, rx) = Backend::offline(d);
-            let state = UiState {
-                tab: Tab::Limits,
-                ..Default::default()
-            };
-            let mut h = Harness::builder()
-                .allow_missing_glyphs()
-                .with_size([1400.0, 900.0])
-                .build_eframe(|_| App {
-                    backend,
-                    state,
-                    tray: None,
-                    frames: Default::default(),
-                });
-            h.run_steps(2);
-            if let Some(retry) = h.query_by_label("Retry") {
-                retry.click();
-                h.run_steps(2);
-            }
-            assert!(
-                rx.try_iter()
-                    .any(|c| matches!(c, UiCommand::Load(Panel::Config)))
-            );
-        }
     }
 
     fn overview_app(d: Data) -> (Harness<'static, App>, std::sync::mpsc::Receiver<UiCommand>) {
@@ -6911,11 +6626,6 @@ o-such-folder",
             rx.try_iter()
                 .any(|c| matches!(c, UiCommand::RestartElevated))
         );
-        h.get_all_by_label("⋯").next().unwrap().click();
-        h.run_steps(2);
-        h.get_by_label("Limit…").click();
-        h.run_steps(2);
-        assert_eq!(h.state().state.tab, Tab::Limits);
         drop(h);
 
         let mut d = data();
@@ -7453,7 +7163,7 @@ o-such-folder",
             "Monitor",
             "Security Center",
             "Toolkit & Optimizer",
-            "Governor",
+            "Performance",
             "Settings",
             "About",
         ] {
@@ -7991,9 +7701,7 @@ o-such-folder",
                                 state.file_locks = crate::file_locks::View::fixture();
                             }
                             "rules" => {
-                                state.tab = Tab::Governor;
-                                state.governor_rules = true;
-                                state.rules = crate::rules::View::fixture();
+                                state.tab = Tab::Focus;
                             }
                             "welcome" => state.experience.guide = true,
                             "shortcuts" => state.experience.help = true,
@@ -8133,10 +7841,7 @@ o-such-folder",
                         Tab::Hardware,
                         Tab::InstalledApps,
                         Tab::Settings,
-                        Tab::Governor,
-                        Tab::Limits,
-                        Tab::Cores,
-                        Tab::AppPower,
+                        Tab::Focus,
                         Tab::Events,
                         Tab::Services,
                         Tab::Startup,
@@ -8145,7 +7850,6 @@ o-such-folder",
                         Tab::Ports,
                         Tab::Toolkit,
                         Tab::History,
-                        Tab::KillList,
                         Tab::About,
                     ] {
                         if std::env::var("WTM_REVIEW_TABS").ok().is_some_and(|only| {
@@ -8167,36 +7871,7 @@ o-such-folder",
                             "config.toml".into(),
                             wtm_policy::DEFAULT_CONFIG_TOML.into(),
                         )));
-                        if tab == Tab::Cores {
-                            d.config = Some(Ok((
-                                "config.toml".into(),
-                                format!(
-                                    "{}{}",
-                                    wtm_policy::DEFAULT_CONFIG_TOML,
-                                    crate::cores_view::REVIEW_ENTRIES
-                                ),
-                            )));
-                            if let Some(s) = d.status.as_mut() {
-                                s.placement = Some(crate::cores_view::fixture());
-                            }
-                        }
-                        if tab == Tab::AppPower {
-                            d.config = Some(Ok((
-                                "config.toml".into(),
-                                format!(
-                                    "{}{}",
-                                    wtm_policy::DEFAULT_CONFIG_TOML
-                                        .replace("dry_run = true", "dry_run = false"),
-                                    crate::app_power_view::REVIEW_ENTRIES
-                                        .replace("dry_run = false\n", "")
-                                ),
-                            )));
-                            if let Some(s) = d.status.as_mut() {
-                                s.dry_run = false;
-                                *s.power = crate::app_power_view::fixture();
-                            }
-                        }
-                        d.telegram = Some(Ok(wtm_policy::TelegramConfig::default()));
+                        d.discord = Some(Ok(wtm_policy::DiscordConfig::default()));
                         d.task_manager = Some(Ok(wtm_core::task_manager::State::Windows));
                         let mut snap = d.snapshot.as_deref().unwrap().clone();
                         if tab == Tab::Processes {
@@ -8356,7 +8031,6 @@ o-such-folder",
                                         prefer_administrator: Some(false),
                                         check_updates: false,
                                         disks: crate::disks_tab::review_fixture(),
-                                        app_power: crate::app_power_view::review_view(),
                                         ..UiState::default()
                                     },
                                     tray: None,
@@ -8595,54 +8269,6 @@ o-such-folder",
                                     println!("Rendered {}", path.display());
                                 }
                             }
-                        }
-                        if matches!(tab, Tab::Limits | Tab::KillList) {
-                            let config = if tab == Tab::Limits {
-                                "dry_run = true\n[[limit]]\nname = \"alpha.exe\"\ncpu_cores = 2.0\nmemory_gb = 8.0\n"
-                            } else {
-                                KILL_CONFIG
-                            };
-                            {
-                                let mut data = h.state().backend.data();
-                                data.config = Some(Ok(("config.toml".into(), config.into())));
-                                data.kill_list =
-                                    wtm_policy::Config::from_toml(config).unwrap().kill;
-                            }
-                            h.run_steps(3);
-                            let path =
-                                out.join(format!("{theme_name}-{size_name}-{tab:?}Configured.png"));
-                            capture(&mut h, &path);
-                            println!("Rendered {}", path.display());
-                            let row = h
-                                .get_all_by_label(crate::i18n::tr("Remove"))
-                                .next()
-                                .unwrap()
-                                .rect();
-                            h.event(egui::Event::PointerMoved(egui::pos2(
-                                size[0] * 0.6,
-                                row.center().y,
-                            )));
-                            h.event(egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point,
-                                delta: egui::vec2(-100_000.0, 0.0),
-                                modifiers: egui::Modifiers::NONE,
-                                phase: egui::TouchPhase::Move,
-                                source: egui::MouseWheelSource::Unknown,
-                            });
-                            h.run_steps(20);
-                            let remove = h
-                                .get_all_by_label(crate::i18n::tr("Remove"))
-                                .next()
-                                .unwrap()
-                                .rect();
-                            assert!(
-                                remove.min.x >= 0.0 && remove.max.x <= size[0],
-                                "{code}/{tab:?}: {remove:?}"
-                            );
-                            let path =
-                                out.join(format!("{theme_name}-{size_name}-{tab:?}Actions.png"));
-                            capture(&mut h, &path);
-                            println!("Rendered {}", path.display());
                         }
                         if std::env::var_os("WTM_REVIEW_PRIMARY").is_some() && tab != Tab::Settings
                         {
@@ -9003,11 +8629,10 @@ o-such-folder",
                                 ),
                                 (crate::settings::Page::Service, "Service", "Mode"),
                                 (
-                                    crate::settings::Page::Telegram,
-                                    "Telegram",
-                                    "🔔 Telegram bot",
+                                    crate::settings::Page::Discord,
+                                    "Discord",
+                                    "🔔 Discord Webhook Alerts",
                                 ),
-                                (crate::settings::Page::Ai, "Ai", "Provider"),
                             ] {
                                 h.state_mut().state.config.page = page;
                                 h.run_steps(3);
@@ -9335,10 +8960,10 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.2.9");
-        assert!(h.query_by_label("Version 3.2.9").is_some());
-        assert!(h.query_by_label("What's new in 3.2.9").is_some());
-        assert!(h.query_by_label("24/7 Background Security").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.0");
+        assert!(h.query_by_label("Version 4.0.0").is_some());
+        assert!(h.query_by_label("What's new in 4.0.0").is_some());
+        assert!(h.query_by_label("24/7 Data Defence & Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
     }
@@ -9404,21 +9029,21 @@ o-such-folder",
         h.set_size(egui::vec2(1280.0, 960.0));
         h.run_steps(3);
 
-        // Overview hero banner surfaces active Vault Guard hold immediately.
+        // Overview hero banner surfaces active Data Defence hold immediately.
         assert!(
             h.state()
                 .state
                 .security_center
                 .overview_banner()
                 .detail
-                .contains("vault access attempt(s) blocked"),
+                .contains("Data Defence alert(s) paused"),
         );
 
-        nav_to(&mut h, "Vault Guard");
+        nav_to(&mut h, "Data Defence");
         h.run_steps(3);
         assert_eq!(h.state().state.tab, Tab::VaultGuard);
         assert!(
-            h.query_by_label("Vault Guard: 1 Unauthorized Access Blocked")
+            h.query_by_label("Data Defence: 1 Unauthorized Access Blocked")
                 .is_some()
         );
         assert!(h.query_by_label("Paused Unauthorized Apps").is_some());
@@ -9426,7 +9051,7 @@ o-such-folder",
         assert!(h.query_by_label("Network Blocked").is_some());
         assert!(h.query_by_label("Block & Terminate").is_some());
         assert!(h.query_by_label("Allow always").is_some());
-        assert!(h.query_by_label("Protected App Vaults").is_some());
+        assert!(h.query_by_label("Protected App Data").is_some());
         assert!(h.query_by_label("Discord").is_some());
 
         // Clicking "Allow always" dispatches ResolveVaultHold with VaultDecision::AllowAlways.
@@ -9454,7 +9079,8 @@ o-such-folder",
     #[test]
     fn housecat_security_updates_tab_visible_in_basic_and_progress_clears_when_done() {
         let (mut h, _rx) = overview_app(data());
-        // Basic mode is the default: navigating to Security Center must show Security Updates.
+        // Basic mode is the default: navigating to Security Center must show unified Security Updates
+        // with zero mention of YARA or raw signature filenames.
         h.state_mut().state.ui_mode = UiMode::Basic;
         h.run_steps(2);
         nav_to(&mut h, "Security Updates");
@@ -9463,8 +9089,8 @@ o-such-folder",
         assert!(h.query_by_label("Housecat Security Updates").is_some());
         assert!(h.query_by_label("Check for updates").is_some());
         assert!(h.query_by_label("Check automatically every hour").is_some());
-        assert!(h.query_by_label("Signature Database").is_some());
-        assert!(h.query_by_label("YARA Rule Updates").is_some());
+        assert!(h.query_by_label_contains("YARA").is_none());
+        assert!(h.query_by_label("Signature Database").is_none());
 
         // Stream live progress and verify the progress bar + step counter appear.
         h.state_mut().state.security_center.sig_busy = true;
@@ -9472,23 +9098,27 @@ o-such-folder",
             .state
             .security_center
             .inject_signature_progress_for_test(wtm_core::av::SignatureUpdateProgress {
-                stage: "Downloading YARA rules (3/6)…".into(),
-                detail: "Signature-Base: Malware Loaders".into(),
+                stage: "Downloading protection rules (3/7)…".into(),
+                detail: "Syncing Loaders & Shellcode detection package…".into(),
                 step: 3,
-                total_steps: 8,
+                total_steps: 9,
                 fraction: 0.42,
             });
         h.run_steps(3);
-        assert!(h.query_by_label("Downloading YARA rules (3/6)…").is_some());
-        assert!(h.query_by_label("Step 3 / 8").is_some());
+        assert!(h.query_by_label("Downloading protection rules (3/7)…").is_some());
+        assert!(h.query_by_label("Step 3 / 9").is_some());
         assert!(h.query_by_label("42%").is_some());
 
-        // Finish update and verify the progress bar clears automatically.
+        // Finish update and verify the progress bar clears automatically and shows completion.
         let finished = wtm_core::av::SignatureStatus {
-            yara_rule_count: 128,
+            yara_rule_count: 5120,
             yara_builtin_count: 4,
-            yara_community_count: 124,
-            last_message: "YARA rules updated (all 6 feeds) · Signature database up to date"
+            yara_community_count: 5116,
+            engine_db_files: vec![wtm_core::av::DbFileInfo {
+                name: "main.cvd".into(),
+                bytes: 90 * 1024 * 1024,
+            }],
+            last_message: "Threat protection rules up to date · Malware definitions up to date"
                 .into(),
             ..Default::default()
         };
@@ -9499,11 +9129,42 @@ o-such-folder",
         h.run_steps(3);
         assert!(!h.state().state.security_center.sig_busy);
         assert!(h.state().state.security_center.sig_progress.is_none());
-        assert!(h.query_by_label("Downloading YARA rules (3/6)…").is_none());
+        assert!(h.query_by_label("Downloading protection rules (3/7)…").is_none());
         assert!(h.query_by_label("42%").is_none());
+        assert!(h.query_by_label("Up to date").is_some());
+        assert!(h.query_by_label_contains("Last completed:").is_some());
+        assert!(h.query_by_label("main.cvd").is_none());
         assert!(
-            h.query_by_label("YARA rules updated (all 6 feeds) · Signature database up to date")
-                .is_some()
+            h.query_by_label(
+                "Threat protection rules up to date · Malware definitions up to date"
+            )
+            .is_some()
+        );
+
+        // Simulate a failed update check and verify the prominent Red Failure Alert Box renders.
+        let failed = wtm_core::av::SignatureStatus {
+            yara_rule_count: 4,
+            yara_builtin_count: 4,
+            had_error: true,
+            error_detail: Some(
+                "Could not download threat protection rules. Check your internet connection or firewall."
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        h.state()
+            .state
+            .security_center
+            .inject_signatures_updated_for_test(failed);
+        h.run_steps(3);
+        assert!(h.query_by_label("Update failed").is_some());
+        assert!(h.query_by_label("Security Update Check Failed").is_some());
+        assert!(h.query_by_label("Try Again").is_some());
+        assert!(
+            h.query_by_label(
+                "Could not download threat protection rules. Check your internet connection or firewall."
+            )
+            .is_some()
         );
     }
 
@@ -9549,4 +9210,64 @@ o-such-folder",
                 "width={width}: connection rows pushed down off-screen ({app_row:?})"
             );
         }
+    }
+
+    #[test]
+    fn performance_focus_modes_tab_renders_and_switches_modes() {
+        let mut d = data();
+        d.mode = Mode::Service {
+            admin: true,
+            verified: true,
+        };
+        if let Some(s) = d.status.as_mut() {
+            s.dry_run = false;
+            s.focus.active_mode = wtm_policy::FocusMode::Productivity;
+            s.focus.detected_mode = wtm_policy::FocusMode::Productivity;
+            s.focus.trigger_app = Some("WINWORD.EXE".into());
+            s.focus.foreground_boosted = true;
+            s.focus.paused_services = vec!["WSearch".into(), "DiagTrack".into()];
+        }
+        let (mut h, rx) = overview_app(d);
+        h.state_mut().state.ui_mode = UiMode::Basic;
+        h.run_steps(2);
+        nav_to(&mut h, "Focus Modes");
+        h.run_steps(3);
+        assert_eq!(h.state().state.tab, Tab::Focus);
+        assert!(h.query_by_label("Productivity Focus").is_some());
+        assert!(h.query_by_label("Active window: WINWORD.EXE").is_some());
+        assert!(h.query_by_label("Paused services: 2").is_some());
+        assert!(h.query_by_label("Game").is_some());
+        assert!(h.query_by_label("Media").is_some());
+        assert!(h.query_by_label("General").is_some());
+        assert!(h.query_by_label_contains("Governor").is_none());
+
+        // Auto-profiles are enabled by default and protect screen recorders.
+        assert!(h.query_by_label("Auto-Detect On").is_some());
+        assert!(h.query_by_label("Screen Recorders Protected").is_some());
+        assert!(h.query_by_label("Disable Auto-Profiles").is_some());
+
+        // Pinning Game mode sends SetFocusConfig(enabled=true, auto_detect=false, manual_mode=Game).
+        rx.try_iter().for_each(drop);
+        h.get_all_by_label("Use this mode").next().unwrap().click();
+        h.run_steps(2);
+        let sent: Vec<String> = rx.try_iter().map(describe_command).collect();
+        assert!(
+            sent.iter()
+                .any(|c| c == "focus enabled=true auto=false mode=Game"),
+            "expected SetFocusConfig command, got {sent:?}"
+        );
+        assert!(h.query_by_label("Resume Auto-Detect").is_some());
+
+        // User can disable Auto-Profiles completely in one click and re-enable them.
+        rx.try_iter().for_each(drop);
+        h.get_by_label("Disable Auto-Profiles").click();
+        h.run_steps(2);
+        let sent: Vec<String> = rx.try_iter().map(describe_command).collect();
+        assert!(
+            sent.iter()
+                .any(|c| c == "focus enabled=false auto=false mode=Game"),
+            "expected SetFocusConfig disable command, got {sent:?}"
+        );
+        assert!(h.query_by_label("Performance Auto-Profiles Disabled").is_some());
+        assert!(h.query_by_label("Enable Auto-Profiles").is_some());
     }

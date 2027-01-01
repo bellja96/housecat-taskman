@@ -12,6 +12,7 @@ mod app_power;
 mod bench;
 mod config;
 mod cooling;
+mod focus;
 mod game;
 mod glob;
 mod governor;
@@ -25,7 +26,7 @@ mod reserve;
 pub mod rule_editor;
 mod rules;
 mod swarm;
-mod telegram;
+mod discord;
 
 pub use action::{Action, Decision, IoLevel, MemoryLevel, PriorityLevel, Source};
 pub use app_power::{
@@ -34,6 +35,11 @@ pub use app_power::{
 };
 pub use config::{Config, ConfigError, DEFAULT_CONFIG_TOML, GovernorConfig, set_config_value};
 pub use cooling::{CoolingMode, CoolingProfile, CurvePoint, smooth_duty};
+pub use focus::{
+    FOCUS_SDDL, FocusChange, FocusEngine, FocusMode, FocusPolicyConfig, FocusTickInput,
+    classify_foreground, collect_capture_and_comms_keys, collect_capture_and_comms_keys_by_name,
+    is_screen_capture_or_comms,
+};
 pub use game::{GameChange, GameMode, GameModeConfig};
 pub use glob::glob_match;
 pub use governor::Governor;
@@ -57,7 +63,7 @@ pub use presets::{Preset, set_preset};
 pub use reserve::{RescueCore, RescueStep, ReserveConfig};
 pub use rules::{Condition, Detail, Matcher, Rule, RuleEngine};
 pub use swarm::{Swarm, SwarmConfig, SwarmWatch, find_swarms, live_parent};
-pub use telegram::{TELEGRAM_SDDL, TelegramConfig, parse_chats, token_looks_valid};
+pub use discord::{DISCORD_SDDL, DiscordConfig, webhook_url_looks_valid};
 
 /// Identifies a process instance across PID reuse.
 pub(crate) type Key = (u32, i64);

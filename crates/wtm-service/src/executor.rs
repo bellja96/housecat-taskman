@@ -105,6 +105,9 @@ struct Touched {
 #[derive(Debug)]
 pub struct Executor {
     dry_run: bool,
+    /// When true (live Windows service), `Source::FocusMode` is governed directly
+    /// by `FocusPolicyConfig::enabled` (enabled by default) independent of `config.toml` `dry_run`.
+    focus_live: bool,
     limiter: Limiter,
     touched: HashMap<Key, Touched>,
     events: EventLog,
@@ -118,25 +121,43 @@ impl Executor {
     pub fn new(dry_run: bool, events: EventLog) -> Self {
         Self {
             dry_run,
+            focus_live: false,
             limiter: Limiter::new(),
             touched: HashMap::new(),
             events,
         }
     }
 
+    pub fn set_focus_live(&mut self, live: bool) {
+        self.focus_live = live;
+    }
+
     /// Switching to dry-run rolls back automatic (governor/rule) actions;
-    /// manual limits are kept.
+    /// manual limits (and live Focus Modes) are kept.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         if dry_run && !self.dry_run {
-            self.restore_sources(
-                &[
-                    Source::Governor,
-                    Source::Rule,
-                    Source::Insight,
-                    Source::GameMode,
-                ],
-                "dry-run enabled",
-            );
+            if self.focus_live {
+                self.restore_sources(
+                    &[
+                        Source::Governor,
+                        Source::Rule,
+                        Source::Insight,
+                        Source::GameMode,
+                    ],
+                    "dry-run enabled",
+                );
+            } else {
+                self.restore_sources(
+                    &[
+                        Source::Governor,
+                        Source::Rule,
+                        Source::Insight,
+                        Source::GameMode,
+                        Source::FocusMode,
+                    ],
+                    "dry-run enabled",
+                );
+            }
         }
         self.dry_run = dry_run;
     }
@@ -193,6 +214,9 @@ impl Executor {
     }
 
     pub fn execute(&mut self, decision: &Decision) -> Result<(), String> {
+        let is_live_source = |source: Source, focus_live: bool| {
+            source == Source::Manual || (focus_live && source == Source::FocusMode)
+        };
         match decision {
             Decision::Apply {
                 source,
@@ -200,7 +224,7 @@ impl Executor {
                 action,
                 reason,
             } => {
-                if self.dry_run && *source != Source::Manual {
+                if self.dry_run && !is_live_source(*source, self.focus_live) {
                     self.events.info(
                         Some(target),
                         format!("dry-run: would apply {action} ({reason})"),
@@ -214,7 +238,7 @@ impl Executor {
                 target,
                 reason,
             } => {
-                if self.dry_run && *source != Source::Manual {
+                if self.dry_run && !is_live_source(*source, self.focus_live) {
                     self.events
                         .info(Some(target), format!("dry-run: would restore ({reason})"));
                     return Ok(());
@@ -372,6 +396,7 @@ impl Executor {
                 Source::Rule,
                 Source::Insight,
                 Source::GameMode,
+                Source::FocusMode,
                 Source::Manual,
             ],
             reason,

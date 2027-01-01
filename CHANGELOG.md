@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.0] - 2027-01-01
+
+### Added
+
+- **Automated Performance Focus Modes (`Performance → Focus Modes`)**:
+  - Replaced the legacy Governor pillar and manual granular tabs (`Limits`, `Cores`, `App power`, `Kill list`) with an automated **Performance** pillar featuring **Game**, **Productivity**, **Media**, and **General** Focus Modes — **enabled and active out of the box by default**, with a one-click **Disable Auto-Profiles** master switch whenever the user wants to turn automatic profiles off.
+  - Automatically classifies the active foreground workload (full-screen/borderless games and game launcher libraries, Office/IDE/creative productivity suites, full-screen browser video and dedicated media players, or everyday desktop browsing) with anti-flap hysteresis and manual one-click mode pinning.
+  - **Built-In Screen-Recording, Streaming & Screenshare Protection**: Automatically protects user screen-recording, clip-capture, live-streaming, and voice/screenshare software — including **Medal.TV** (`Medal.exe`, `MedalEncoder.exe`, and `\Medal\` helpers), **OBS Studio & Streamlabs**, **Discord** (voice, overlay & Go Live screenshare), **NVIDIA ShadowPlay / NVIDIA App**, **AMD ReLive**, **Xbox Game Bar**, **Steam Game Recording**, **Outplayed / Overwolf**, **SteelSeries Moments**, **ShareX**, **Teams**, **Zoom**, **Parsec**, **Sunshine**, and all child encoder worker processes — from ever being deprioritized, placed into Efficiency Mode (`EcoQoS`), or memory-trimmed during Game Mode or high CPU load.
+  - Automatically boosts the active foreground window (`AboveNormal`), calms busy unrelated background tasks (`BelowNormal` + `EcoQoS` Efficiency Mode), engages High Performance power or keeps the screen awake during full-screen media and presentations, and safely pauses/restores an allowlist of non-essential background Windows services (`WSearch`, `SysMain`, `DiagTrack`, `MapsBroker`, `fhsvc`, `WerSvc`) backed by a crash-safe lease journal (`focus-services-lease.json`) that restores paused services automatically on mode exit, service stop, or reboot.
+- **Discord Webhook Alerts (`Settings → Discord Alerts`)**:
+  - Added outbound-only HTTPS Discord webhook notifications (`discord.com` / `discordapp.com` strict TLS host & path validation, Administrator/SYSTEM-only `discord.toml` ACL protection, rich color-coded Discord embeds, and one-click **Send test message** verification) for security alerts and sustained CPU/memory overload warnings.
+- **Dynamic Component Package Temperature Hero Boxes (`Monitor → Temps`)**:
+  - Revamped the **Temps** page so CPU, GPU, and Disk package temperatures appear immediately at the top in 3 dynamic thermal-colored (`Cool` / `Warm` / `Hot`) hero cards with custom vector hardware graphics, Min/Max tracking, and 2-minute sparklines, while collapsing the raw multi-device sensor list into an on-demand **Show all detailed sensors** drawer.
+- **Unified Housecat Security Updates & Actionable Failure Alert Box (`Security Center → Security Updates`)**:
+  - Consolidated all security definition, threat-detection rule, and firewall blocklist updates into one clean **Housecat Security Updates** section displaying live auto-clearing progress, last update completion time, protection coverage summary, and a prominent **Red Failure Alert Box** with exact failure details and an immediate **Try Again** action whenever an update check fails.
+
+### Changed
+
+- **Renamed Vault Guard to Data Defence**: Rebranded **Vault Guard** to **Data Defence** across the Security Center navigation bar, overview status cards, settings toggles, Windows 11 interactive desktop notifications, and About highlights while seamlessly preserving existing `vault-guard.json` rules and whitelisted apps on upgrade.
+- **Plain-English UI Simplification & Visual Unification**: Removed technical jargon (including UI mentions of `"Governor"`, `"YARA"`, and raw `.cvd`/`.yar` signature filenames while keeping all underlying detection engines active), renamed `Monitor → Performance` live hardware charts to `Monitor → Resources` for clarity, and unified card headers, spacing, and transitions across Dark, OLED, and Light themes.
+
+### Removed
+
+- **Removed AI Assistant & MCP Commands**: Completely removed the `wtm-ai` crate, GUI AI Assistant chat/settings panels, process `"Ask AI"` inspector actions, and CLI `ai`/`mcp` commands for a leaner, faster binary.
+- **Removed Two-Way Telegram Polling Bot**: Removed the inbound Telegram bot polling loop and settings in favor of outbound-only **Discord Webhook Alerts**.
+
 ## [3.2.9] - 2026-12-31
 
 ### Fixed

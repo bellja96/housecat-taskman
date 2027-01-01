@@ -127,7 +127,7 @@ impl SecurityHub {
             ev_vg.alert(
                 None,
                 format!(
-                    "Vault Guard blocked {} (PID {}) accessing {} ({})",
+                    "Data Defence blocked {} (PID {}) accessing {} ({})",
                     hold.process_name, hold.pid, hold.vault_label, hold.target_file
                 ),
             );
@@ -204,7 +204,7 @@ impl SecurityHub {
         }
         let initial_prog = SignatureUpdateProgress {
             stage: "Starting Housecat Security Updates…".into(),
-            detail: "Connecting to signature and YARA rule feeds…".into(),
+            detail: "Connecting to Housecat security update servers…".into(),
             step: 0,
             total_steps,
             fraction: 0.03,
@@ -556,8 +556,8 @@ impl SecurityHub {
                 settings.vault_guard_enabled = enabled;
                 let _ = settings.save();
                 let verb = if enabled { "enabled" } else { "disabled" };
-                self.log_info(format!("Vault Guard {verb} via IPC"));
-                Ok(format!("Vault Guard {verb}."))
+                self.log_info(format!("Data Defence {verb} via IPC"));
+                Ok(format!("Data Defence {verb}."))
             }
             SecurityAction::AddCustomVault {
                 label,
@@ -568,7 +568,7 @@ impl SecurityHub {
                 if let Some(vg) = &guard.vault_guard {
                     vg.add_custom_rule(label.clone(), folder.clone(), allowed_exes)?;
                 }
-                self.log_info(format!("Vault Guard added protected folder: {folder}"));
+                self.log_info(format!("Data Defence added protected folder: {folder}"));
                 Ok(format!("Protected folder added ({label})."))
             }
             SecurityAction::RemoveCustomVault { id } => {
@@ -576,7 +576,7 @@ impl SecurityHub {
                 if let Some(vg) = &guard.vault_guard {
                     vg.remove_custom_rule(&id);
                 }
-                Ok("Custom vault folder removed.".to_owned())
+                Ok("Custom protected folder removed.".to_owned())
             }
             SecurityAction::AddVaultException { vault_id, exe_path } => {
                 let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -586,21 +586,21 @@ impl SecurityHub {
                     VaultGuardEngine::add_trusted_exception_offline(&vault_id, &exe_path);
                 }
                 self.log_info(format!(
-                    "Vault Guard whitelisted application ({vault_id}): {exe_path}"
+                    "Data Defence whitelisted application ({vault_id}): {exe_path}"
                 ));
-                Ok(format!("Allowed always through Vault Guard: {exe_path}"))
+                Ok(format!("Allowed always through Data Defence: {exe_path}"))
             }
             SecurityAction::RemoveVaultException { vault_id, exe_path } => {
                 let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(vg) = &guard.vault_guard {
                     vg.remove_trusted_exception(&vault_id, &exe_path);
                 }
-                Ok("Trusted vault app exception removed.".to_owned())
+                Ok("Trusted app exception removed.".to_owned())
             }
             SecurityAction::ResolveVaultHold { hold_id, decision } => {
                 let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(vg) = &guard.vault_guard else {
-                    return Err("Vault Guard is not active in service.".into());
+                    return Err("Data Defence is not active in service.".into());
                 };
                 vg.resolve_hold(&hold_id, decision)
                     .ok_or_else(|| "Vault hold is no longer pending.".to_owned())

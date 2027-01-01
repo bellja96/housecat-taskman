@@ -30,7 +30,7 @@ pub const SERVICE_NAME: &str = "HousecatTaskMan";
 /// nobody else can serve its name alongside the service.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;IU)";
 
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// A service answered Hello with a different protocol version.
 #[derive(Debug)]
@@ -88,13 +88,12 @@ pub enum Request {
     },
     /// The last few minutes of system-wide load, one point per sample.
     Recent,
-    /// The Telegram bot settings, token included (admin only).
-    GetTelegram,
-    /// Validates and replaces the Telegram bot settings (admin only).
-    SetTelegram(wtm_policy::TelegramConfig),
-    /// Sends a test message to every allowed chat with the saved settings
-    /// (admin only).
-    TestTelegram,
+    /// The Discord webhook alert settings, URL included (admin only).
+    GetDiscord,
+    /// Validates and replaces the Discord webhook alert settings (admin only).
+    SetDiscord(wtm_policy::DiscordConfig),
+    /// Sends a test embed to the saved Discord channel webhook (admin only).
+    TestDiscord,
     /// The process owning the client's foreground window; the governor
     /// leaves that app alone. Accepted only for processes in the client's
     /// own session.
@@ -153,13 +152,15 @@ pub enum Request {
     /// Admin-authenticated Security Center control executed by `wtm-service`
     /// as `LocalSystem` (protocol 21).
     SecurityControl(SecurityAction),
-    /// Starts (or joins an in-flight) `LocalSystem` signature & YARA feed update
+    /// Starts (or joins an in-flight) `LocalSystem` signature & rule feed update
     /// inside `wtm-service` into `%ProgramData%\HousecatTaskMan\signatures` (protocol 24).
     StartSignatureUpdate {
         engine_enabled: bool,
     },
     /// Polls live progress and completion status of the service signature updater (protocol 24).
     PollSignatureUpdate,
+    /// Updates automated Performance Focus Modes settings (`focus.json`, admin only, protocol 25).
+    SetFocusConfig(wtm_policy::FocusPolicyConfig),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,7 +276,7 @@ pub enum Response {
         toml: String,
         path: String,
     },
-    Telegram(wtm_policy::TelegramConfig),
+    Discord(wtm_policy::DiscordConfig),
     Recent(Vec<SystemPoint>),
     /// The request succeeded and has no payload.
     Done,
@@ -413,6 +414,23 @@ pub struct Status {
     /// runs on built-in defaults (dry run), after an edit it keeps the
     /// previous configuration. `None` once a load succeeds.
     pub config_error: Option<String>,
+    /// Live automated Performance Focus Mode state (`Game`, `Productivity`, `Media`, `General`).
+    #[serde(default)]
+    pub focus: FocusState,
+}
+
+/// Live automated Performance Focus Mode state reported by `wtm-service`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusState {
+    pub config: wtm_policy::FocusPolicyConfig,
+    pub active_mode: wtm_policy::FocusMode,
+    pub detected_mode: wtm_policy::FocusMode,
+    pub trigger_app: Option<String>,
+    pub foreground_boosted: bool,
+    pub calmed_processes: usize,
+    pub paused_services: Vec<String>,
+    pub high_perf_plan_active: bool,
+    pub keep_display_awake: bool,
 }
 
 /// What `[[while_running]]` entries and game mode do now.

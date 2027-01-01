@@ -101,6 +101,7 @@ impl MemoryGuard {
         if now - since < Duration::from_secs(self.cfg.sustain_secs) {
             return Vec::new();
         }
+        let capture_exempt = crate::focus::collect_capture_and_comms_keys_by_name(&snap.processes);
         let min = self.cfg.min_working_set_mb.saturating_mul(1 << 20);
         let mut candidates: Vec<_> = snap
             .processes
@@ -108,6 +109,8 @@ impl MemoryGuard {
             .filter(|p| p.working_set >= min)
             .filter(|p| protection_reason(p.pid, &p.name).is_none())
             .filter(|p| !self.foreground.contains(&(p.pid, p.create_time)))
+            .filter(|p| !capture_exempt.contains(&(p.pid, p.create_time)))
+            .filter(|p| !crate::focus::is_screen_capture_or_comms(&p.name, None))
             .filter(|p| !self.trimmed.contains_key(&(p.pid, p.create_time)))
             .filter(|p| !self.cfg.exempt.iter().any(|e| glob_match(e, &p.name)))
             .collect();

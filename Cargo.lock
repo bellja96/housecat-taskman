@@ -5476,21 +5476,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "wtm-ai"
-version = "3.2.9"
-dependencies = [
- "serde",
- "serde_json",
- "toml 1.1.8+spec-1.1.0",
- "wtm-core",
- "wtm-ipc",
- "wtm-policy",
- "wtm-sys",
-]
-
-[[package]]
 name = "wtm-cli"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5498,7 +5485,6 @@ dependencies = [
  "ctrlc",
  "serde_json",
  "winresource",
- "wtm-ai",
  "wtm-core",
  "wtm-ipc",
  "wtm-policy",
@@ -5507,7 +5493,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-core"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -5520,7 +5506,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-gui"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -5535,7 +5521,6 @@ dependencies = [
  "tray-icon",
  "winreg",
  "winresource",
- "wtm-ai",
  "wtm-core",
  "wtm-ipc",
  "wtm-policy",
@@ -5544,7 +5529,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-ipc"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "postcard",
  "serde",
@@ -5555,9 +5540,10 @@ dependencies = [
 
 [[package]]
 name = "wtm-policy"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
  "toml_edit 0.25.17+spec-1.1.0",
@@ -5566,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-service"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5588,7 +5574,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-sys"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5597,7 +5583,7 @@ dependencies = [
 
 [[package]]
 name = "wtm-updater"
-version = "3.2.9"
+version = "4.0.0"
 dependencies = [
  "clap",
  "eframe",

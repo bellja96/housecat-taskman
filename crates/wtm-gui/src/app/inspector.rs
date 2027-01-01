@@ -828,15 +828,6 @@ pub(super) fn diagnostics(ui: &mut Ui, data: &Data, sel: &ProcessRef, intents: &
         {
             intents.push(Intent::Threads(Some(sel.clone())));
         }
-        if ui
-            .button(crate::i18n::tr("Ask AI about it"))
-            .on_hover_text(crate::i18n::tr(
-                "What it is, whether it is safe and whether to end it, from your AI provider",
-            ))
-            .clicked()
-        {
-            intents.push(Intent::AskAi(sel.clone()));
-        }
     });
     match data
         .modules

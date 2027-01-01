@@ -1176,15 +1176,6 @@ fn swarms(
                 {
                     intents.push(Intent::ConfirmMany(stuck, Command::KillTree));
                 }
-                if ui
-                    .button(crate::i18n::tr("Add to kill list…"))
-                    .on_hover_text(crate::i18n::tr(
-                        "End them automatically or with the panic button",
-                    ))
-                    .clicked()
-                {
-                    intents.push(Intent::AddToKillList(s.name.clone()));
-                }
                 if ui.button(crate::i18n::tr("Show")).clicked() {
                     intents.push(Intent::Reveal(ProcessRef::from(s.members[0])));
                 }
@@ -1566,10 +1557,6 @@ fn busiest_table(
                                     ) {
                                         intents.push(Intent::Reveal(first.clone()));
                                     }
-                                    if crate::context_actions::action(ui, crate::i18n::tr("Limit…"))
-                                    {
-                                        intents.push(Intent::LimitApp(a.name.to_owned()));
-                                    }
                                 },
                             );
                         },
@@ -1633,15 +1620,6 @@ fn busiest_table(
                                             Command::TrimMemory,
                                         ));
                                     }
-                                }
-                                if ui
-                                    .button(crate::i18n::tr("Limit…"))
-                                    .on_hover_text(crate::i18n::tr(
-                                        "Give this app a permanent CPU / memory budget.",
-                                    ))
-                                    .clicked()
-                                {
-                                    intents.push(Intent::LimitApp(a.name.to_owned()));
                                 }
                             })
                             .response

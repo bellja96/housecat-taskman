@@ -114,6 +114,7 @@ pub struct SecurityCenterState {
     pub threats_only: bool,
     pub threat_feed: ThreatIntelFeed,
     pub feed_busy: bool,
+    pub feed_error: Option<String>,
     last_feed_sync: Option<Instant>,
     pub dns_snapshot: wtm_core::dns_monitor::DnsSnapshot,
     dns_busy: bool,
@@ -234,6 +235,7 @@ impl Default for SecurityCenterState {
             threats_only: false,
             threat_feed,
             feed_busy: false,
+            feed_error: None,
             last_feed_sync: None,
             dns_snapshot: wtm_core::dns_monitor::DnsSnapshot::default(),
             dns_busy: false,
@@ -397,12 +399,12 @@ impl SecurityCenterState {
                     });
                 }
             }
-            // Surface interactive Windows 11 Allow Once / Allow always / Block toasts once per new service Vault Guard hold.
+            // Surface interactive Windows 11 Allow Once / Allow always / Block toasts once per new service Data Defence hold.
             for vh in &rep.vault_guard.pending_holds {
                 if self.toasted_service_holds.insert(vh.id.clone()) {
                     crate::backend::register_app_id();
                     let title = format!(
-                        "Vault Guard Blocked: {} → {}",
+                        "Data Defence Blocked: {} → {}",
                         vh.process_name, vh.vault_label
                     );
                     let body = format!(
@@ -560,9 +562,9 @@ impl SecurityCenterState {
         self.status_notice = Some((
             if enabled { GOOD } else { WARN },
             if enabled {
-                "Vault Guard enabled.".into()
+                "Data Defence enabled.".into()
             } else {
-                "Vault Guard turned off.".into()
+                "Data Defence turned off.".into()
             },
         ));
     }
@@ -668,7 +670,7 @@ impl SecurityCenterState {
         self.offline_vault_preview = None;
         self.status_notice = Some((
             GOOD,
-            format!("Allowed always through Vault Guard: {trimmed}"),
+            format!("Allowed always through Data Defence: {trimmed}"),
         ));
     }
 
@@ -685,7 +687,7 @@ impl SecurityCenterState {
             VaultGuardEngine::remove_trusted_exception_offline(vault_id, exe_path);
         }
         self.offline_vault_preview = None;
-        self.status_notice = Some((GOOD, "Removed trusted vault exception.".into()));
+        self.status_notice = Some((GOOD, "Removed trusted app exception.".into()));
     }
 
     pub fn resolve_vault_hold(&mut self, hold_id: &str, decision: VaultDecision) {
@@ -811,7 +813,7 @@ impl SecurityCenterState {
             return crate::overview::SecurityBanner {
                 at_risk: true,
                 paused: false,
-                detail: format!("{vault_holds} vault access attempt(s) blocked for review"),
+                detail: format!("{vault_holds} Data Defence alert(s) paused for review"),
             };
         }
         let pending = self.pending_holds.len();
@@ -960,6 +962,7 @@ impl SecurityCenterState {
                 }
                 WorkerEvent::FeedUpdated(Ok(feed)) => {
                     self.feed_busy = false;
+                    self.feed_error = None;
                     let ips = feed.malicious_ips.len();
                     let domains = feed.malicious_domains.len();
                     self.threat_feed = feed;
@@ -971,6 +974,7 @@ impl SecurityCenterState {
                 }
                 WorkerEvent::FeedUpdated(Err(e)) => {
                     self.feed_busy = false;
+                    self.feed_error = Some(format!("Network blocklist check failed: {e}"));
                     self.status_notice = Some((WARN, format!("Blocklist update failed: {e}")));
                 }
                 WorkerEvent::SignatureUpdateProgress(prog) => {
@@ -982,7 +986,15 @@ impl SecurityCenterState {
                     self.last_sig_check_unix = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
-                    if !status.last_message.is_empty() {
+                    if status.had_error {
+                        self.status_notice = Some((
+                            BAD,
+                            status
+                                .error_detail
+                                .clone()
+                                .unwrap_or_else(|| "Security update check failed.".into()),
+                        ));
+                    } else if !status.last_message.is_empty() {
                         self.status_notice = Some((GOOD, status.last_message.clone()));
                     }
                     self.sig_status = status;
@@ -1027,14 +1039,14 @@ impl SecurityCenterState {
                     self.status_notice = Some((
                         BAD,
                         format!(
-                            "Vault Guard paused {} (PID {}) accessing {}.",
+                            "Data Defence paused {} (PID {}) accessing {}.",
                             hold.process_name, hold.pid, hold.vault_label
                         ),
                     ));
                     if self.settings.notification_severity != AlertSeverity::Off {
                         crate::backend::register_app_id();
                         let title = format!(
-                            "Vault Guard Blocked: {} → {}",
+                            "Data Defence Blocked: {} → {}",
                             hold.process_name, hold.vault_label
                         );
                         let body = format!(
@@ -1110,7 +1122,7 @@ impl SecurityCenterState {
                                 crate::backend::register_app_id();
                                 let title = format!("Firewall Blocked Malicious App: {name}");
                                 let body = format!(
-                                    "Outbound connection from {name} matched YARA-X rule '{rule}' and was blocked in Windows Firewall."
+                                    "Outbound connection from {name} matched a threat protection rule and was blocked in Windows Firewall."
                                 );
                                 crate::backend::show_ephemeral(
                                     crate::backend::security_notification(
@@ -1123,7 +1135,7 @@ impl SecurityCenterState {
                             self.status_notice = Some((
                                 BAD,
                                 format!(
-                                    "Firewall blocked {name} (YARA-X match: {rule})."
+                                    "Firewall blocked {name} (matched threat protection rule)."
                                 ),
                             ));
                         }
@@ -1162,6 +1174,7 @@ impl SecurityCenterState {
             return;
         }
         self.feed_busy = true;
+        self.feed_error = None;
         self.last_feed_sync = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -1360,13 +1373,15 @@ impl SecurityCenterState {
             return;
         }
         self.sig_busy = true;
+        self.sig_status.had_error = false;
+        self.sig_status.error_detail = None;
         self.last_sig_sync = Some(Instant::now());
         let clam_on = self.settings.clamav_enabled;
         let total_steps =
             wtm_core::av::YARA_COMMUNITY_FEEDS.len() + 1 + if clam_on { 2 } else { 1 };
         self.sig_progress = Some(wtm_core::av::SignatureUpdateProgress {
             stage: "Starting Housecat Security Updates…".into(),
-            detail: "Connecting to signature and YARA rule feeds…".into(),
+            detail: "Connecting to Housecat security update servers…".into(),
             step: 0,
             total_steps,
             fraction: 0.03,

@@ -155,6 +155,10 @@ pub struct SignatureStatus {
     pub engine_db_files: Vec<DbFileInfo>,
     pub engine_updated_at_unix: u64,
     pub last_message: String,
+    #[serde(default)]
+    pub had_error: bool,
+    #[serde(default)]
+    pub error_detail: Option<String>,
 }
 
 /// Returns `true` for binaries with a valid Windows OS catalog signature or a
@@ -990,6 +994,8 @@ pub fn current_signature_status() -> SignatureStatus {
         engine_db_files: list_engine_db_files(),
         engine_updated_at_unix: engine_mtime,
         last_message: String::new(),
+        had_error: false,
+        error_detail: None,
     }
 }
 
@@ -1015,16 +1021,17 @@ pub fn update_signatures_with_progress(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut messages = Vec::new();
+    let mut errors = Vec::new();
     let mut yara_updated = 0u64;
     let mut engine_updated = 0u64;
 
     let sig_base_total = YARA_COMMUNITY_FEEDS.len();
-    let yara_feed_total = sig_base_total + 1; // +1 for YARA-Forge Core
+    let yara_feed_total = sig_base_total + 1; // +1 for Core multi-source bundle
     let total_steps = yara_feed_total + if engine_enabled { 2 } else { 1 };
 
     on_progress(SignatureUpdateProgress {
-        stage: "Checking YARA rule feeds…".into(),
-        detail: format!("0 / {yara_feed_total} rule feeds synced"),
+        stage: "Checking threat protection feeds…".into(),
+        detail: format!("0 / {yara_feed_total} protection packages synced"),
         step: 0,
         total_steps,
         fraction: 0.04,
@@ -1038,8 +1045,8 @@ pub fn update_signatures_with_progress(
         for (idx, feed) in YARA_COMMUNITY_FEEDS.iter().enumerate() {
             let step = idx + 1;
             on_progress(SignatureUpdateProgress {
-                stage: format!("Downloading YARA rules ({step}/{yara_feed_total})…"),
-                detail: feed.label.to_owned(),
+                stage: format!("Downloading protection rules ({step}/{yara_feed_total})…"),
+                detail: format!("Syncing {} detection package…", feed.category),
                 step,
                 total_steps,
                 fraction: ((idx as f32 + 0.2) / total_steps as f32).clamp(0.05, 0.92),
@@ -1068,15 +1075,15 @@ pub fn update_signatures_with_progress(
                 _ => failed_feeds += 1,
             }
             on_progress(SignatureUpdateProgress {
-                stage: format!("Synced YARA rules ({step}/{yara_feed_total})"),
-                detail: feed.label.to_owned(),
+                stage: format!("Synced protection rules ({step}/{yara_feed_total})"),
+                detail: format!("Verified {} detection package", feed.category),
                 step,
                 total_steps,
                 fraction: (step as f32 / total_steps as f32).clamp(0.08, 0.92),
             });
         }
 
-        // Step 7: YARA-Forge Core (`yara-forge-rules-core.zip`) with conditional ETag caching
+        // Step 7: Core multi-source bundle with conditional ETag caching
         // and bounded in-memory ZIP extraction + CRC-32 verification + encrypted `.hcky` storage.
         let forge_step = sig_base_total + 1;
         let forge_target = dir.join(format!("{YARA_FORGE_CORE_ID}.hcky"));
@@ -1090,8 +1097,8 @@ pub fn update_signatures_with_progress(
             None
         };
         on_progress(SignatureUpdateProgress {
-            stage: format!("Checking YARA-Forge Core ({forge_step}/{yara_feed_total})…"),
-            detail: YARA_FORGE_CORE_LABEL.to_owned(),
+            stage: format!("Checking core protection rules ({forge_step}/{yara_feed_total})…"),
+            detail: "Checking latest multi-source threat detection bundle…".into(),
             step: forge_step,
             total_steps,
             fraction: ((sig_base_total as f32 + 0.25) / total_steps as f32).clamp(0.1, 0.92),
@@ -1108,8 +1115,10 @@ pub fn update_signatures_with_progress(
                 }
                 ok_feeds += 1;
                 on_progress(SignatureUpdateProgress {
-                    stage: format!("YARA-Forge Core up to date ({forge_step}/{yara_feed_total})"),
-                    detail: "Cached Core ruleset matches latest upstream release".into(),
+                    stage: format!(
+                        "Core protection rules up to date ({forge_step}/{yara_feed_total})"
+                    ),
+                    detail: "Cached core threat bundle matches latest release".into(),
                     step: forge_step,
                     total_steps,
                     fraction: (forge_step as f32 / total_steps as f32).clamp(0.1, 0.92),
@@ -1117,9 +1126,11 @@ pub fn update_signatures_with_progress(
             }
             Ok((200, zip_body, new_etag)) if !zip_body.is_empty() => {
                 on_progress(SignatureUpdateProgress {
-                    stage: format!("Extracting YARA-Forge Core ({forge_step}/{yara_feed_total})…"),
+                    stage: format!(
+                        "Updating core protection rules ({forge_step}/{yara_feed_total})…"
+                    ),
                     detail: format!(
-                        "Verifying & packing {:.1} MiB Core archive…",
+                        "Verifying & encrypting {:.1} MiB threat protection bundle…",
                         zip_body.len() as f64 / (1024.0 * 1024.0)
                     ),
                     step: forge_step,
@@ -1145,8 +1156,10 @@ pub fn update_signatures_with_progress(
                     Err(_) => failed_feeds += 1,
                 }
                 on_progress(SignatureUpdateProgress {
-                    stage: format!("Synced YARA-Forge Core ({forge_step}/{yara_feed_total})"),
-                    detail: YARA_FORGE_CORE_LABEL.to_owned(),
+                    stage: format!(
+                        "Synced core protection rules ({forge_step}/{yara_feed_total})"
+                    ),
+                    detail: "Core threat protection bundle updated".into(),
                     step: forge_step,
                     total_steps,
                     fraction: (forge_step as f32 / total_steps as f32).clamp(0.1, 0.92),
@@ -1158,15 +1171,24 @@ pub fn update_signatures_with_progress(
         if ok_feeds > 0 {
             yara_updated = now;
             if failed_feeds == 0 {
-                messages.push(format!(
-                    "YARA rules + YARA-Forge Core updated (all {ok_feeds} feeds)"
-                ));
+                messages.push("Threat protection rules up to date".to_owned());
             } else {
-                messages.push(format!("YARA rules updated ({ok_feeds}/{yara_feed_total} feeds)"));
+                messages.push(format!(
+                    "Threat protection rules partially updated ({ok_feeds}/{yara_feed_total} packages)"
+                ));
+                errors.push(format!(
+                    "{failed_feeds} of {yara_feed_total} threat protection packages could not be downloaded."
+                ));
             }
         } else {
-            messages.push("YARA feeds offline (using cached & built-in rules)".to_owned());
+            messages.push("Protection rule servers unreachable (using cached rules)".to_owned());
+            errors.push(
+                "Could not download threat protection rules. Check your internet connection or firewall."
+                    .to_owned(),
+            );
         }
+    } else {
+        errors.push("Local security definitions folder could not be accessed.".to_owned());
     }
 
     let scanner = find_engine_bin("clamscan.exe");
@@ -1176,8 +1198,8 @@ pub fn update_signatures_with_progress(
         let base_frac = yara_feed_total as f32 / total_steps as f32;
         let end_frac = db_step as f32 / total_steps as f32;
         on_progress(SignatureUpdateProgress {
-            stage: "Downloading signature database…".into(),
-            detail: "Checking main, daily, and bytecode malware definitions…".into(),
+            stage: "Updating malware definitions…".into(),
+            detail: "Checking latest malware definition packages…".into(),
             step: db_step,
             total_steps,
             fraction: (base_frac + 0.03).min(0.94),
@@ -1196,10 +1218,6 @@ pub fn update_signatures_with_progress(
                     }
                     match cmd.spawn() {
                         Ok(mut child) => {
-                            // CRITICAL: Drain stdout and stderr concurrently on dedicated
-                            // reader threads so `freshclam.exe` (~1.71 MiB of `\r`-delimited
-                            // progress lines during initial database downloads) can never fill
-                            // Windows's 4 KiB pipe buffer and deadlock `WriteFile(stdout)`.
                             let live = Arc::new(Mutex::new(FreshclamLiveState::new()));
                             let out_handle = child
                                 .stdout
@@ -1267,7 +1285,7 @@ pub fn update_signatures_with_progress(
                                             "Downloading malware definition packages…".into()
                                         };
                                         on_progress(SignatureUpdateProgress {
-                                            stage: "Downloading signature database…".into(),
+                                            stage: "Updating malware definitions…".into(),
                                             detail,
                                             step: db_step,
                                             total_steps,
@@ -1276,7 +1294,9 @@ pub fn update_signatures_with_progress(
                                         std::thread::sleep(Duration::from_millis(120));
                                     }
                                     Err(e) => {
-                                        messages.push(format!("Signature updater error: {e}"));
+                                        let msg = format!("Malware definition updater error: {e}");
+                                        messages.push(msg.clone());
+                                        errors.push(msg);
                                         break;
                                     }
                                 }
@@ -1291,13 +1311,17 @@ pub fn update_signatures_with_progress(
 
                             if timed_out {
                                 messages.push(
-                                    "Signature database mirror timed out (using cached definitions)"
+                                    "Malware definition server timed out (using cached definitions)"
+                                        .to_owned(),
+                                );
+                                errors.push(
+                                    "Malware definition download timed out before completing."
                                         .to_owned(),
                                 );
                             } else if exit_ok {
                                 engine_updated = now;
                                 reload_resident_daemon();
-                                messages.push("Signature database up to date".to_owned());
+                                messages.push("Malware definitions up to date".to_owned());
                             } else {
                                 let st = live
                                     .lock()
@@ -1308,22 +1332,36 @@ pub fn update_signatures_with_progress(
                                     .or_else(|| st.summary_lines.last())
                                     .map(String::as_str)
                                     .unwrap_or("updater exited with an error");
-                                messages.push(format!("Signature database: {snippet}"));
+                                messages.push(format!("Malware definitions: {snippet}"));
+                                errors.push(format!(
+                                    "Malware definition update failed ({snippet})."
+                                ));
                             }
                         }
-                        Err(e) => messages.push(format!("Signature updater error: {e}")),
+                        Err(e) => {
+                            let msg = format!("Malware definition updater error: {e}");
+                            messages.push(msg.clone());
+                            errors.push(msg);
+                        }
                     }
                 }
-                Err(e) => messages.push(format!("Signature config error: {e}")),
+                Err(e) => {
+                    let msg = format!("Security updater configuration error: {e}");
+                    messages.push(msg.clone());
+                    errors.push(msg);
+                }
             }
         } else {
-            messages.push("Signature engine runtime not found in installation.".to_owned());
+            messages.push("Deep scanner updater component not found in installation.".to_owned());
+            errors.push(
+                "Deep scanner updater binary was not found in this installation.".to_owned(),
+            );
         }
     }
 
     on_progress(SignatureUpdateProgress {
-        stage: "Activating updated definitions…".into(),
-        detail: "Compiling YARA rules and reloading protection…".into(),
+        stage: "Activating security updates…".into(),
+        detail: "Reloading real-time threat protection…".into(),
         step: total_steps,
         total_steps,
         fraction: 0.97,
@@ -1354,6 +1392,8 @@ pub fn update_signatures_with_progress(
         total_steps,
         fraction: 1.0,
     });
+    let had_error = !errors.is_empty();
+    let error_detail = had_error.then(|| errors.join(" "));
     SignatureStatus {
         yara_rule_count: compiled_state.ruleset.len(),
         yara_builtin_count: compiled_state.builtin_count,
@@ -1364,6 +1404,8 @@ pub fn update_signatures_with_progress(
         engine_db_files: list_engine_db_files(),
         engine_updated_at_unix: engine_mtime,
         last_message: messages.join(" · "),
+        had_error,
+        error_detail,
     }
 }
 
@@ -1430,27 +1472,27 @@ impl FreshclamLiveState {
             || lower.contains("daily incremental")
             || (lower.contains("retrieving") && lower.contains("daily"))
         {
-            self.current_db = "daily.cvd".into();
-            self.detail = "Downloading daily.cvd malware definitions…".into();
+            self.current_db = "daily definitions".into();
+            self.detail = "Downloading daily malware definitions…".into();
         } else if lower.contains("main database available")
             || lower.contains("main incremental")
             || (lower.contains("retrieving") && lower.contains("main"))
         {
-            self.current_db = "main.cvd".into();
-            self.detail = "Downloading main.cvd malware definitions…".into();
+            self.current_db = "core definitions".into();
+            self.detail = "Downloading core malware definitions…".into();
         } else if lower.contains("bytecode database available")
             || lower.contains("bytecode incremental")
             || (lower.contains("retrieving") && lower.contains("bytecode"))
         {
-            self.current_db = "bytecode.cvd".into();
-            self.detail = "Downloading bytecode.cvd malware definitions…".into();
+            self.current_db = "heuristic definitions".into();
+            self.detail = "Downloading heuristic malware definitions…".into();
         } else if lower.contains("testing database") {
             let label = if self.current_db.is_empty() {
                 "downloaded"
             } else {
                 self.current_db.as_str()
             };
-            self.detail = format!("Verifying {label} signature package…");
+            self.detail = format!("Verifying {label} package…");
         } else if lower.contains("daily.cvd updated")
             || lower.contains("daily.cld updated")
             || lower.contains("daily.cvd database is up-to-date")
@@ -1458,7 +1500,7 @@ impl FreshclamLiveState {
         {
             self.completed_dbs = self.completed_dbs.max(1);
             self.sub_fraction = Some((self.completed_dbs as f32 / 3.0).clamp(0.33, 0.99));
-            self.detail = "Daily definitions verified — checking main database…".into();
+            self.detail = "Daily definitions verified — checking core definitions…".into();
         } else if lower.contains("main.cvd updated")
             || lower.contains("main.cld updated")
             || lower.contains("main.cvd database is up-to-date")
@@ -1466,7 +1508,7 @@ impl FreshclamLiveState {
         {
             self.completed_dbs = self.completed_dbs.max(2);
             self.sub_fraction = Some((self.completed_dbs as f32 / 3.0).clamp(0.66, 0.99));
-            self.detail = "Main definitions verified — checking bytecode database…".into();
+            self.detail = "Core definitions verified — checking heuristic definitions…".into();
         } else if lower.contains("bytecode.cvd updated")
             || lower.contains("bytecode.cld updated")
             || lower.contains("bytecode.cvd database is up-to-date")
@@ -1652,9 +1694,9 @@ pub fn scan_path_with_progress(
         }
         on_progress(ScanProgress {
             stage: if use_daemon && yara_enabled {
-                "Scanning with YARA-X & Housecat Security Engine…".into()
+                "Scanning with Pattern Shield & Housecat Security Engine…".into()
             } else if yara_enabled {
-                "Scanning with YARA-X…".into()
+                "Scanning with Pattern Shield…".into()
             } else {
                 "Scanning with Housecat Security Engine…".into()
             },
@@ -1679,10 +1721,10 @@ pub fn scan_path_with_progress(
         {
             for rule in rs.matching_rules(&bytes) {
                 report.detections.push(AvDetection {
-                    engine: "YARA-X".into(),
+                    engine: "Pattern Shield".into(),
                     rule: rule.name.clone(),
                     path: file.to_string_lossy().into_owned(),
-                    detail: "Matched YARA-X signature rule".into(),
+                    detail: "Matched threat protection rule".into(),
                 });
             }
         }
@@ -1771,7 +1813,7 @@ pub fn scan_path_with_progress(
             }
         } else {
             report.notes.push(
-                "Housecat Security Engine runtime not found; scanned with YARA-X.".into(),
+                "Housecat Security Engine runtime not found; scanned with Pattern Shield.".into(),
             );
         }
     }
@@ -1823,10 +1865,10 @@ pub fn scan_single_file_yara_set(
     let bytes = fs::read(path).ok()?;
     let rule = ruleset.first_match(&bytes)?;
     Some(AvDetection {
-        engine: "YARA-X".into(),
+        engine: "Pattern Shield".into(),
         rule: rule.name.clone(),
         path: path.to_string_lossy().into_owned(),
-        detail: "Matched real-time YARA-X signature".into(),
+        detail: "Matched real-time threat protection rule".into(),
     })
 }
 
@@ -1843,10 +1885,10 @@ pub fn scan_single_file_yara(path: &Path, rules: &[SimpleYaraRule]) -> Option<Av
     for rule in rules {
         if rule.matches(&bytes) {
             return Some(AvDetection {
-                engine: "YARA-X".into(),
+                engine: "Pattern Shield".into(),
                 rule: rule.name.clone(),
                 path: path.to_string_lossy().into_owned(),
-                detail: "Matched real-time YARA-X signature".into(),
+                detail: "Matched real-time threat protection rule".into(),
             });
         }
     }
@@ -1871,10 +1913,10 @@ impl DaemonStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => "Resident engine active (verified)",
-            Self::Starting => "Loading signatures into memory...",
+            Self::Starting => "Loading definitions into memory...",
             Self::Stopped => "Stopped",
-            Self::LowMemoryMode => "Low-Memory Mode (YARA-X real-time)",
-            Self::NoSignatures => "Waiting for signature download",
+            Self::LowMemoryMode => "Low-Memory Mode (lightweight real-time)",
+            Self::NoSignatures => "Waiting for definition download",
             Self::MissingRuntime => "Engine runtime not found",
             Self::ImpostorBlocked => "Port 3310 occupied by untrusted process (impostor blocked)",
         }
@@ -2281,9 +2323,12 @@ rule YARA_Forge_Core_Sample {
         handle.join().unwrap();
 
         let st = shared.lock().unwrap();
-        assert_eq!(st.current_db, "main.cvd");
+        assert_eq!(st.current_db, "core definitions");
         assert_eq!(st.completed_dbs, 1);
-        assert_eq!(st.detail, "Downloading main.cvd (42.50MiB / 85.00MiB)…");
+        assert_eq!(
+            st.detail,
+            "Downloading core definitions (42.50MiB / 85.00MiB)…"
+        );
         let sf = st.sub_fraction.expect("sub_fraction parsed");
         assert!((sf - 0.50).abs() < 0.02, "expected ~0.50, got {sf}");
         assert!(

@@ -139,7 +139,7 @@ enabled = true
 background_cpu_percent = 2.0
 actions = [{ priority = "below_normal" }, "eco_qos"]
 power_plan = false
-exempt = ["obs*.exe", "discord.exe", "audiodg.exe", "explorer.exe"]
+exempt = ["obs*.exe", "medal*.exe", "discord*.exe", "streamlabs*.exe", "sharex.exe", "overwolf*.exe", "outplayed*.exe", "nvsphelper64.exe", "nvidia share.exe", "nvidia overlay.exe", "audiodg.exe", "explorer.exe"]
 
 # App limits: every process of an app and everything it starts share a CPU
 # and/or memory budget (job object). scope = "each" gives every top-level

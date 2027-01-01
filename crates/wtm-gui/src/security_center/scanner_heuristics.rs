@@ -136,7 +136,7 @@ pub fn show_virus_scanner(
                     );
                     status_badge(
                         ui,
-                        &format!("YARA Rules: {}", state.sig_status.yara_rule_count),
+                        &format!("Protection Rules: {}", state.sig_status.yara_rule_count),
                         if state.settings.yara_enabled { GOOD } else { WARN },
                     );
                     status_badge(
@@ -278,7 +278,7 @@ pub fn show_virus_scanner(
                     status_badge(
                         ui,
                         &format!(
-                            "Scanned {} files · {} detections · YARA-X rules: {} · Housecat Security Engine: {}",
+                            "Scanned {} files · {} threat(s) · Protection rules: {} · Deep scanner: {}",
                             report.files_scanned,
                             report.detections.len(),
                             report.yara_rules_loaded,
@@ -300,13 +300,13 @@ pub fn show_virus_scanner(
                             .spacing([10.0, 4.0])
                             .show(ui, |ui| {
                                 ui.strong("Engine");
-                                ui.strong("Rule / Signature");
+                                ui.strong("Detection");
                                 ui.strong("File Path");
                                 ui.strong("Actions");
                                 ui.end_row();
                                 for det in &report.detections {
                                     status_badge(ui, &det.engine, BAD);
-                                    ui.label(&det.rule);
+                                    ui.label(&det.detail);
                                     ui.monospace(&det.path);
                                     ui.horizontal(|ui| {
                                         if ui.small_button("Quarantine").clicked() {
@@ -752,18 +752,37 @@ pub fn show_security_updates(
     ui.add_space(6.0);
 
     let busy = state.sig_busy || state.feed_busy || state.sig_progress.is_some();
-    let yara_ready = state.sig_status.yara_community_count > 0;
+    let rules_ready = state.sig_status.yara_community_count > 0;
     let db_ready = !state.settings.clamav_enabled || !state.sig_status.engine_db_files.is_empty();
     let latest_ts = state
         .last_sig_check_unix
         .max(state.sig_status.yara_updated_at_unix)
         .max(state.sig_status.engine_updated_at_unix);
 
+    let failure_message: Option<String> = if busy {
+        None
+    } else {
+        let mut parts = Vec::new();
+        if state.sig_status.had_error {
+            parts.push(
+                state
+                    .sig_status
+                    .error_detail
+                    .clone()
+                    .unwrap_or_else(|| "Could not download the latest security definitions.".into()),
+            );
+        }
+        if let Some(fe) = &state.feed_error {
+            parts.push(fe.clone());
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    };
+
     egui::ScrollArea::vertical()
         .id_salt("security_updates_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Housecat Security Updates — Primary Updater Card
+            // Unified Housecat Security Updates Section
             crate::theme::card(ui, "Housecat Security Updates", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
@@ -795,7 +814,9 @@ pub fn show_security_updates(
 
                     if busy {
                         status_badge(ui, "Updating…", ACCENT);
-                    } else if yara_ready && db_ready {
+                    } else if failure_message.is_some() {
+                        status_badge(ui, "Update failed", BAD);
+                    } else if rules_ready && db_ready {
                         status_badge(ui, "Up to date", GOOD);
                     } else {
                         status_badge(ui, "Update recommended", WARN);
@@ -804,23 +825,66 @@ pub fn show_security_updates(
                     if latest_ts > 0 {
                         status_badge(
                             ui,
-                            &format!("Last checked: {}", format_ago(latest_ts)),
+                            &format!("Last completed: {}", format_ago(latest_ts)),
                             ACCENT,
                         );
+                    } else {
+                        status_badge(ui, "Last completed: Never", WARN);
                     }
                     if let Some(mins) = state.next_hourly_check_mins() {
                         status_badge(ui, &format!("Next auto-check: {mins}m"), GOOD);
                     }
                 });
 
+                // Prominent Red Failure Alert Box when an update check fails
+                if let Some(err_text) = &failure_message {
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(BAD.gamma_multiply(if ui.visuals().dark_mode { 0.16 } else { 0.11 }))
+                        .stroke(egui::Stroke::new(1.5, BAD.gamma_multiply(0.68)))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Security Update Check Failed")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(crate::theme::text_color(ui, BAD)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(
+                                                RichText::new("Try Again")
+                                                    .strong()
+                                                    .color(crate::theme::text_color(ui, BAD)),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.start_housecat_security_update(ui.ctx());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.label(err_text);
+                            ui.weak(
+                                "Cached protection rules remain active while offline. Verify your internet connection and try again.",
+                            );
+                        });
+                }
+
                 // Live progress bar — displayed while downloading and automatically cleared when done.
                 if busy {
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     crate::theme::panel(ui, |ui| {
                         let prog = state.sig_progress.clone().unwrap_or_else(|| {
                             wtm_core::av::SignatureUpdateProgress {
                                 stage: "Updating network blocklist…".into(),
-                                detail: "Syncing malicious IP and domain feeds…".into(),
+                                detail: "Syncing blocked IP and harmful domain lists…".into(),
                                 step: 1,
                                 total_steps: 1,
                                 fraction: 0.85,
@@ -855,7 +919,6 @@ pub fn show_security_updates(
                             );
                             painter.rect_filled(fill_rect, 5.0, ACCENT.gamma_multiply(0.8));
                         }
-                        // Subtle animated sweep across the bar while downloads are in flight
                         let t = (ui.input(|i| i.time) * 0.8) as f32;
                         let sweep_w = (rect.width() * 0.22).clamp(44.0, 130.0);
                         let sx0 = (rect.left() - sweep_w) + (rect.width() + sweep_w) * t.fract();
@@ -874,8 +937,8 @@ pub fn show_security_updates(
                             ui.weak(&prog.detail);
                         }
                     });
-                } else {
-                    ui.add_space(4.0);
+                } else if failure_message.is_none() {
+                    ui.add_space(6.0);
                     if !state.sig_status.last_message.is_empty() {
                         ui.colored_label(
                             crate::theme::text_color(ui, GOOD),
@@ -883,205 +946,93 @@ pub fn show_security_updates(
                         );
                     } else {
                         ui.weak(
-                            "Downloads the latest malware signature database, YARA rules, and network blocklists.",
+                            "Automatically downloads the latest malware definitions, real-time threat protection rules, and firewall blocklists.",
                         );
                     }
                 }
-            });
 
-            ui.add_space(6.0);
-
-            // 2. Signature Database
-            crate::theme::card(ui, "Signature Database", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    status_badge(
-                        ui,
-                        if !state.settings.clamav_enabled {
-                            "Scanner: Off"
-                        } else if state.sig_status.engine_ready {
-                            "Scanner: Ready"
-                        } else {
-                            "Scanner: Missing runtime"
-                        },
-                        if state.settings.clamav_enabled && state.sig_status.engine_ready {
-                            GOOD
-                        } else {
-                            WARN
-                        },
-                    );
-                    let total_bytes: u64 = state
-                        .sig_status
-                        .engine_db_files
-                        .iter()
-                        .map(|f| f.bytes)
-                        .sum();
-                    status_badge(
-                        ui,
-                        &format!(
-                            "Definitions: {} files ({})",
-                            state.sig_status.engine_db_files.len(),
-                            format_bytes(total_bytes as f64)
-                        ),
-                        if state.sig_status.engine_db_files.is_empty() {
-                            WARN
-                        } else {
-                            GOOD
-                        },
-                    );
-                    if state.sig_status.engine_updated_at_unix > 0 {
-                        status_badge(
-                            ui,
-                            &format!(
-                                "Updated {}",
-                                format_ago(state.sig_status.engine_updated_at_unix)
-                            ),
-                            GOOD,
-                        );
-                    }
-                });
-                ui.add_space(4.0);
-                if let Some(db_dir) = wtm_core::av::engine_db_dir() {
-                    ui.weak(format!("Folder: {}", db_dir.display()));
-                }
-                if state.sig_status.engine_db_files.is_empty() {
-                    ui.add_space(4.0);
-                    ui.weak("No signature database downloaded yet. Click 'Check for updates' above.");
+                ui.add_space(12.0);
+                let total_db_bytes: u64 = state
+                    .sig_status
+                    .engine_db_files
+                    .iter()
+                    .map(|f| f.bytes)
+                    .sum();
+                let db_summary = if !state.settings.clamav_enabled {
+                    "Deep scanner turned off".to_owned()
+                } else if state.sig_status.engine_db_files.is_empty() {
+                    "Waiting for first update".to_owned()
                 } else {
-                    ui.add_space(4.0);
-                    egui::Grid::new("engine_db_files_grid")
-                        .num_columns(2)
-                        .striped(true)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.strong("Database File");
-                            ui.strong("Size");
-                            ui.end_row();
-                            for f in &state.sig_status.engine_db_files {
-                                ui.monospace(&f.name);
-                                ui.weak(format_bytes(f.bytes as f64));
-                                ui.end_row();
-                            }
+                    format!(
+                        "{} packages ({}) ready",
+                        state.sig_status.engine_db_files.len(),
+                        format_bytes(total_db_bytes as f64)
+                    )
+                };
+                let rules_summary = format!(
+                    "{} active protection rules",
+                    state.sig_status.yara_rule_count
+                );
+                let blocklist_summary = format!(
+                    "{} IPs · {} domains blocked",
+                    state.threat_feed.malicious_ips.len(),
+                    state.threat_feed.malicious_domains.len()
+                );
+
+                if ui.available_width() >= 760.0 {
+                    ui.columns(3, |cols| {
+                        crate::theme::panel(&mut cols[0], |ui| {
+                            ui.label(
+                                RichText::new("REAL-TIME PROTECTION RULES")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(crate::theme::text_color(ui, ACCENT)),
+                            );
+                            ui.add_space(3.0);
+                            ui.strong(&rules_summary);
+                            ui.weak("Protects downloads, scripts, and app launches.");
                         });
-                }
-            });
-
-            ui.add_space(6.0);
-
-            // 3. YARA Rule Updates
-            crate::theme::card(ui, "YARA Rule Updates", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    status_badge(
-                        ui,
-                        if state.settings.yara_enabled {
-                            "YARA: On"
-                        } else {
-                            "YARA: Off"
-                        },
-                        if state.settings.yara_enabled { GOOD } else { WARN },
-                    );
-                    status_badge(
-                        ui,
-                        &format!("Active rules: {}", state.sig_status.yara_rule_count),
-                        GOOD,
-                    );
-                    status_badge(
-                        ui,
-                        &format!("Built-in: {}", state.sig_status.yara_builtin_count),
-                        ACCENT,
-                    );
-                    status_badge(
-                        ui,
-                        &format!("Downloaded: {}", state.sig_status.yara_community_count),
-                        if state.sig_status.yara_community_count > 0 {
-                            GOOD
-                        } else {
-                            WARN
-                        },
-                    );
-                    if state.sig_status.yara_updated_at_unix > 0 {
-                        status_badge(
-                            ui,
-                            &format!(
-                                "Updated {}",
-                                format_ago(state.sig_status.yara_updated_at_unix)
-                            ),
-                            GOOD,
-                        );
-                    }
-                });
-                ui.add_space(4.0);
-                if let Some(dir) = wtm_core::av::signatures_dir().map(|d| d.join("yara")) {
-                    ui.weak(format!("Folder: {}", dir.display()));
-                }
-                if !state.sig_status.yara_feeds.is_empty() {
-                    ui.add_space(6.0);
-                    egui::Grid::new("yara_feeds_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.strong("Feed");
-                            ui.strong("Category");
-                            ui.strong("Rules");
-                            ui.strong("Status");
-                            ui.end_row();
-                            for feed in &state.sig_status.yara_feeds {
-                                ui.label(&feed.label);
-                                ui.weak(&feed.category);
-                                ui.monospace(feed.rule_count.to_string());
-                                status_badge(
-                                    ui,
-                                    if feed.downloaded { "Synced" } else { "Pending" },
-                                    if feed.downloaded { GOOD } else { WARN },
-                                );
-                                ui.end_row();
-                            }
+                        crate::theme::panel(&mut cols[1], |ui| {
+                            ui.label(
+                                RichText::new("MALWARE DEFINITIONS")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(crate::theme::text_color(ui, ACCENT)),
+                            );
+                            ui.add_space(3.0);
+                            ui.strong(&db_summary);
+                            ui.weak("Full malware definitions for file and folder scans.");
                         });
-                }
-            });
-
-            ui.add_space(6.0);
-
-            // 4. Network Blocklist
-            crate::theme::card(ui, "Network Blocklist", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    status_badge(
-                        ui,
-                        &format!("Blocked IPs: {}", state.threat_feed.malicious_ips.len()),
-                        if state.threat_feed.malicious_ips.is_empty() {
-                            WARN
-                        } else {
-                            GOOD
-                        },
-                    );
-                    status_badge(
-                        ui,
-                        &format!(
-                            "Blocked domains: {}",
-                            state.threat_feed.malicious_domains.len()
-                        ),
-                        if state.threat_feed.malicious_domains.is_empty() {
-                            WARN
-                        } else {
-                            GOOD
-                        },
-                    );
-                    if ui
-                        .add_enabled(
-                            !state.feed_busy,
-                            egui::Button::new(if state.feed_busy {
-                                "Updating…"
-                            } else {
-                                "Update list"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        state.start_feed_update(ui.ctx());
+                        crate::theme::panel(&mut cols[2], |ui| {
+                            ui.label(
+                                RichText::new("FIREWALL BLOCKLIST")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(crate::theme::text_color(ui, ACCENT)),
+                            );
+                            ui.add_space(3.0);
+                            ui.strong(&blocklist_summary);
+                            ui.weak("Known botnet servers and harmful websites.");
+                        });
+                    });
+                } else {
+                    for (kicker, headline) in [
+                        ("REAL-TIME PROTECTION RULES", rules_summary.as_str()),
+                        ("MALWARE DEFINITIONS", db_summary.as_str()),
+                        ("FIREWALL BLOCKLIST", blocklist_summary.as_str()),
+                    ] {
+                        crate::theme::panel(ui, |ui| {
+                            ui.label(
+                                RichText::new(kicker)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(crate::theme::text_color(ui, ACCENT)),
+                            );
+                            ui.strong(headline);
+                        });
+                        ui.add_space(4.0);
                     }
-                });
-                ui.add_space(4.0);
-                ui.weak("Known botnet servers and harmful websites blocked by the firewall.");
+                }
             });
         });
 }

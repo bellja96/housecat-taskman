@@ -288,8 +288,8 @@ impl View {
         .frame(crate::theme::dialog_frame(ctx))
         .show(ctx,|ui|{
    ui.set_max_width(620.0);ui.heading(crate::i18n::tr("Welcome to TaskCat"));ui.label(crate::i18n::tr("Understand your PC, inspect changes and keep important work responsive."));
-   for (title,description,target) in [("Explore devices","Inspect device identity, health and recent readings.",Destination::Hardware),("Manage applications","Review installed apps and choose package updates.",Destination::Applications),("Build a protection rule","Preview the matching programs before saving a policy.",Destination::Rules),("Review recorded activity","Inspect resource history and recorded protection actions.",Destination::History)]{
-    crate::theme::panel(ui,|ui|{if ui.button(crate::i18n::tr(title)).clicked(){destination=Some(target);close=true;}ui.weak(crate::i18n::tr(description));});
+   for (title,description,target) in [(crate::i18n::tr("Explore devices"),crate::i18n::tr("Inspect device identity, health and recent readings."),Destination::Hardware),(crate::i18n::tr("Manage applications"),crate::i18n::tr("Review installed apps and choose package updates."),Destination::Applications),("Explore Focus Modes","Automatically prioritize games, work apps, and full-screen media.",Destination::Rules),(crate::i18n::tr("Review recorded activity"),crate::i18n::tr("Inspect resource history and recorded protection actions."),Destination::History)]{
+    crate::theme::panel(ui,|ui|{if ui.button(title).clicked(){destination=Some(target);close=true;}ui.weak(description);});
    }
    ui.weak(crate::i18n::tr("Start in monitoring mode. Changes and installers require your explicit review."));if ui.button(crate::i18n::tr("Continue to overview")).clicked(){destination=Some(Destination::Overview);close=true;}
   });

@@ -265,7 +265,7 @@ pub(super) enum Pillar {
     Monitor,
     Security,
     Optimize,
-    Governor,
+    Performance,
     Housecat,
 }
 
@@ -275,7 +275,7 @@ impl Pillar {
             Self::Monitor => "MONITOR",
             Self::Security => "SECURITY",
             Self::Optimize => "OPTIMIZE",
-            Self::Governor => "GOVERNOR",
+            Self::Performance => "PERFORMANCE",
             Self::Housecat => "TASKCAT",
         }
     }
@@ -301,14 +301,7 @@ impl Tab {
             | Self::SecurityUpdates
             | Self::SecuritySettings => Pillar::Security,
             Self::Toolkit | Self::Startup | Self::InstalledApps | Self::Users => Pillar::Optimize,
-            Self::Governor
-            | Self::Limits
-            | Self::Cores
-            | Self::AppPower
-            | Self::KillList
-            | Self::Events
-            | Self::Network
-            | Self::Ports => Pillar::Governor,
+            Self::Focus | Self::Events | Self::Network | Self::Ports => Pillar::Performance,
             Self::Settings | Self::About => Pillar::Housecat,
         }
     }
@@ -328,17 +321,11 @@ impl Tab {
             }
             Self::Overview => crate::i18n::tr("Your machine at a glance"),
             Self::Processes => crate::i18n::tr("Find what is busy. Keep what matters running."),
-            Self::Performance => crate::i18n::tr("Live resource usage and recent trends"),
+            Self::Performance => "Live CPU, memory, disk, network, and GPU resource charts",
             Self::Disks => crate::i18n::tr("Free space, disk activity and what takes up the space"),
-            Self::Sensors => crate::i18n::tr("Temperatures, fan speeds and thermal control"),
+            Self::Sensors => "Component package temperatures, cooling controls, and detailed sensors",
             Self::History => crate::i18n::tr("Understand resource usage over time"),
-            Self::Governor => crate::i18n::tr("How automatic protection keeps your PC responsive"),
-            Self::Limits => crate::i18n::tr("Give each app a predictable resource budget"),
-            Self::Cores => crate::i18n::tr("Choose which cores apps run on"),
-            Self::AppPower => {
-                crate::i18n::tr("Switch the power plan and stay awake while an app runs")
-            }
-            Self::KillList => crate::i18n::tr("Choose which background tasks may be ended"),
+            Self::Focus => "Automated Game, Productivity, Media, and General focus modes",
             Self::Events => crate::i18n::tr("A record of decisions and actions"),
             Self::Startup => crate::i18n::tr("Choose what starts when you sign in"),
             Self::Services => crate::i18n::tr("Inspect and manage Windows services"),
@@ -351,7 +338,7 @@ impl Tab {
             Self::VirusScanner => "Real-time file shield, folder scanner, and quarantine",
             Self::VaultGuard => "Locks browser cookies, saved logins, and app tokens to owner apps",
             Self::ThreatHeuristics => "Suspicious app behavior monitor and 24-hour log",
-            Self::SecurityUpdates => "Virus definitions, rule feeds, and network blocklists",
+            Self::SecurityUpdates => "Automatic malware definitions, protection rules, and network blocklists",
             Self::SecuritySettings => "Protection toggles, tamper defense, and alert options",
             Self::Settings => crate::i18n::tr("Make TaskCat work the way you do"),
             Self::About => crate::i18n::tr("Built for a responsive Windows PC"),
@@ -846,15 +833,15 @@ pub(super) fn pillar_dock(ui: &mut Ui, _data: &Data, state: &mut UiState) {
 
     if dock_pillar(
         ui,
-        Icon::Limits,
-        crate::i18n::tr("Governor"),
-        active_pillar == Pillar::Governor,
+        Icon::Performance,
+        "Performance",
+        active_pillar == Pillar::Performance,
         None,
     )
     .clicked()
-        && active_pillar != Pillar::Governor
+        && active_pillar != Pillar::Performance
     {
-        state.tab = Tab::Governor;
+        state.tab = Tab::Focus;
     }
 
     // Bottom-anchored group: Basic/Adv mode pill + Settings + About
@@ -913,7 +900,7 @@ pub(super) fn pillar_dock(ui: &mut Ui, _data: &Data, state: &mut UiState) {
             };
             if state.ui_mode == UiMode::Basic
                 && !state.tab.visible_in_basic()
-                && state.tab.pillar() != Pillar::Governor
+                && state.tab.pillar() != Pillar::Performance
             {
                 state.tab = match state.tab.pillar() {
                     Pillar::Security => Tab::SecurityOverview,
@@ -1096,7 +1083,7 @@ pub(super) fn sub_tab_bar(ui: &mut Ui, data: &Data, state: &mut UiState) {
                                     continue;
                                 }
                                 if basic
-                                    && pillar != Pillar::Governor
+                                    && pillar != Pillar::Performance
                                     && !tab.visible_in_basic()
                                     && state.tab != *tab
                                 {

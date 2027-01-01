@@ -16,8 +16,7 @@ pub enum Page {
     Charts,
     Service,
     File,
-    Telegram,
-    Ai,
+    Discord,
 }
 
 impl Page {
@@ -27,8 +26,17 @@ impl Page {
     }
 }
 
-/// The bar of Settings pages.
+/// The bar of Settings pages (showing raw `config.toml` in Advanced mode).
+#[cfg(test)]
 pub fn page_bar(ui: &mut Ui, page: &mut Page) {
+    page_bar_for_mode(ui, page, true);
+}
+
+/// The bar of Settings pages; `advanced` controls whether raw `config.toml` is shown.
+pub fn page_bar_for_mode(ui: &mut Ui, page: &mut Page, advanced: bool) {
+    if !advanced && *page == Page::File {
+        *page = Page::Service;
+    }
     egui::Frame::new()
         .inner_margin(crate::theme::page_padding(ui))
         .show(ui, |ui| {
@@ -36,7 +44,7 @@ pub fn page_bar(ui: &mut Ui, page: &mut Page) {
             let width = ui.available_width();
             let compact = width < 820.0;
             let tight = width < 620.0;
-            let tabs = [
+            let mut tabs: Vec<(Page, &str, &str)> = vec![
                 (
                     Page::Window,
                     crate::i18n::tr("This window"),
@@ -62,14 +70,11 @@ pub fn page_bar(ui: &mut Ui, page: &mut Page) {
                     crate::i18n::tr("Service settings"),
                     crate::i18n::tr("Service"),
                 ),
-                (Page::File, "config.toml", crate::i18n::tr("File")),
-                (Page::Telegram, "Telegram", "Telegram"),
-                (
-                    Page::Ai,
-                    crate::i18n::tr("AI assistant"),
-                    crate::i18n::tr("AI"),
-                ),
             ];
+            if advanced {
+                tabs.push((Page::File, "config.toml", crate::i18n::tr("File")));
+            }
+            tabs.push((Page::Discord, "Discord Alerts", "Discord"));
             let mut render = |ui: &mut Ui, p, label: &str, short: &str| {
                 let response = crate::theme::choice(
                     ui,
@@ -372,7 +377,7 @@ fn form(ui: &mut Ui, c: &wtm_policy::Config, text: &str) -> Option<String> {
         }
     });
 
-    option_group(ui, crate::i18n::tr("CPU governor"));
+    option_group(ui, "Background CPU protection");
     if let Some(on) = policy_switch(
         ui,
         icon::SPEED,
@@ -913,8 +918,7 @@ mod tests {
                     "Charts and history",
                     "Service settings",
                     "config.toml",
-                    "Telegram",
-                    "AI assistant",
+                    "Discord Alerts",
                 ]
                 .into_iter()
                 .enumerate()
@@ -930,9 +934,9 @@ mod tests {
                         "{language:?}/{width}: {label} {rect:?}, first {first:?}"
                     );
                 }
-                h.get_by_label("Telegram").click();
+                h.get_by_label("Discord Alerts").click();
                 h.run();
-                assert_eq!(*h.state(), Page::Telegram);
+                assert_eq!(*h.state(), Page::Discord);
             }
         }
     }

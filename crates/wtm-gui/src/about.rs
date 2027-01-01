@@ -6,36 +6,36 @@ const ACCENT: Color32 = Color32::from_rgb(222, 120, 60);
 
 const HIGHLIGHTS: [(&str, &str); 8] = [
     (
-        "Never stuck at 100% CPU",
-        "Automatically eases off runaway background apps and restores full speed once your PC recovers.",
+        "Automated Focus Modes",
+        "Automatically detects Game, Productivity, Media, and General workloads to prioritize your active window and pause non-essential services.",
     ),
     (
-        "Budgets per app",
-        "Set clear CPU and memory limits that follow an app and every helper process it starts.",
+        "Dynamic Component Temps",
+        "Instant thermal-colored CPU, GPU, and Disk package temperature cards with custom graphics and cooling controls.",
     ),
     (
-        "24/7 Background Security",
-        "File shield, app launch guard, Vault Guard cookie isolation, and firewall protect your PC even when closed.",
+        "24/7 Data Defence & Security",
+        "File shield, app launch guard, Data Defence cookie and login isolation, and firewall protect your PC around the clock.",
     ),
     (
         "Encrypted Quarantine & Self-Defense",
         "Isolates blocked threats in an encrypted vault while tamper defense keeps protection services running.",
     ),
     (
-        "The app you use stays fast",
-        "The window in front of you is never slowed down, so background protection stays out of your way.",
+        "Discord Webhook Alerts",
+        "Optional outbound-only Discord webhook notifications deliver security and overload alerts straight to your server.",
+    ),
+    (
+        "Never stuck at 100% CPU",
+        "Automatically eases off runaway background tasks and restores full speed once your PC recovers.",
     ),
     (
         "Learns from history",
         "Tracks usage over weeks to spot memory leaks and repeat resource hogs automatically.",
     ),
     (
-        "Stops what must not run",
-        "Custom rules can cap, pause, or close unwanted background programs automatically.",
-    ),
-    (
         "Safe by design",
-        "Core Windows processes are never touched, and temporary changes roll back cleanly.",
+        "Core Windows processes are never touched, and temporary priority or service changes roll back cleanly.",
     ),
 ];
 
@@ -304,7 +304,7 @@ mod tests {
             h.query_by_label(&format!("What's new in {}", env!("CARGO_PKG_VERSION")))
                 .is_some()
         );
-        assert!(h.query_by_label_contains("Budgets per app").is_some());
+        assert!(h.query_by_label_contains("Automated Focus Modes").is_some());
         assert!(h.query_by_label("You have the latest version.").is_some());
         h.get_by_label("Copy diagnostic information").scroll_to_me();
         h.run();

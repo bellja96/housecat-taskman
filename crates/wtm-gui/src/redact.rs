@@ -119,6 +119,7 @@ impl Redactor {
 }
 
 /// `redact` with the current account hidden.
+#[allow(dead_code)]
 pub fn redact(text: &str) -> String {
     Redactor::for_current_user().redact(text)
 }

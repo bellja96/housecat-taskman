@@ -821,10 +821,6 @@ fn port_menu(
             intents.push(Intent::OpenLocation(target));
             ui.close();
         }
-        if ui.button(crate::i18n::tr("Add to kill list…")).clicked() {
-            intents.push(Intent::AddToKillList(p.name.clone()));
-            ui.close();
-        }
         crate::theme::divider(ui);
     }
     if u.protocol == Protocol::Tcp

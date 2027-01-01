@@ -18,6 +18,8 @@ pub struct Governor {
     throttled: HashMap<Key, Throttled>,
     /// The app the user is working in (and its child processes).
     foreground: HashSet<Key>,
+    /// Screen-recording, streaming, and screenshare processes (plus child encoders), never throttled.
+    capture_exempt: HashSet<Key>,
 }
 
 #[derive(Debug)]
@@ -37,6 +39,7 @@ impl Governor {
             low_since: None,
             throttled: HashMap::new(),
             foreground: HashSet::new(),
+            capture_exempt: HashSet::new(),
         }
     }
 
@@ -44,6 +47,12 @@ impl Governor {
     /// they are never throttled and lose any throttling right away.
     pub fn set_foreground(&mut self, keys: HashSet<Key>) {
         self.foreground = keys;
+    }
+
+    /// Screen-recording, clip-capture, and screenshare processes resolved by
+    /// the service (including install-path matches and child encoders).
+    pub fn set_capture_exempt(&mut self, keys: HashSet<Key>) {
+        self.capture_exempt = keys;
     }
 
     /// Replaces the configuration, keeping track of already throttled processes.
@@ -66,6 +75,7 @@ impl Governor {
                 .iter()
                 .any(|p| p.pid == pid && p.create_time == created)
         });
+        let auto_capture = crate::focus::collect_capture_and_comms_keys_by_name(&snap.processes);
         let mut out = Vec::new();
         let released: Vec<_> = self
             .throttled
@@ -76,6 +86,9 @@ impl Governor {
                     .exempt
                     .iter()
                     .any(|e| glob_match(e, &t.target.name))
+                    || self.capture_exempt.contains(key)
+                    || auto_capture.contains(key)
+                    || crate::focus::is_screen_capture_or_comms(&t.target.name, None)
                 {
                     Some((*key, "exempt from governor"))
                 } else if self.cfg.protect_foreground && self.foreground.contains(key) {
@@ -128,6 +141,7 @@ impl Governor {
     }
 
     fn escalate(&mut self, now: Instant, snap: &Snapshot, system_cpu: f32) -> Vec<Decision> {
+        let auto_capture = crate::focus::collect_capture_and_comms_keys_by_name(&snap.processes);
         let mut offenders: Vec<_> = snap
             .processes
             .iter()
@@ -136,6 +150,12 @@ impl Governor {
             })
             .filter(|p| protection_reason(p.pid, &p.name).is_none())
             .filter(|p| !self.cfg.exempt.iter().any(|e| glob_match(e, &p.name)))
+            .filter(|p| {
+                let k = (p.pid, p.create_time);
+                !self.capture_exempt.contains(&k)
+                    && !auto_capture.contains(&k)
+                    && !crate::focus::is_screen_capture_or_comms(&p.name, None)
+            })
             .filter(|p| {
                 !(self.cfg.protect_foreground && self.foreground.contains(&(p.pid, p.create_time)))
             })

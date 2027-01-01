@@ -1060,7 +1060,7 @@ impl Worker {
                 });
                 self.load(Panel::Config);
             }
-            UiCommand::SaveTelegram { config, session } => {
+            UiCommand::SaveDiscord { config, session } => {
                 let current_session = self.data().service_session;
                 let result = if session != current_session {
                     Err(crate::i18n::tr(
@@ -1069,8 +1069,8 @@ impl Worker {
                     .to_owned())
                 } else {
                     match self.client.as_mut() {
-                        None => Err(without_service(&self.data, NO_TELEGRAM)),
-                        Some(c) => match c.call(&Request::SetTelegram(config)) {
+                        None => Err(without_service(&self.data, NO_DISCORD)),
+                        Some(c) => match c.call(&Request::SetDiscord(config)) {
                             Ok(Response::Done) => Ok(()),
                             Ok(other) => Err(unexpected(other).to_string()),
                             Err(e) => Err(e.to_string()),
@@ -1080,30 +1080,26 @@ impl Worker {
                 self.data().message = Some(match result {
                     Ok(()) => (
                         EventLevel::Info,
-                        crate::i18n::tr(
-                            "Telegram settings saved; the bot follows them within seconds.",
-                        )
-                        .into(),
+                        "Discord alert settings saved; the service applies them within seconds.".into(),
                     ),
-                    Err(e) => (EventLevel::Error, {
-                        crate::i18n::format(
-                            "Saving the Telegram settings failed: {0}",
-                            std::slice::from_ref(&e),
-                        )
-                    }),
+                    Err(e) => (
+                        EventLevel::Error,
+                        format!("Saving Discord alert settings failed: {e}"),
+                    ),
                 });
-                self.load(Panel::Telegram);
+                self.load(Panel::Discord);
             }
-            UiCommand::TestTelegram { session } => {
+            UiCommand::TestDiscord { session } => {
                 let tested = |result: Result<String, String>| match result {
                     Ok(t) => (EventLevel::Info, t),
-                    Err(e) => (EventLevel::Error, {
-                        crate::i18n::format("Telegram test failed: {0}", std::slice::from_ref(&e))
-                    }),
+                    Err(e) => (
+                        EventLevel::Error,
+                        format!("Discord webhook test failed: {e}"),
+                    ),
                 };
                 if self.client.is_none() {
                     self.data().message =
-                        Some(tested(Err(without_service(&self.data, NO_TELEGRAM))));
+                        Some(tested(Err(without_service(&self.data, NO_DISCORD))));
                     return;
                 }
                 if !self.data().has_service_session(session) {
@@ -1113,7 +1109,6 @@ impl Worker {
                     .to_owned())));
                     return;
                 }
-                // Telegram may take half a minute to answer.
                 self.aside(move |client, data| {
                     if !data
                         .lock()
@@ -1123,7 +1118,7 @@ impl Worker {
                         return;
                     }
                     let result = client.map_err(|e| e.to_string()).and_then(|mut c| {
-                        match c.call(&Request::TestTelegram) {
+                        match c.call(&Request::TestDiscord) {
                             Ok(Response::Text(t)) => Ok(t),
                             Ok(other) => Err(unexpected(other).to_string()),
                             Err(e) => Err(e.to_string()),
@@ -1474,6 +1469,39 @@ impl Worker {
                     Err(e) => (EventLevel::Error, e),
                 });
             }
+            UiCommand::SetFocusConfig(focus_cfg) => {
+                let mode_label = if focus_cfg.auto_detect {
+                    "Automatic Focus detection".to_owned()
+                } else {
+                    format!("{} Focus mode", focus_cfg.manual_mode.label())
+                };
+                let result = match self.client.as_mut() {
+                    Some(client) if client.is_admin() => {
+                        match client.call(&Request::SetFocusConfig(focus_cfg)) {
+                            Ok(Response::Done) => {
+                                if let Ok(Response::StatusChanged { revision, status }) =
+                                    client.call(&Request::StatusIfChanged { since: 0 })
+                                {
+                                    self.status_rev = revision;
+                                    self.data().status = Some(*status);
+                                }
+                                Ok(format!("{mode_label} applied."))
+                            }
+                            Ok(Response::Error(e)) => Err(e),
+                            Ok(other) => Err(unexpected(other).to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    _ => Err(
+                        "Changing Focus Mode settings requires the TaskCat service and administrator rights."
+                            .to_owned(),
+                    ),
+                };
+                self.data().message = Some(match result {
+                    Ok(msg) => (EventLevel::Info, msg),
+                    Err(e) => (EventLevel::Error, e),
+                });
+            }
         }
     }
 
@@ -1557,16 +1585,16 @@ impl Worker {
                 data.swarm = parsed.map(|c| c.swarm).unwrap_or_default();
                 data.config = Some(r);
             }
-            Panel::Telegram => {
+            Panel::Discord => {
                 let r = match self.client.as_mut() {
-                    None => Err(without_service(&self.data, NO_TELEGRAM)),
-                    Some(c) => match c.call(&Request::GetTelegram) {
-                        Ok(Response::Telegram(cfg)) => Ok(cfg),
+                    None => Err(without_service(&self.data, NO_DISCORD)),
+                    Some(c) => match c.call(&Request::GetDiscord) {
+                        Ok(Response::Discord(cfg)) => Ok(cfg),
                         Ok(other) => Err(unexpected(other).to_string()),
                         Err(e) => Err(e.to_string()),
                     },
                 };
-                self.data().telegram = Some(r);
+                self.data().discord = Some(r);
             }
             Panel::Startup => {
                 let list = wtm_core::startup::list_startup();

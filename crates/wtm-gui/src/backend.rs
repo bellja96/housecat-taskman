@@ -68,7 +68,7 @@ pub type AppHistory = (Vec<AppStats>, Vec<Finding>);
 
 const NO_SERVICE: &str = "Usage history is recorded by the TaskCat service";
 const NO_CONFIG: &str = "The configuration belongs to the TaskCat service";
-pub(crate) const NO_TELEGRAM: &str = "The Telegram bot runs in the TaskCat service";
+pub(crate) const NO_DISCORD: &str = "Discord alerts run in the TaskCat service";
 
 /// Why `what` (one of the constants above) is unavailable: the service is not
 /// running, or it is another version that this window cannot talk to.
@@ -444,8 +444,8 @@ pub struct Data {
     /// Processes to announce with a notification when they exit, and since
     /// when.
     pub exit_watches: Vec<(ProcessRef, Instant)>,
-    /// The service's Telegram bot settings (admins only).
-    pub telegram: Option<Result<wtm_policy::TelegramConfig, String>>,
+    /// The service's Discord webhook alert settings (admins only).
+    pub discord: Option<Result<wtm_policy::DiscordConfig, String>>,
     pub message: Option<(EventLevel, String)>,
     /// The GUI runs with administrator rights.
     pub elevated: bool,
@@ -482,7 +482,7 @@ impl Data {
         self.config = None;
         self.kill_list.clear();
         self.swarm = wtm_policy::SwarmConfig::default();
-        self.telegram = None;
+        self.discord = None;
         self.app_history = None;
         self.series = None;
         self.device_history = None;
@@ -623,13 +623,13 @@ pub enum UiCommand {
         toml: String,
         base: Option<String>,
     },
-    /// Replace the Telegram bot settings (admin only).
-    SaveTelegram {
-        config: wtm_policy::TelegramConfig,
+    /// Replace the Discord webhook alert settings (admin only).
+    SaveDiscord {
+        config: wtm_policy::DiscordConfig,
         session: u64,
     },
-    /// Have the service send a test message to the allowed chats.
-    TestTelegram {
+    /// Have the service send a test embed to the saved Discord webhook.
+    TestDiscord {
         session: u64,
     },
     /// Write a full memory dump of the process to the Temp folder.
@@ -679,6 +679,8 @@ pub enum UiCommand {
     TestSecurityNotification { quiet: bool },
     /// Execute an admin-authenticated Security Center action in `wtm-service`.
     SecurityAction(wtm_ipc::SecurityAction),
+    /// Save automated Performance Focus Modes settings (`focus.json`, admin only).
+    SetFocusConfig(wtm_policy::FocusPolicyConfig),
 }
 
 impl UiCommand {
@@ -741,8 +743,8 @@ pub enum Panel {
     History,
     /// The service's configuration file.
     Config,
-    /// The Telegram bot settings.
-    Telegram,
+    /// The Discord webhook alert settings.
+    Discord,
     /// Which files are read and written right now (Disks tab).
     DiskActivity,
 }

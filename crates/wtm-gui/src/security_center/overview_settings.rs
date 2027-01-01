@@ -133,7 +133,7 @@ pub fn show_overview(
     let vault_holds = state.pending_vault_holds_count();
     if vault_holds > 0 {
         risks.push(format!(
-            "{vault_holds} unauthorized vault access attempt(s) paused in Vault Guard"
+            "{vault_holds} unauthorized access attempt(s) paused in Data Defence"
         ));
     }
     if !state.pending_holds.is_empty() {
@@ -186,7 +186,7 @@ pub fn show_overview(
         warnings.push("File shield or app launch guard is turned off".into());
     }
     if !state.settings.vault_guard_enabled {
-        warnings.push("Vault Guard cookie & login protection is turned off".into());
+        warnings.push("Data Defence cookie & login protection is turned off".into());
     }
     if !state.settings.yara_enabled && !state.settings.clamav_enabled {
         warnings.push("All malware scanning engines are turned off".into());
@@ -281,13 +281,13 @@ pub fn show_overview(
                                 status_badge(
                                     ui,
                                     if vault_holds > 0 {
-                                        "Vault Guard: Alert"
+                                        "Data Defence: Alert"
                                     } else if vg_ok {
-                                        "Vault Guard: Active"
+                                        "Data Defence: Active"
                                     } else if state.protection_paused_until.is_some() {
-                                        "Vault Guard: Paused"
+                                        "Data Defence: Paused"
                                     } else {
-                                        "Vault Guard: Off"
+                                        "Data Defence: Off"
                                     },
                                     if vault_holds > 0 {
                                         BAD
@@ -343,7 +343,7 @@ pub fn show_overview(
                                 if vault_holds > 0
                                     && ui
                                         .button(
-                                            RichText::new("Review vault alert")
+                                            RichText::new("Review Data Defence alert")
                                                 .strong()
                                                 .color(crate::theme::text_color(ui, BAD)),
                                         )
@@ -368,7 +368,7 @@ pub fn show_overview(
                                 if ui.button("Firewall").clicked() {
                                     nav = Some(OverviewNav::Firewall);
                                 }
-                                if ui.button("Vault Guard").clicked() {
+                                if ui.button("Data Defence").clicked() {
                                     nav = Some(OverviewNav::VaultGuard);
                                 }
                                 if ui.button("Security Updates").clicked() {
@@ -449,7 +449,7 @@ pub fn show_security_settings(
                     );
                     changed |= crate::theme::ios_toggle_row(
                         ui,
-                        "Infostealer Vault Guard",
+                        "Data Defence",
                         "Locks browser cookies, saved logins, and app tokens to their signed owner apps.",
                         GOOD,
                         None,
@@ -633,8 +633,8 @@ pub fn show_security_settings(
                     }
                     changed |= crate::theme::ios_toggle_row(
                         ui,
-                        "YARA Rule Engine",
-                        "Fast pattern matching for scripts, downloads, and app connections.",
+                        "Pattern & Script Shield",
+                        "Fast real-time threat detection for downloads, scripts, and app connections.",
                         ACCENT,
                         None,
                         &mut state.settings.yara_enabled,

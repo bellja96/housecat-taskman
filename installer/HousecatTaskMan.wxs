@@ -82,9 +82,6 @@
           <Component Id="MemoryGuardDocumentation">
             <File Id="MemoryGuardGuide" Source="docs\memory-guard.md" KeyPath="yes" />
           </Component>
-          <Component Id="TelegramDocumentation">
-            <File Id="TelegramGuide" Source="docs\telegram.md" KeyPath="yes" />
-          </Component>
         </Directory>
 
         <Component Id="Cli">
@@ -95,8 +92,8 @@
           <File Id="ServiceExe" Source="$(BinDir)\hck-service.exe" KeyPath="yes" />
           <ServiceInstall Id="HousecatTaskManService"
                           Name="HousecatTaskMan"
-                          DisplayName="Housecat TaskMan Governor"
-                          Description="Keeps the system responsive by throttling processes that overload the CPU."
+                          DisplayName="TaskCat Performance and Security Service"
+                          Description="Keeps Windows responsive with automated Focus Modes and 24/7 background security."
                           Type="ownProcess"
                           Start="auto"
                           ErrorControl="normal"
@@ -278,7 +275,6 @@
       <ComponentRef Id="UsageDocumentation" />
       <ComponentRef Id="ConfigurationDocumentation" />
       <ComponentRef Id="MemoryGuardDocumentation" />
-      <ComponentRef Id="TelegramDocumentation" />
       <ComponentRef Id="Cli" />
       <ComponentRef Id="Service" />
       <ComponentRef Id="Readme" />

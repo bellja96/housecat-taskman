@@ -3,9 +3,9 @@
 use crate::backend::{Data, Mode, Panel, UiCommand};
 use crate::i18n::LocalDecimal;
 use crate::i18n::PercentAffix;
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Ui};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use wtm_core::hardware::{HardwareReport, SensorKind, unix_ms};
+use wtm_core::hardware::{HardwareReport, Sensor, SensorKind, unix_ms};
 use wtm_policy::{CoolingMode, CoolingProfile, CurvePoint};
 
 #[derive(Default)]
@@ -14,6 +14,7 @@ pub struct SensorsView {
     pub profiles: HashMap<String, CoolingProfile>,
     search: String,
     filter: Option<SensorKind>,
+    show_detailed_sensors: bool,
     observed_at: u64,
     history: HashMap<String, VecDeque<f32>>,
     extremes: HashMap<String, (f32, f32)>,
@@ -110,6 +111,420 @@ fn range(kind: SensorKind, min: f32, max: f32) -> String {
     crate::i18n::decimal(format!("{min:.digits$} – {max:.digits$} {}", kind.unit()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComponentKind {
+    Cpu,
+    Gpu,
+    Disk,
+}
+
+impl ComponentKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Disk => "Disk",
+        }
+    }
+
+    fn fallback_color(self) -> Color32 {
+        match self {
+            Self::Cpu => crate::theme::CPU,
+            Self::Gpu => crate::theme::GPU,
+            Self::Disk => crate::theme::ACCENT,
+        }
+    }
+
+    fn thermal_band(self, celsius: f32) -> (&'static str, Color32) {
+        let (warm_at, hot_at) = match self {
+            Self::Cpu => (65.0, 82.0),
+            Self::Gpu => (65.0, 80.0),
+            Self::Disk => (50.0, 60.0),
+        };
+        if celsius >= hot_at {
+            ("Hot", crate::theme::BAD)
+        } else if celsius >= warm_at {
+            ("Warm", crate::theme::WARN)
+        } else {
+            ("Cool", crate::theme::GOOD)
+        }
+    }
+}
+
+fn is_gpu_sensor(dev: &str, name: &str, id: &str) -> bool {
+    dev.contains("gpu")
+        || dev.contains("graphics")
+        || dev.contains("geforce")
+        || dev.contains("radeon")
+        || dev.contains("nvidia")
+        || dev.contains("rtx")
+        || dev.contains("gtx")
+        || dev.contains("rx ")
+        || dev.contains("intel arc")
+        || name.contains("gpu")
+        || id.contains("gpu")
+}
+
+fn is_disk_sensor(dev: &str, name: &str, id: &str) -> bool {
+    if is_gpu_sensor(dev, name, id)
+        || dev.contains("cpu")
+        || dev.contains("ryzen")
+        || dev.contains("core i")
+        || dev.contains("core ultra")
+    {
+        return false;
+    }
+    dev.contains("nvme")
+        || dev.contains("ssd")
+        || dev.contains("hdd")
+        || dev.contains("disk")
+        || dev.contains("drive")
+        || dev.contains("storage")
+        || dev.contains("samsung")
+        || dev.contains("western digital")
+        || dev.contains("wd ")
+        || dev.contains("wd_")
+        || dev.contains("seagate")
+        || dev.contains("crucial")
+        || dev.contains("kingston")
+        || dev.contains("micron")
+        || dev.contains("hynix")
+        || dev.contains("sandisk")
+        || dev.contains("toshiba")
+        || dev.contains("sabrent")
+        || id.contains("/nvme")
+        || id.contains("/hdd")
+        || id.contains("/ssd")
+        || id.contains("storage")
+        || name.contains("nvme")
+        || name.contains("drive")
+        || name.contains("composite")
+}
+
+fn resolve_component_sensor(report: &HardwareReport, kind: ComponentKind) -> Option<&Sensor> {
+    let mut best: Option<(u8, f32, &Sensor)> = None;
+    for s in &report.sensors {
+        if s.kind != SensorKind::Temperature {
+            continue;
+        }
+        let Some(val) = s.value.filter(|v| v.is_finite() && *v > -40.0 && *v < 150.0) else {
+            continue;
+        };
+        let dev = s.device.to_ascii_lowercase();
+        let name = s.name.to_ascii_lowercase();
+        let id = s.id.to_ascii_lowercase();
+
+        let rank = match kind {
+            ComponentKind::Cpu => {
+                if is_gpu_sensor(&dev, &name, &id) || is_disk_sensor(&dev, &name, &id) {
+                    continue;
+                }
+                let cpu_like = dev.contains("cpu")
+                    || dev.contains("processor")
+                    || dev.contains("intel")
+                    || dev.contains("amd")
+                    || dev.contains("ryzen")
+                    || dev.contains("core")
+                    || id.contains("cpu")
+                    || name.contains("cpu")
+                    || name.contains("package")
+                    || name.contains("tctl")
+                    || name.contains("tdie");
+                if !cpu_like {
+                    continue;
+                }
+                if name.contains("package") || name.contains("tctl") || name.contains("tdie") {
+                    0
+                } else if name.contains("average") || name.contains("ccd") || name == "cpu" {
+                    1
+                } else {
+                    2
+                }
+            }
+            ComponentKind::Gpu => {
+                if !is_gpu_sensor(&dev, &name, &id) {
+                    continue;
+                }
+                let discrete_bonus = if dev.contains("nvidia")
+                    || dev.contains("geforce")
+                    || dev.contains("rtx")
+                    || dev.contains("gtx")
+                    || dev.contains("radeon rx")
+                {
+                    0
+                } else {
+                    2
+                };
+                let sensor_rank = if name.contains("core")
+                    || name.contains("package")
+                    || name.contains("edge")
+                    || name == "gpu"
+                {
+                    0
+                } else {
+                    1
+                };
+                discrete_bonus + sensor_rank
+            }
+            ComponentKind::Disk => {
+                if !is_disk_sensor(&dev, &name, &id) {
+                    continue;
+                }
+                if name.contains("composite") || name.contains("package") || name.contains("temperature") {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+
+        let replace = match best {
+            None => true,
+            Some((best_rank, best_val, _)) => {
+                rank < best_rank || (rank == best_rank && val > best_val)
+            }
+        };
+        if replace {
+            best = Some((rank, val, s));
+        }
+    }
+    best.map(|(_, _, s)| s)
+}
+
+/// Custom vector hardware graphic painted with `egui::Painter` for CPU, GPU, and Disk hero boxes.
+fn paint_component_graphic(ui: &mut Ui, kind: ComponentKind, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+
+    p.rect_filled(rect, size * 0.22, color.gamma_multiply(0.18));
+    p.rect_stroke(
+        rect,
+        size * 0.22,
+        Stroke::new(1.1, color.gamma_multiply(0.48)),
+        egui::StrokeKind::Inside,
+    );
+
+    let fg = crate::theme::text_color(ui, color);
+    let stroke = Stroke::new((size * 0.048).clamp(1.4, 2.2), fg);
+    let thin = Stroke::new((size * 0.032).clamp(1.0, 1.5), fg.gamma_multiply(0.8));
+
+    match kind {
+        ComponentKind::Cpu => {
+            // Processor IHS package + inner silicon die + 4 contact pins per edge
+            let body = Rect::from_center_size(c, egui::vec2(size * 0.48, size * 0.48));
+            p.rect_stroke(body, size * 0.07, stroke, egui::StrokeKind::Middle);
+            let die = Rect::from_center_size(c, egui::vec2(size * 0.24, size * 0.24));
+            p.rect_filled(die, size * 0.03, fg.gamma_multiply(0.22));
+            p.rect_stroke(die, size * 0.03, thin, egui::StrokeKind::Middle);
+            p.line_segment([Pos2::new(die.left(), c.y), Pos2::new(die.right(), c.y)], thin);
+            p.line_segment([Pos2::new(c.x, die.top()), Pos2::new(c.x, die.bottom())], thin);
+
+            let pin_len = size * 0.085;
+            for step in [-0.15_f32, -0.05, 0.05, 0.15] {
+                let dx = c.x + size * step;
+                let dy = c.y + size * step;
+                // Top & bottom pins
+                p.line_segment(
+                    [Pos2::new(dx, body.top() - pin_len), Pos2::new(dx, body.top())],
+                    thin,
+                );
+                p.line_segment(
+                    [Pos2::new(dx, body.bottom()), Pos2::new(dx, body.bottom() + pin_len)],
+                    thin,
+                );
+                // Left & right pins
+                p.line_segment(
+                    [Pos2::new(body.left() - pin_len, dy), Pos2::new(body.left(), dy)],
+                    thin,
+                );
+                p.line_segment(
+                    [Pos2::new(body.right(), dy), Pos2::new(body.right() + pin_len, dy)],
+                    thin,
+                );
+            }
+        }
+        ComponentKind::Gpu => {
+            // Dual-fan PCIe graphics card shroud + I/O bracket + PCIe gold finger
+            let card = Rect::from_center_size(
+                Pos2::new(c.x + size * 0.02, c.y - size * 0.02),
+                egui::vec2(size * 0.64, size * 0.38),
+            );
+            p.rect_stroke(card, size * 0.06, stroke, egui::StrokeKind::Middle);
+            // Left PCIe I/O bracket
+            p.line_segment(
+                [
+                    Pos2::new(card.left() - size * 0.05, card.top() - size * 0.04),
+                    Pos2::new(card.left() - size * 0.05, card.bottom() + size * 0.07),
+                ],
+                stroke,
+            );
+            // Bottom PCIe connector strip
+            let pcie = Rect::from_min_max(
+                Pos2::new(card.left() + size * 0.10, card.bottom()),
+                Pos2::new(card.right() - size * 0.10, card.bottom() + size * 0.055),
+            );
+            p.rect_filled(pcie, 1.5, fg.gamma_multiply(0.55));
+            // Dual cooling fans
+            let fan_r = size * 0.115;
+            for fx in [card.center().x - size * 0.15, card.center().x + size * 0.15] {
+                let fc = Pos2::new(fx, card.center().y);
+                p.circle_stroke(fc, fan_r, thin);
+                p.circle_filled(fc, size * 0.028, fg);
+                for (ux, uy) in [(0.7, 0.7), (-0.7, 0.7), (-0.7, -0.7), (0.7, -0.7)] {
+                    p.line_segment(
+                        [fc, Pos2::new(fc.x + fan_r * 0.82 * ux, fc.y + fan_r * 0.82 * uy)],
+                        thin,
+                    );
+                }
+            }
+        }
+        ComponentKind::Disk => {
+            // M.2 NVMe / SSD storage module with M-key connector, controller & NAND chips
+            let drive = Rect::from_center_size(c, egui::vec2(size * 0.66, size * 0.36));
+            p.rect_stroke(drive, size * 0.06, stroke, egui::StrokeKind::Middle);
+            // Left M-key gold edge contacts
+            let tab = Rect::from_min_max(
+                Pos2::new(drive.left() - size * 0.045, drive.top() + size * 0.07),
+                Pos2::new(drive.left(), drive.bottom() - size * 0.07),
+            );
+            p.rect_filled(tab, 1.5, fg.gamma_multiply(0.65));
+            // Controller IC + 2 NAND flash packages
+            let ctrl = Rect::from_center_size(
+                Pos2::new(drive.left() + size * 0.15, c.y),
+                egui::vec2(size * 0.13, size * 0.18),
+            );
+            p.rect_filled(ctrl, 2.0, fg.gamma_multiply(0.26));
+            p.rect_stroke(ctrl, 2.0, thin, egui::StrokeKind::Middle);
+            for nx in [drive.left() + size * 0.34, drive.left() + size * 0.50] {
+                let nand = Rect::from_center_size(
+                    Pos2::new(nx, c.y),
+                    egui::vec2(size * 0.12, size * 0.20),
+                );
+                p.rect_filled(nand, 2.0, fg.gamma_multiply(0.18));
+                p.rect_stroke(nand, 2.0, thin, egui::StrokeKind::Middle);
+            }
+        }
+    }
+}
+
+fn thermal_pill(ui: &mut Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .size(11.0)
+                    .strong()
+                    .color(crate::theme::text_color(ui, color)),
+            );
+        });
+}
+
+fn render_component_hero_box(
+    ui: &mut Ui,
+    report: &HardwareReport,
+    view: &SensorsView,
+    kind: ComponentKind,
+) {
+    let dark = ui.visuals().dark_mode;
+    let sensor = resolve_component_sensor(report, kind);
+    let val = sensor.and_then(|s| s.value).filter(|v| v.is_finite());
+
+    let (badge_text, tint, fill, border) = if let Some(celsius) = val {
+        let (band_label, band_col) = kind.thermal_band(celsius);
+        (
+            band_label,
+            band_col,
+            band_col.gamma_multiply(if dark { 0.15 } else { 0.10 }),
+            Stroke::new(1.5, band_col.gamma_multiply(0.60)),
+        )
+    } else {
+        let neutral_tint = kind.fallback_color();
+        (
+            "Not detected",
+            neutral_tint,
+            crate::theme::card_fill(ui),
+            Stroke::new(
+                1.0,
+                ui.visuals()
+                    .widgets
+                    .noninteractive
+                    .bg_stroke
+                    .color
+                    .gamma_multiply(0.85),
+            ),
+        )
+    };
+
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(border)
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(112.0);
+            ui.horizontal_top(|ui| {
+                paint_component_graphic(ui, kind, tint, 54.0);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(kind.title()).size(14.5).strong());
+                        thermal_pill(ui, badge_text, tint);
+                    });
+                    ui.add_space(2.0);
+                    if let Some(celsius) = val {
+                        ui.label(
+                            RichText::new(reading(SensorKind::Temperature, celsius))
+                                .size(25.0)
+                                .strong()
+                                .color(crate::theme::text_color(ui, tint)),
+                        );
+                    } else {
+                        ui.label(RichText::new("— °C").size(24.0).strong().weak());
+                    }
+
+                    let subtitle = if let Some(s) = sensor {
+                        format!("{} · {}", s.device, s.name)
+                    } else if kind == ComponentKind::Cpu && report.notice.contains("PawnIO") {
+                        "Install PawnIO driver for CPU package temp".into()
+                    } else {
+                        "No package temperature reported".into()
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(subtitle).size(11.5).weak()).truncate(),
+                    );
+                });
+            });
+
+            if let Some(s) = sensor {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if let Some((min, max)) = view.extremes.get(&s.id) {
+                        ui.weak(format!(
+                            "Min–Max: {}",
+                            range(SensorKind::Temperature, *min, *max)
+                        ));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let spark_w = ui.available_width().clamp(48.0, 96.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(spark_w, 18.0), egui::Sense::hover());
+                        if let Some(values) = view.history.get(&s.id) {
+                            let peak = values.iter().copied().fold(40.0, f32::max) * 1.1;
+                            crate::theme::sparkline(ui.painter(), rect, values, peak, 120, tint);
+                        }
+                    });
+                });
+            }
+        });
+    crate::theme::paint_specular_top_edge(ui, frame.response.rect, 12.0);
+}
+
 pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiCommand> {
     let report = &data.hardware;
     view.observe(report);
@@ -176,35 +591,24 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
             crate::i18n::tr("Readings are stale. Software fan control cannot be applied."),
         );
     }
-    ui.add_space(0.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut view.search)
-                .hint_text(crate::i18n::tr("Find a device or sensor"))
-                .desired_width(220.0),
-        );
-        crate::theme::choice(ui, &mut view.filter, None, crate::i18n::tr("All sensors"));
-        for (kind, label) in [
-            (SensorKind::Temperature, crate::i18n::tr("Temperatures")),
-            (SensorKind::Fan, crate::i18n::tr("Fan RPM")),
-            (SensorKind::Power, crate::i18n::tr("Power")),
-            (SensorKind::Clock, crate::i18n::tr("Clocks")),
-        ] {
-            crate::theme::choice(ui, &mut view.filter, Some(kind), label);
-        }
-    });
-    ui.add_space(0.0);
-    let query = view.search.trim().to_lowercase();
-    let mut devices: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for sensor in &report.sensors {
-        if view.filter.is_none_or(|kind| kind == sensor.kind)
-            && (query.is_empty()
-                || sensor.name.to_lowercase().contains(&query)
-                || sensor.device.to_lowercase().contains(&query))
-        {
-            devices.entry(&sensor.device).or_default().push(sensor);
+    ui.add_space(8.0);
+
+    // 1. Top Component Package Temperature Hero Boxes (CPU, GPU, Disk)
+    if ui.available_width() >= 760.0 {
+        ui.columns(3, |cols| {
+            render_component_hero_box(&mut cols[0], report, view, ComponentKind::Cpu);
+            render_component_hero_box(&mut cols[1], report, view, ComponentKind::Gpu);
+            render_component_hero_box(&mut cols[2], report, view, ComponentKind::Disk);
+        });
+    } else {
+        for kind in [ComponentKind::Cpu, ComponentKind::Gpu, ComponentKind::Disk] {
+            render_component_hero_box(ui, report, view, kind);
+            ui.add_space(8.0);
         }
     }
+
+    ui.add_space(10.0);
+
     if report.sensors.is_empty() {
         crate::theme::card(ui, crate::i18n::tr("Hardware discovery"), |ui| {
             ui.label(crate::i18n::tr("No sensor readings yet"));
@@ -217,110 +621,163 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
                 commands.push(UiCommand::RestartElevated);
             }
         });
-    } else if devices.is_empty() {
-        ui.label(crate::i18n::tr("No matching sensors"));
-    }
-    for (device, mut readings) in devices {
-        readings.sort_by(|a, b| {
-            format!("{:?}", a.kind)
-                .cmp(&format!("{:?}", b.kind))
-                .then(a.name.cmp(&b.name))
-        });
-        crate::theme::card(ui, device, |ui| {
-            let name_width = (ui.available_width() - 440.0).clamp(170.0, 380.0);
-            egui::Grid::new(("sensors", device))
-                .num_columns(4)
-                .spacing([8.0, 4.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for title in [
-                        crate::i18n::tr("Sensor"),
-                        crate::i18n::tr("Current"),
-                        crate::i18n::tr("Min / max"),
-                        crate::i18n::tr("Recent samples"),
-                    ] {
-                        ui.strong(title);
-                    }
-                    crate::theme::end_row(ui);
-                    for sensor in readings {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(name_width, 22.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let response = ui
-                                    .add(
-                                        egui::Label::new(&sensor.name)
-                                            .truncate()
-                                            .show_tooltip_when_elided(false),
-                                    )
-                                    .on_hover_text(format!("{}\n{}", sensor.name, sensor.id))
-                                    .interact(egui::Sense::click());
-                                crate::context_actions::menu(
-                                    &response,
-                                    ("sensor", &sensor.id),
+    } else {
+        // Collapsible Detailed Sensors Drawer (collapsed by default so package temps stand out cleanly)
+        let toggle_label = if view.show_detailed_sensors {
+            format!("▾ Hide detailed sensors ({})", report.sensors.len())
+        } else {
+            format!("▸ Show all detailed sensors ({})", report.sensors.len())
+        };
+        if ui
+            .button(RichText::new(toggle_label).strong())
+            .on_hover_text("Expand or collapse individual core, fan, clock, and power readings")
+            .clicked()
+        {
+            view.show_detailed_sensors = !view.show_detailed_sensors;
+        }
+
+        if view.show_detailed_sensors {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut view.search)
+                        .hint_text(crate::i18n::tr("Find a device or sensor"))
+                        .desired_width(220.0),
+                );
+                crate::theme::choice(ui, &mut view.filter, None, crate::i18n::tr("All sensors"));
+                for (kind, label) in [
+                    (SensorKind::Temperature, crate::i18n::tr("Temperatures")),
+                    (SensorKind::Fan, crate::i18n::tr("Fan RPM")),
+                    (SensorKind::Power, crate::i18n::tr("Power")),
+                    (SensorKind::Clock, crate::i18n::tr("Clocks")),
+                ] {
+                    crate::theme::choice(ui, &mut view.filter, Some(kind), label);
+                }
+            });
+            ui.add_space(6.0);
+            let query = view.search.trim().to_lowercase();
+            let mut devices: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+            for sensor in &report.sensors {
+                if view.filter.is_none_or(|kind| kind == sensor.kind)
+                    && (query.is_empty()
+                        || sensor.name.to_lowercase().contains(&query)
+                        || sensor.device.to_lowercase().contains(&query))
+                {
+                    devices.entry(&sensor.device).or_default().push(sensor);
+                }
+            }
+            if devices.is_empty() {
+                ui.label(crate::i18n::tr("No matching sensors"));
+            }
+            for (device, mut readings) in devices {
+                readings.sort_by(|a, b| {
+                    format!("{:?}", a.kind)
+                        .cmp(&format!("{:?}", b.kind))
+                        .then(a.name.cmp(&b.name))
+                });
+                crate::theme::card(ui, device, |ui| {
+                    let name_width = (ui.available_width() - 440.0).clamp(170.0, 380.0);
+                    egui::Grid::new(("sensors", device))
+                        .num_columns(4)
+                        .spacing([8.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for title in [
+                                crate::i18n::tr("Sensor"),
+                                crate::i18n::tr("Current"),
+                                crate::i18n::tr("Min / max"),
+                                crate::i18n::tr("Recent samples"),
+                            ] {
+                                ui.strong(title);
+                            }
+                            crate::theme::end_row(ui);
+                            for sensor in readings {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(name_width, 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        crate::context_actions::copy(
-                                            ui,
-                                            crate::i18n::tr("Name"),
-                                            || sensor.name.clone(),
+                                        let response = ui
+                                            .add(
+                                                egui::Label::new(&sensor.name)
+                                                    .truncate()
+                                                    .show_tooltip_when_elided(false),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{}\n{}",
+                                                sensor.name, sensor.id
+                                            ))
+                                            .interact(egui::Sense::click());
+                                        crate::context_actions::menu(
+                                            &response,
+                                            ("sensor", &sensor.id),
+                                            |ui| {
+                                                crate::context_actions::copy(
+                                                    ui,
+                                                    crate::i18n::tr("Name"),
+                                                    || sensor.name.clone(),
+                                                );
+                                                if let Some(value) = sensor.value {
+                                                    crate::context_actions::copy(
+                                                        ui,
+                                                        crate::i18n::tr("Current"),
+                                                        || reading(sensor.kind, value),
+                                                    );
+                                                }
+                                                if crate::context_actions::action(
+                                                    ui,
+                                                    crate::i18n::tr("Reset min/max"),
+                                                ) {
+                                                    view.extremes.remove(&sensor.id);
+                                                }
+                                            },
                                         );
-                                        if let Some(value) = sensor.value {
-                                            crate::context_actions::copy(
-                                                ui,
-                                                crate::i18n::tr("Current"),
-                                                || reading(sensor.kind, value),
-                                            );
-                                        }
-                                        if crate::context_actions::action(
-                                            ui,
-                                            crate::i18n::tr("Reset min/max"),
-                                        ) {
-                                            view.extremes.remove(&sensor.id);
-                                        }
                                     },
                                 );
-                            },
-                        );
-                        match sensor.value {
-                            Some(v) => crate::theme::colored(
-                                ui,
-                                colour(sensor.kind),
-                                reading(sensor.kind, v),
-                            ),
-                            None => ui.weak(crate::i18n::tr("Unavailable")),
-                        };
-                        ui.weak(view.extremes.get(&sensor.id).map_or_else(
-                            || "—".into(),
-                            |(min, max)| range(sensor.kind, *min, *max),
-                        ));
-                        ui.horizontal(|ui| {
-                            let width = if ui.available_width() > 100.0 {
-                                120.0
-                            } else {
-                                60.0
-                            };
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
-                            if let Some(values) = view.history.get(&sensor.id) {
-                                let max = values.iter().copied().fold(1.0, f32::max) * 1.1;
-                                crate::theme::sparkline(
-                                    ui.painter(),
-                                    rect,
-                                    values,
-                                    max,
-                                    120,
-                                    colour(sensor.kind),
-                                );
+                                match sensor.value {
+                                    Some(v) => crate::theme::colored(
+                                        ui,
+                                        colour(sensor.kind),
+                                        reading(sensor.kind, v),
+                                    ),
+                                    None => ui.weak(crate::i18n::tr("Unavailable")),
+                                };
+                                ui.weak(view.extremes.get(&sensor.id).map_or_else(
+                                    || "—".into(),
+                                    |(min, max)| range(sensor.kind, *min, *max),
+                                ));
+                                ui.horizontal(|ui| {
+                                    let width = if ui.available_width() > 100.0 {
+                                        120.0
+                                    } else {
+                                        60.0
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(width, 22.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if let Some(values) = view.history.get(&sensor.id) {
+                                        let max =
+                                            values.iter().copied().fold(1.0, f32::max) * 1.1;
+                                        crate::theme::sparkline(
+                                            ui.painter(),
+                                            rect,
+                                            values,
+                                            max,
+                                            120,
+                                            colour(sensor.kind),
+                                        );
+                                    }
+                                    crate::theme::fill_row(ui);
+                                });
+                                crate::theme::end_row(ui);
                             }
-                            crate::theme::fill_row(ui);
                         });
-                        crate::theme::end_row(ui);
-                    }
                 });
-        });
-        ui.add_space(0.0);
+                ui.add_space(0.0);
+            }
+        }
     }
-    ui.add_space(0.0);
+    ui.add_space(8.0);
     crate::theme::section(ui, crate::i18n::tr("Cooling"));
     ui.weak(crate::i18n::tr("Profiles run in the service. Applying one needs a current temperature, an elevated window and enforcing mode. Startup keeps hardware automatic control."));
     if report.channels.is_empty() {
@@ -825,10 +1282,50 @@ mod tests {
     }
 
     #[test]
+    fn component_hero_boxes_color_and_classify_cpu_gpu_and_disk_temps() {
+        let mut h = harness();
+        h.state_mut().data.hardware.sensors.push(Sensor {
+            id: "/amdcpu/0/temperature/2".into(),
+            device: "AMD Ryzen 9 7950X".into(),
+            name: "CPU Package (Tctl/Tdie)".into(),
+            kind: SensorKind::Temperature,
+            value: Some(72.5),
+        });
+        h.state_mut().data.hardware.sensors.push(Sensor {
+            id: "/nvme/0/temperature/0".into(),
+            device: "Samsung SSD 990 PRO 2TB".into(),
+            name: "Composite".into(),
+            kind: SensorKind::Temperature,
+            value: Some(63.0),
+        });
+        h.run();
+        assert!(h.query_by_label("CPU").is_some());
+        assert!(h.query_by_label("GPU").is_some());
+        assert!(h.query_by_label("Disk").is_some());
+        assert!(h.query_by_label("72.5 °C").is_some());
+        assert!(h.query_by_label("54.0 °C").is_some());
+        assert!(h.query_by_label("63.0 °C").is_some());
+        assert!(h.query_by_label("Warm").is_some());
+        assert!(h.query_by_label("Cool").is_some());
+        assert!(h.query_by_label("Hot").is_some());
+        assert!(h.query_by_label("1200 RPM").is_none(), "detailed list collapsed by default");
+    }
+
+    #[test]
     fn sensor_filters_and_confirmed_cooling_profile_flow() {
         let mut h = harness();
         h.run();
+        // Top hero cards show package temps cleanly by default without the long raw table.
+        assert!(h.query_by_label("CPU").is_some());
+        assert!(h.query_by_label("GPU").is_some());
+        assert!(h.query_by_label("Disk").is_some());
         assert!(h.query_by_label("54.0 °C").is_some());
+        assert!(h.query_by_label("1200 RPM").is_none());
+
+        // Expanding detailed sensors reveals the full filterable device table.
+        h.get_by_label("▸ Show all detailed sensors (4)").click();
+        h.run();
+        assert!(h.query_all_by_label("54.0 °C").next().is_some());
         assert!(h.query_by_label("1200 RPM").is_some());
         assert!(h.query_by_label("Unavailable").is_some());
         assert!(h.query_by_label("1200 – 1200 RPM").is_some());

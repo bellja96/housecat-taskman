@@ -903,9 +903,9 @@
         }
     }
 
-    fn test_telegram(w: &mut Worker) {
+    fn test_discord(w: &mut Worker) {
         let session = w.data().service_session;
-        w.handle(UiCommand::TestTelegram { session });
+        w.handle(UiCommand::TestDiscord { session });
     }
 
     #[test]
@@ -1031,10 +1031,10 @@
             base: None,
         });
         assert!(message(&w).1.ends_with(&no_config));
-        test_telegram(&mut w);
-        assert!(message(&w).1.contains(NO_TELEGRAM));
-        w.handle(UiCommand::Load(Panel::Telegram));
-        assert!(matches!(&w.data().telegram, Some(Err(e)) if e.starts_with(NO_TELEGRAM)));
+        test_discord(&mut w);
+        assert!(message(&w).1.contains(NO_DISCORD));
+        w.handle(UiCommand::Load(Panel::Discord));
+        assert!(matches!(&w.data().discord, Some(Err(e)) if e.starts_with(NO_DISCORD)));
         assert!(matches!(&w.data().config, Some(Err(e)) if *e == no_config));
         // Another version of the service is named as the reason.
         w.data().service_error = Some("service speaks protocol 6, client 7".into());
@@ -1245,9 +1245,9 @@
                     })
                     .collect(),
             ),
-            Request::GetTelegram => Response::Telegram(wtm_policy::TelegramConfig::default()),
-            Request::SetTelegram(_) => Response::Done,
-            Request::TestTelegram => Response::Text("sent".into()),
+            Request::GetDiscord => Response::Discord(wtm_policy::DiscordConfig::default()),
+            Request::SetDiscord(_) => Response::Done,
+            Request::TestDiscord => Response::Text("sent".into()),
             Request::Hardware => Response::Hardware(wtm_core::hardware::HardwareReport::default()),
             Request::SetCooling { .. } => Response::Done,
             Request::CloseConnection { .. } => Response::Done,
@@ -1277,6 +1277,7 @@
                     status: None,
                 }
             }
+            Request::SetFocusConfig(_) => Response::Done,
         })
     }
 
@@ -1383,7 +1384,7 @@
     fn service_mode_fetches_controls_and_falls_back_when_lost() {
         let pipe = test_pipe("service");
         let snapshot = Sampler::new().sample().unwrap();
-        // The main connection, then one each for Control and TestTelegram.
+        // The main connection, then one each for Control and TestDiscord.
         let server = fake_server(pipe.clone(), 3, snapshot);
 
         let mut w = worker();
@@ -1457,13 +1458,13 @@
         });
         assert!(matches!(&w.data().series, Some((_, 24, Ok(_)))));
         let session = w.data().service_session;
-        w.handle(UiCommand::SaveTelegram {
-            config: wtm_policy::TelegramConfig::default(),
+        w.handle(UiCommand::SaveDiscord {
+            config: wtm_policy::DiscordConfig::default(),
             session,
         });
         assert_eq!(message(&w).0, EventLevel::Info);
-        assert!(matches!(w.data().telegram, Some(Ok(_))));
-        test_telegram(&mut w);
+        assert!(matches!(w.data().discord, Some(Ok(_))));
+        test_discord(&mut w);
         assert_eq!(
             background_message(&w),
             (EventLevel::Info, "sent".to_owned())
@@ -1495,7 +1496,7 @@
                 toml: "[[kill]]\nname = \"fixture.exe\"\n".into(),
                 path: "fixture.toml".into(),
             },
-            Request::GetTelegram => Response::Telegram(wtm_policy::TelegramConfig::default()),
+            Request::GetDiscord => Response::Discord(wtm_policy::DiscordConfig::default()),
             other => panic!("unexpected fixture request: {other:?}"),
         });
         let mut w = worker();
@@ -1503,13 +1504,13 @@
         w.next_connect = Instant::now();
         w.tick();
         w.handle(UiCommand::Load(Panel::Config));
-        w.handle(UiCommand::Load(Panel::Telegram));
+        w.handle(UiCommand::Load(Panel::Discord));
         let old_session = {
             let d = w.data();
             assert!(matches!(d.mode, Mode::Service { .. }));
             assert!(matches!(d.config, Some(Ok(_))));
             assert_eq!(d.kill_list.len(), 1);
-            assert!(matches!(d.telegram, Some(Ok(_))));
+            assert!(matches!(d.discord, Some(Ok(_))));
             d.service_session
         };
         drop(w.client.take());
@@ -1521,11 +1522,11 @@
             let d = w.data();
             assert_eq!(d.mode, Mode::Local);
             assert!(
-                d.config.is_none() && d.kill_list.is_empty() && d.telegram.is_none(),
-                "old configuration retained={}, kill entries={}, Telegram settings retained={}",
+                d.config.is_none() && d.kill_list.is_empty() && d.discord.is_none(),
+                "old configuration retained={}, kill entries={}, Discord settings retained={}",
                 d.config.is_some(),
                 d.kill_list.len(),
-                d.telegram.is_some(),
+                d.discord.is_some(),
             );
         }
 
@@ -1541,8 +1542,8 @@
                 toml: "dry_run = true\n".into(),
                 path: "replacement.toml".into(),
             },
-            Request::GetTelegram => Response::Telegram(wtm_policy::TelegramConfig::default()),
-            Request::SetTelegram(_) => {
+            Request::GetDiscord => Response::Discord(wtm_policy::DiscordConfig::default()),
+            Request::SetDiscord(_) => {
                 received.fetch_add(1, Ordering::Relaxed);
                 Response::Done
             }
@@ -1555,17 +1556,17 @@
             assert!(matches!(d.mode, Mode::Service { .. }));
             assert!(matches!(&d.config, Some(Ok((path, _))) if path == "replacement.toml"));
             assert!(d.kill_list.is_empty());
-            assert!(d.telegram.is_none());
+            assert!(d.discord.is_none());
             assert_ne!(d.service_session, old_session);
             d.service_session
         };
-        w.handle(UiCommand::SaveTelegram {
+        w.handle(UiCommand::SaveDiscord {
             config: Default::default(),
             session: old_session,
         });
         assert_eq!(saves.load(Ordering::Relaxed), 0);
         assert!(message(&w).1.contains("configuration changed"));
-        w.handle(UiCommand::SaveTelegram {
+        w.handle(UiCommand::SaveDiscord {
             config: Default::default(),
             session: current_session,
         });
@@ -1766,8 +1767,8 @@
             Request::AppSeries { .. } => Response::Error("unknown app".into()),
             Request::GetConfig => Response::Done,
             Request::SetConfig { .. } => Response::Error("invalid configuration: x".into()),
-            Request::Recent | Request::GetTelegram | Request::SetTelegram(_) => Response::Done,
-            Request::TestTelegram => Response::Error("chat 1: chat not found".into()),
+            Request::Recent | Request::GetDiscord | Request::SetDiscord(_) => Response::Done,
+            Request::TestDiscord => Response::Error("webhook not found".into()),
             Request::Hardware => Response::Hardware(wtm_core::hardware::HardwareReport::default()),
             Request::SetCooling { .. } => Response::Done,
             Request::CloseConnection { .. } => Response::Done,
@@ -1797,6 +1798,7 @@
                     status: None,
                 }
             }
+            Request::SetFocusConfig(_) => Response::Done,
         });
 
         let mut w = worker();
@@ -1844,10 +1846,10 @@
         assert_eq!(level, EventLevel::Error);
         assert!(text.ends_with("invalid configuration: x"), "{text}");
         assert!(matches!(&w.data().config, Some(Err(e)) if e.starts_with("unexpected response")));
-        test_telegram(&mut w);
-        assert!(background_message(&w).1.ends_with("chat not found"));
-        w.handle(UiCommand::Load(Panel::Telegram));
-        assert!(matches!(&w.data().telegram, Some(Err(e)) if e.starts_with("unexpected response")));
+        test_discord(&mut w);
+        assert!(background_message(&w).1.ends_with("webhook not found"));
+        w.handle(UiCommand::Load(Panel::Discord));
+        assert!(matches!(&w.data().discord, Some(Err(e)) if e.starts_with("unexpected response")));
 
         drop(w.client.take());
         server.join().unwrap();
@@ -2010,13 +2012,13 @@
         let (started, entered) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let wait = Duration::from_secs(10);
-        // The Telegram reply stays blocked until the command handler returns.
+        // The Discord reply stays blocked until the command handler returns.
         let server = serve(&pipe, 2, move |request| match request {
             Request::Hello { .. } => hello(),
             Request::Snapshot => Response::Snapshot(snapshot.clone()),
             Request::Status => Response::Status(Status::default()),
             Request::Events { .. } => Response::Events(Vec::new()),
-            Request::TestTelegram => {
+            Request::TestDiscord => {
                 started.send(()).unwrap();
                 resume.recv_timeout(wait).unwrap();
                 Response::Text("sent".into())
@@ -2027,7 +2029,7 @@
         w.pipe = pipe.clone();
         w.next_connect = Instant::now();
         w.tick();
-        test_telegram(&mut w);
+        test_discord(&mut w);
         entered.recv_timeout(wait).unwrap();
         release.send(()).unwrap();
         assert_eq!(background_message(&w).1, "sent");
@@ -2035,7 +2037,7 @@
         server.join().unwrap();
     }
 
-    fn telegram_test_service_reply(request: Request) -> Response {
+    fn discord_test_service_reply(request: Request) -> Response {
         match request {
             Request::Hello { .. } => hello(),
             Request::Snapshot => Response::Error("waiting for fixture sample".into()),
@@ -2051,37 +2053,37 @@
     }
 
     #[test]
-    fn a_late_telegram_reply_preserves_the_connection_message() {
+    fn a_late_discord_reply_preserves_the_connection_message() {
         let wait = Duration::from_secs(10);
         let mut failures = Vec::new();
         for reconnect in [false, true] {
-            let pipe = test_pipe(&format!("late-telegram-{reconnect}"));
+            let pipe = test_pipe(&format!("late-discord-{reconnect}"));
             let (started, entered) = mpsc::channel();
             let (release, resume) = mpsc::channel();
             let server = serve(&pipe, 2, move |request| match request {
-                Request::TestTelegram => {
+                Request::TestDiscord => {
                     started.send(()).unwrap();
                     resume.recv_timeout(wait).unwrap();
                     Response::Text("old test result".into())
                 }
-                other => telegram_test_service_reply(other),
+                other => discord_test_service_reply(other),
             });
             let mut w = worker();
             w.pipe = pipe;
             w.next_connect = Instant::now();
             w.tick();
             let original = w.data().service_session;
-            test_telegram(&mut w);
+            test_discord(&mut w);
             entered.recv_timeout(wait).unwrap();
 
             drop(w.client.take());
-            let closed = test_pipe(&format!("closed-telegram-{reconnect}"));
+            let closed = test_pipe(&format!("closed-discord-{reconnect}"));
             w.client = Some(hang_up_after_hello(&closed, true));
             w.tick();
             assert_eq!(w.data().mode, Mode::Local);
             let replacement = reconnect.then(|| {
-                w.pipe = test_pipe("replacement-telegram");
-                let server = serve(&w.pipe, 1, telegram_test_service_reply);
+                w.pipe = test_pipe("replacement-discord");
+                let server = serve(&w.pipe, 1, discord_test_service_reply);
                 w.next_connect = Instant::now();
                 w.tick();
                 assert!(matches!(w.data().mode, Mode::Service { .. }));
@@ -2114,32 +2116,32 @@
     }
 
     #[test]
-    fn an_old_telegram_test_command_is_not_sent_to_a_replacement_service() {
+    fn an_old_discord_test_command_is_not_sent_to_a_replacement_service() {
         let mut w = worker();
-        w.pipe = test_pipe("queued-telegram-old");
-        let original = serve(&w.pipe, 1, telegram_test_service_reply);
+        w.pipe = test_pipe("queued-discord-old");
+        let original = serve(&w.pipe, 1, discord_test_service_reply);
         w.next_connect = Instant::now();
         w.tick();
         let original_session = w.data().service_session;
-        let old_click = UiCommand::TestTelegram {
+        let old_click = UiCommand::TestDiscord {
             session: original_session,
         };
         drop(w.client.take());
         original.join().unwrap();
 
-        let closed = test_pipe("queued-telegram-closed");
+        let closed = test_pipe("queued-discord-closed");
         w.client = Some(hang_up_after_hello(&closed, true));
         w.tick();
         assert_eq!(w.data().mode, Mode::Local);
-        w.pipe = test_pipe("queued-telegram-new");
+        w.pipe = test_pipe("queued-discord-new");
         let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = sends.clone();
         let replacement = serve(&w.pipe, 2, move |request| match request {
-            Request::TestTelegram => {
+            Request::TestDiscord => {
                 seen.fetch_add(1, Ordering::Relaxed);
                 Response::Text("replacement handled the test".into())
             }
-            other => telegram_test_service_reply(other),
+            other => discord_test_service_reply(other),
         });
         w.next_connect = Instant::now();
         w.tick();
@@ -2150,7 +2152,7 @@
         let denial = background_message(&w);
         let stale_sends = sends.load(Ordering::Relaxed);
         if stale_sends == 0 {
-            test_telegram(&mut w);
+            test_discord(&mut w);
             assert_eq!(
                 background_message(&w),
                 (EventLevel::Info, "replacement handled the test".into())

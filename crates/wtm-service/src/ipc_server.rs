@@ -137,6 +137,8 @@ pub enum EngineMsg {
     /// The client's foreground process (already checked to be in its
     /// session), and whether it is full screen.
     Foreground(u32, bool),
+    /// Updated Performance Focus Modes configuration (`focus.json`).
+    FocusConfig(wtm_policy::FocusPolicyConfig),
 }
 
 pub struct Server {
@@ -431,28 +433,21 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                 Response::Error("administrator rights required (run the client elevated)".into())
             }
             Request::SetConfig { toml } => set_config(shared, &toml),
-            Request::GetTelegram | Request::SetTelegram(_) | Request::TestTelegram if !admin => {
+            Request::GetDiscord | Request::SetDiscord(_) | Request::TestDiscord if !admin => {
                 Response::Error("administrator rights required (run the client elevated)".into())
             }
-            #[cfg(not(feature = "telegram"))]
-            Request::GetTelegram | Request::SetTelegram(_) | Request::TestTelegram => {
-                Response::Error("Telegram support is disabled in this service build".into())
-            }
-            #[cfg(feature = "telegram")]
-            Request::GetTelegram => match telegram_path(shared) {
-                Some(path) => match wtm_policy::TelegramConfig::load(&path) {
-                    Ok(c) => Response::Telegram(crate::telegram::effective_config(c)),
+            Request::GetDiscord => match discord_path(shared) {
+                Some(path) => match wtm_policy::DiscordConfig::load(&path) {
+                    Ok(c) => Response::Discord(c),
                     Err(e) => Response::Error(e),
                 },
                 None => Response::Error("configuration is not available yet".into()),
             },
-            #[cfg(feature = "telegram")]
-            Request::SetTelegram(cfg) => set_telegram(shared, &cfg),
-            #[cfg(feature = "telegram")]
-            Request::TestTelegram => match telegram_path(shared)
+            Request::SetDiscord(cfg) => set_discord(shared, &cfg),
+            Request::TestDiscord => match discord_path(shared)
                 .ok_or_else(|| "configuration is not available yet".to_owned())
-                .and_then(|p| wtm_policy::TelegramConfig::load(&p))
-                .and_then(|c| crate::telegram::test(&c))
+                .and_then(|p| wtm_policy::DiscordConfig::load(&p))
+                .and_then(|c| crate::discord::test(&c))
             {
                 Ok(text) => Response::Text(text),
                 Err(e) => Response::Error(e),
@@ -555,6 +550,10 @@ fn serve(mut conn: PipeConnection, shared: &Shared, engine: &Sender<EngineMsg>) 
                     status: status.map(Box::new),
                 }
             }
+            Request::SetFocusConfig(_) if !admin => {
+                Response::Error("administrator rights required (run the client elevated)".into())
+            }
+            Request::SetFocusConfig(cfg) => set_focus_config(shared, engine, cfg),
         };
         write_frame(&mut conn, &response)?;
     }
@@ -670,28 +669,54 @@ fn set_config(shared: &Shared, toml: &str) -> Response {
     }
 }
 
-/// `telegram.toml` next to the configuration file.
-#[cfg(feature = "telegram")]
-fn telegram_path(shared: &Shared) -> Option<std::path::PathBuf> {
-    config_path(shared).map(|p| p.with_file_name("telegram.toml"))
+/// `focus.json` next to the configuration file.
+fn focus_path(shared: &Shared) -> Option<std::path::PathBuf> {
+    config_path(shared).map(|p| p.with_file_name("focus.json"))
 }
 
-/// Validates `cfg` and replaces `telegram.toml`, readable only by SYSTEM
-/// and administrators before it gets its name.
-#[cfg(feature = "telegram")]
-fn set_telegram(shared: &Shared, cfg: &wtm_policy::TelegramConfig) -> Response {
-    if cfg.control && !cfg!(feature = "telegram-control") {
-        return Response::Error("Telegram control is disabled in this service build".into());
+/// Persists `cfg` into `focus.json` and notifies the engine thread immediately.
+fn set_focus_config(
+    shared: &Shared,
+    engine: &Sender<EngineMsg>,
+    cfg: wtm_policy::FocusPolicyConfig,
+) -> Response {
+    let Some(path) = focus_path(shared) else {
+        return Response::Error("configuration is not available yet".into());
+    };
+    let tmp = path.with_extension("json.new");
+    let written = wtm_sys::security::create_private(&tmp, wtm_policy::FOCUS_SDDL)
+        .map_err(|e| io::Error::other(e.to_string()))
+        .and_then(|mut f| f.write_all(cfg.to_json().as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    match written {
+        Ok(()) => {
+            let _ = engine.send(EngineMsg::FocusConfig(cfg));
+            Response::Done
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Response::Error(format!("writing {}: {e}", path.display()))
+        }
     }
+}
+
+/// `discord.toml` next to the configuration file.
+fn discord_path(shared: &Shared) -> Option<std::path::PathBuf> {
+    config_path(shared).map(|p| p.with_file_name("discord.toml"))
+}
+
+/// Validates `cfg` and replaces `discord.toml`, readable only by SYSTEM
+/// and administrators before it gets its name.
+fn set_discord(shared: &Shared, cfg: &wtm_policy::DiscordConfig) -> Response {
     if let Err(e) = cfg.validate() {
         return Response::Error(e);
     }
-    let Some(path) = telegram_path(shared) else {
+    let Some(path) = discord_path(shared) else {
         return Response::Error("configuration is not available yet".into());
     };
     let tmp = path.with_extension("toml.new");
-    // Private from its creation: the token is never readable by others.
-    let written = wtm_sys::security::create_private(&tmp, wtm_policy::TELEGRAM_SDDL)
+    // Private from its creation: the webhook URL is never readable by others.
+    let written = wtm_sys::security::create_private(&tmp, wtm_policy::DISCORD_SDDL)
         .map_err(|e| io::Error::other(e.to_string()))
         .and_then(|mut f| f.write_all(cfg.to_toml().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, &path));
@@ -699,7 +724,7 @@ fn set_telegram(shared: &Shared, cfg: &wtm_policy::TelegramConfig) -> Response {
         Ok(()) => {
             shared
                 .events
-                .info(None, "Telegram settings replaced via IPC");
+                .info(None, "Discord webhook settings replaced via IPC");
             Response::Done
         }
         Err(e) => {
@@ -886,15 +911,9 @@ mod tests {
         let refusal = error(call(&mut f, &control).unwrap());
         let expected = if admin { "stopping" } else { "administrator" };
         assert!(refusal.contains(expected), "{refusal}");
-        let expected = if !admin {
-            "administrator"
-        } else if cfg!(feature = "telegram") {
-            no_config
-        } else {
-            "Telegram support is disabled"
-        };
-        let set = Request::SetTelegram(wtm_policy::TelegramConfig::default());
-        for request in [Request::GetTelegram, set, Request::TestTelegram] {
+        let expected = if !admin { "administrator" } else { no_config };
+        let set = Request::SetDiscord(wtm_policy::DiscordConfig::default());
+        for request in [Request::GetDiscord, set, Request::TestDiscord] {
             let refusal = error(call(&mut f, &request).unwrap());
             assert!(refusal.contains(expected), "{request:?}: {refusal}");
         }
@@ -1157,14 +1176,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(all(feature = "telegram", not(feature = "telegram-control")))]
     #[test]
-    fn reporting_build_rejects_enabling_telegram_control_over_ipc() {
+    fn discord_settings_validate_url_before_writing_over_ipc() {
         let shared = Shared::default();
-        let mut cfg = wtm_policy::TelegramConfig::default();
-        assert!(error(set_telegram(&shared, &cfg)).contains("configuration is not available"));
-        cfg.control = true;
-        assert!(error(set_telegram(&shared, &cfg)).contains("Telegram control is disabled"));
+        let mut cfg = wtm_policy::DiscordConfig::default();
+        assert!(error(set_discord(&shared, &cfg)).contains("configuration is not available"));
+        cfg.enabled = true;
+        assert!(error(set_discord(&shared, &cfg)).contains("webhook URL"));
     }
 
     #[test]

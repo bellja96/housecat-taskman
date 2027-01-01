@@ -14,9 +14,7 @@ name = "hck-service"
 path = "src/main.rs"
 
 [features]
-default = ["telegram"]
-telegram = []
-telegram-control = ["telegram"]
+default = []
 
 [dependencies]
 wtm-core.workspace = true
