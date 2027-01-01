@@ -132,6 +132,7 @@ internal sealed class Leases(Func<long> clock)
         Check(Program.ReadingValue(LibreHardwareMonitor.Hardware.HardwareType.Cpu, LibreHardwareMonitor.Hardware.SensorType.Load, 0, false) == 0);
         Check(Program.ReadingValue(LibreHardwareMonitor.Hardware.HardwareType.Cpu, LibreHardwareMonitor.Hardware.SensorType.Temperature, 66.4f, true) == 66.4f);
         Check(Program.Notice(true, false).Contains("PawnIO") && Program.Notice(false, false).Contains("administrator") && Program.Notice(true, true) == "");
+        Check(Program.Notice(true, false, true).Contains("blocked from loading") && Program.IsDistanceToTjMax("P-Core #1 Distance to TjMax"));
         Console.WriteLine("PASS: lease deadlines, renewal, expiry, rollback retry, shutdown, duty bounds, unavailable readings and driver notices");
     }
 

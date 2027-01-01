@@ -1632,7 +1632,8 @@ fn busiest_table(
     });
 }
 
-/// Overall CPU package/die temperature (never a single core reading).
+/// Overall CPU package/die temperature (with Core Max/Average, motherboard Super I/O,
+/// per-core DTS, and ACPI thermal-zone fallback; never selects Distance to TjMax).
 pub(crate) fn cpu_package_temp(report: &wtm_core::hardware::HardwareReport) -> Option<f32> {
     use wtm_core::hardware::SensorKind;
     let mut best: Option<(u8, f32)> = None;
@@ -1640,19 +1641,31 @@ pub(crate) fn cpu_package_temp(report: &wtm_core::hardware::HardwareReport) -> O
         if s.kind != SensorKind::Temperature {
             continue;
         }
-        let Some(value) = s.value.filter(|v| v.is_finite() && *v > 0.0) else {
+        let Some(value) = s.value.filter(|v| v.is_finite() && *v > 0.0 && *v < 150.0) else {
             continue;
         };
         let id = s.id.to_ascii_lowercase();
         let dev = s.device.to_ascii_lowercase();
+        let name = s.name.trim().to_ascii_lowercase();
+        if name.contains("distance to tjmax") || name.contains("tjmax") {
+            continue;
+        }
         let is_gpu = id.contains("gpu")
             || dev.contains("nvidia")
             || dev.contains("geforce")
             || dev.contains("radeon")
             || dev.contains("rtx")
             || dev.contains("gtx")
-            || dev.contains("intel arc");
+            || dev.contains("intel arc")
+            || name.contains("gpu");
+        let is_disk = id.contains("/nvme")
+            || id.contains("/hdd")
+            || id.contains("/ssd")
+            || id.contains("storage")
+            || dev.contains("nvme")
+            || dev.contains("ssd");
         let is_cpu = !is_gpu
+            && !is_disk
             && (id.contains("cpu")
                 || dev.contains("intel")
                 || dev.contains("amd")
@@ -1660,21 +1673,36 @@ pub(crate) fn cpu_package_temp(report: &wtm_core::hardware::HardwareReport) -> O
                 || dev.contains("core")
                 || dev.contains("xeon")
                 || dev.contains("epyc")
-                || dev.contains("processor"));
+                || dev.contains("processor")
+                || name.starts_with("cpu")
+                || name == "peci");
         if !is_cpu {
             continue;
         }
-        let name = s.name.trim().to_ascii_lowercase();
-        let rank = match name.as_str() {
-            "cpu package" | "package" => Some(0),
-            "core (tctl/tdie)" | "tctl/tdie" | "cpu (tctl/tdie)" => Some(1),
-            "tctl" | "tdie" => Some(2),
-            "soc package" => Some(3),
-            "core average" => Some(4),
-            _ => None,
+        let rank = if name == "cpu package" || name == "package" || name.starts_with("cpu package") {
+            Some(0)
+        } else if matches!(
+            name.as_str(),
+            "core (tctl/tdie)" | "tctl/tdie" | "cpu (tctl/tdie)" | "tctl" | "tdie"
+        ) {
+            Some(1)
+        } else if matches!(name.as_str(), "soc package" | "core max") {
+            Some(2)
+        } else if name == "core average" {
+            Some(3)
+        } else if matches!(
+            name.as_str(),
+            "cpu" | "cpu socket" | "cpu (peci)" | "peci" | "cpu diode"
+        ) || name.contains("thermal zone")
+        {
+            Some(4)
+        } else {
+            None
         };
         if let Some(rank) = rank
-            && best.is_none_or(|(best_rank, _)| rank < best_rank)
+            && best.is_none_or(|(best_rank, best_val)| {
+                rank < best_rank || (rank == best_rank && value > best_val)
+            })
         {
             best = Some((rank, value));
         }

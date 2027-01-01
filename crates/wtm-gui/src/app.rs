@@ -2427,7 +2427,7 @@ impl eframe::App for App {
             state.last_load.insert(panel, now);
             backend.send(UiCommand::Load(panel));
         }
-        if state.tab == Tab::Overview
+        if matches!(state.tab, Tab::Overview | Tab::Performance)
             && state
                 .last_load
                 .get(&Panel::Sensors)

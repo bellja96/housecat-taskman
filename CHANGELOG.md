@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.6] - 2027-01-01
+
+### Fixed
+
+- **Intel 14th-Gen (`i5-14400F`) & Multi-Tier CPU Temperature Detection**:
+  - Proactively starts the demand-start `PawnIO` kernel driver service before sensor initialization, verifies live kernel device health (`\\?\GLOBALROOT\Device\PawnIO`) rather than relying solely on the `Uninstall\PawnIO` registry entry, self-heals automatically if `PawnIO` comes online while TaskCat is running, and surfaces a clear diagnostic message when anti-cheat (Riot Vanguard / FACEIT) or kernel policy blocks `PawnIO.sys`.
+  - Added a 3-tier CPU temperature fallback chain in `wtm-hardware.exe`: (1) direct `IntelMsr` `IA32_PACKAGE_THERM_STATUS` (`0x1B1`) / per-core `IA32_THERM_STATUS_MSR` (`0x19C`) reads when Hyper-V/BIOS masks `CPUID.06H` package thermal bits, (2) motherboard Super I/O / EC CPU socket sensor fallback (`Nuvoton` / `ITE`), and (3) driverless Windows ACPI Thermal Zone fallback (`ThermalZoneInformation` / `MSAcpi_ThermalZoneTemperature`).
+  - Excluded `"Distance to TjMax"` headroom sensors across `Temps`, `Overview`, and the system tray, unified CPU sensor ranking across all views, and added live CPU package temperature display and sensor polling to `Monitor → Resources → CPU`.
+
 ## [4.0.5] - 2027-01-01
 
 ### Changed

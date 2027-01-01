@@ -213,7 +213,10 @@ pub fn entries(data: &crate::backend::Data) -> Vec<Entry> {
         Entry::base(
             Page::Cpu,
             "CPU",
-            percent(&history.cpu),
+            match crate::overview::cpu_package_temp(&data.hardware) {
+                Some(t) => format!("{} ({t:.0} °C)", percent(&history.cpu)),
+                None => percent(&history.cpu),
+            },
             vec![(tail(&history.cpu), CPU)],
             true,
         ),

@@ -220,6 +220,11 @@ pub fn cpu_details(ui: &mut Ui, data: &Data, s: &wtm_core::SystemStats) {
             crate::i18n::tr("Speed"),
             f.activity.current_mhz.map_or_else(|| "—".to_owned(), ghz),
         ),
+    ];
+    if let Some(t) = crate::overview::cpu_package_temp(&data.hardware) {
+        readings.push(row(crate::i18n::tr("Temperature"), celsius(t)));
+    }
+    readings.extend([
         row(crate::i18n::tr("Processes"), count(s.process_count as f64)),
         row(crate::i18n::tr("Threads"), count(s.thread_count as f64)),
         row(crate::i18n::tr("Handles"), count(s.handle_count as f64)),
@@ -227,7 +232,7 @@ pub fn cpu_details(ui: &mut Ui, data: &Data, s: &wtm_core::SystemStats) {
             crate::i18n::tr("Up time"),
             f.uptime.map_or_else(|| "—".to_owned(), uptime),
         ),
-    ];
+    ]);
     let kernel: Vec<f32> = data
         .history
         .core_kernel

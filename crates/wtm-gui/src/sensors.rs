@@ -216,7 +216,11 @@ fn resolve_component_sensor(report: &HardwareReport, kind: ComponentKind) -> Opt
 
         let rank = match kind {
             ComponentKind::Cpu => {
-                if is_gpu_sensor(&dev, &name, &id) || is_disk_sensor(&dev, &name, &id) {
+                if name.contains("distance to tjmax")
+                    || name.contains("tjmax")
+                    || is_gpu_sensor(&dev, &name, &id)
+                    || is_disk_sensor(&dev, &name, &id)
+                {
                     continue;
                 }
                 let cpu_like = dev.contains("cpu")
@@ -225,20 +229,26 @@ fn resolve_component_sensor(report: &HardwareReport, kind: ComponentKind) -> Opt
                     || dev.contains("amd")
                     || dev.contains("ryzen")
                     || dev.contains("core")
+                    || dev.contains("xeon")
+                    || dev.contains("epyc")
                     || id.contains("cpu")
                     || name.contains("cpu")
                     || name.contains("package")
                     || name.contains("tctl")
-                    || name.contains("tdie");
+                    || name.contains("tdie")
+                    || name.contains("peci")
+                    || name.contains("thermal zone");
                 if !cpu_like {
                     continue;
                 }
                 if name.contains("package") || name.contains("tctl") || name.contains("tdie") {
                     0
-                } else if name.contains("average") || name.contains("ccd") || name == "cpu" {
+                } else if name == "core max" || name == "cpu" || name.contains("ccd") || name.contains("peci") {
                     1
-                } else {
+                } else if name.contains("average") || name.contains("thermal zone") {
                     2
+                } else {
+                    3
                 }
             }
             ComponentKind::Gpu => {
@@ -490,6 +500,8 @@ fn render_component_hero_box(
 
                     let subtitle = if let Some(s) = sensor {
                         format!("{} · {}", s.device, s.name)
+                    } else if kind == ComponentKind::Cpu && report.notice.contains("blocked from loading") {
+                        "PawnIO driver blocked (restart or anti-cheat)".into()
                     } else if kind == ComponentKind::Cpu && report.notice.contains("PawnIO") {
                         "Install PawnIO driver for CPU package temp".into()
                     } else {
@@ -574,6 +586,7 @@ pub fn sensors(ui: &mut Ui, data: &Data, view: &mut SensorsView) -> Vec<UiComman
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(crate::i18n::message(&report.notice).as_ref()).weak());
             if report.notice.contains("PawnIO")
+                && !report.notice.contains("blocked from loading")
                 && ui
                     .button(RichText::new("Install PawnIO driver").strong())
                     .on_hover_text(
@@ -1279,6 +1292,63 @@ mod tests {
         assert_eq!(before, after, "the graphs do not get the same sample twice");
         assert!(!view.extremes.is_empty());
         assert!(view.extremes.values().all(|(min, max)| min == max));
+    }
+
+    #[test]
+    fn i5_14400f_cpu_temp_fallbacks_and_tjmax_exclusion_work() {
+        // 1. Distance to TjMax must never be chosen when Package is absent on i5-14400F.
+        let report_core_only = HardwareReport {
+            provider: "LibreHardwareMonitor 0.9.6".into(),
+            sampled_at_ms: 1000,
+            sensors: vec![
+                Sensor {
+                    id: "/intelcpu/0/temperature/11".into(),
+                    device: "Intel Core i5-14400F".into(),
+                    name: "P-Core #1 Distance to TjMax".into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(59.0),
+                },
+                Sensor {
+                    id: "/intelcpu/0/temperature/0".into(),
+                    device: "Intel Core i5-14400F".into(),
+                    name: "Core Max".into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(41.0),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_component_sensor(&report_core_only, ComponentKind::Cpu)
+                .and_then(|s| s.value),
+            Some(41.0)
+        );
+        assert_eq!(crate::overview::cpu_package_temp(&report_core_only), Some(41.0));
+
+        // 2. Motherboard Super I/O & Windows ACPI Thermal Zone fallbacks work when MSRs are blocked.
+        for (id, dev, name, val) in [
+            ("/lpc/nct6798d/temperature/0", "Nuvoton NCT6798D", "CPU", 44.5_f32),
+            ("/cpu/fallback/acpi", "Intel Core i5-14400F", "CPU Thermal Zone (ACPI)", 46.0_f32),
+        ] {
+            let rep = HardwareReport {
+                provider: "LibreHardwareMonitor 0.9.6".into(),
+                sampled_at_ms: 1000,
+                sensors: vec![Sensor {
+                    id: id.into(),
+                    device: dev.into(),
+                    name: name.into(),
+                    kind: SensorKind::Temperature,
+                    value: Some(val),
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_component_sensor(&rep, ComponentKind::Cpu).and_then(|s| s.value),
+                Some(val),
+                "{name}"
+            );
+            assert_eq!(crate::overview::cpu_package_temp(&rep), Some(val), "{name}");
+        }
     }
 
     #[test]

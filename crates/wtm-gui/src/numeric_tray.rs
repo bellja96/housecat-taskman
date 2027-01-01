@@ -132,10 +132,23 @@ fn temperature<'a>(
         .iter()
         .filter(|s| s.kind == SensorKind::Temperature)
         .filter(|s| {
+            let name = s.name.to_ascii_lowercase();
+            if name.contains("distance to tjmax") || name.contains("tjmax") {
+                return false;
+            }
             if prefs.sensor.is_empty() {
                 let id = s.id.to_ascii_lowercase();
                 let device = s.device.to_ascii_lowercase();
-                id.contains("cpu") || device.contains("cpu") || device.contains("processor")
+                let is_gpu = id.contains("gpu") || device.contains("intel arc") || name.contains("gpu");
+                !is_gpu
+                    && (id.contains("cpu")
+                        || device.contains("cpu")
+                        || device.contains("processor")
+                        || device.contains("intel")
+                        || device.contains("amd")
+                        || device.contains("ryzen")
+                        || device.contains("core")
+                        || name.starts_with("cpu"))
             } else {
                 s.id == prefs.sensor
             }
