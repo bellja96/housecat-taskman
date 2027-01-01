@@ -1,16 +1,16 @@
 //! Canonical public project identity, shared by desktop links and update checks.
-pub const HOMEPAGE: &str = "https://github.com/housecatkai/housecat-taskman";
-pub const REPOSITORY: &str = "https://github.com/housecatkai/housecat-taskman";
+pub const HOMEPAGE: &str = "https://github.com/housecatkai/taskcat";
+pub const REPOSITORY: &str = "https://github.com/housecatkai/taskcat";
 pub const ORGANIZATION_URL: &str = "https://github.com/housecatkai";
 pub const MAINTAINER: &str = "Housecat";
 pub const LOCATION: &str = "";
 pub const PUBLIC_REPOSITORY: &str = REPOSITORY;
-pub const LATEST_RELEASE: &str = "https://github.com/housecatkai/housecat-taskman/releases/latest";
+pub const LATEST_RELEASE: &str = "https://github.com/housecatkai/taskcat/releases/latest";
 pub const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/housecatkai/housecat-taskman/releases/latest";
+    "https://api.github.com/repos/housecatkai/taskcat/releases/latest";
 
-/// Immutable GitHub repository ID for `housecat-taskman` (`1495249554`), used
-/// as a seamless fallback while a GitHub account rename propagates.
+/// Immutable GitHub repository ID (`1495249554`), used as a seamless fallback
+/// while a repository rename propagates.
 pub const REPOSITORY_ID: u64 = 1495249554;
 pub const REPOSITORY_ID_RELEASE_API: &str =
     "https://api.github.com/repositories/1495249554/releases/latest";

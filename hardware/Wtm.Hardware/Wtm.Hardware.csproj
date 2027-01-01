@@ -8,14 +8,14 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
-    <Version>4.0.2</Version>
+    <Version>4.0.3</Version>
     <Company>Housecat</Company>
     <Authors>Housecat</Authors>
     <Product>Housecat TaskMan hardware provider</Product>
     <Description>Housecat TaskMan hardware sensor and fan provider.</Description>
     <Copyright>MIT licensed. See LICENSE for copyright notices.</Copyright>
-    <RepositoryUrl>https://github.com/housecatkai/housecat-taskman</RepositoryUrl>
-    <PackageProjectUrl>https://github.com/housecatkai/housecat-taskman</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/housecatkai/taskcat</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/housecatkai/taskcat</PackageProjectUrl>
     <RuntimeFrameworkVersion>8.0.31</RuntimeFrameworkVersion>
     <PublishSingleFile>true</PublishSingleFile>
     <!-- Native libraries stay next to the program, in the install folder only

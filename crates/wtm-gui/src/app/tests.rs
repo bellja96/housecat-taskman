@@ -4,7 +4,7 @@
         d.update = crate::backend::UpdateState::Available(wtm_core::update::Release {
             version: (0, 28, 0),
             tag: "v0.28.0".into(),
-            page: "https://github.com/housecatkai/housecat-taskman/releases/tag/v0.28.0".into(),
+            page: "https://github.com/housecatkai/taskcat/releases/tag/v0.28.0".into(),
             msi: None,
         });
         let mut h = Harness::builder()
@@ -4175,15 +4175,15 @@ o-such-folder",
         assert_eq!(UPDATE_CHECK_EVERY, Duration::from_secs(2 * 60));
         assert_eq!(
             wtm_core::update::LATEST_URL,
-            "https://api.github.com/repos/housecatkai/housecat-taskman/releases/latest"
+            "https://api.github.com/repos/housecatkai/taskcat/releases/latest"
         );
         let release = wtm_core::update::Release {
             version: (99, 2, 0),
             tag: "v99.2.0".into(),
-            page: "https://github.com/housecatkai/housecat-taskman/releases/tag/v99.2.0".into(),
+            page: "https://github.com/housecatkai/taskcat/releases/tag/v99.2.0".into(),
             msi: Some((
-                "https://github.com/housecatkai/housecat-taskman/releases/download/v99.2.0/HousecatTaskMan-99.2.0-x64.msi".into(),
-                "https://github.com/housecatkai/housecat-taskman/releases/download/v99.2.0/HousecatTaskMan-99.2.0-x64.msi.sha256".into(),
+                "https://github.com/housecatkai/taskcat/releases/download/v99.2.0/HousecatTaskMan-99.2.0-x64.msi".into(),
+                "https://github.com/housecatkai/taskcat/releases/download/v99.2.0/HousecatTaskMan-99.2.0-x64.msi.sha256".into(),
             )),
         };
         let mut d = data();
@@ -6658,7 +6658,11 @@ o-such-folder",
             h.query_by_label(&format!("Version {}", env!("CARGO_PKG_VERSION")))
                 .is_some()
         );
-        assert!(h.query_by_label_contains("github").is_none());
+        assert!(
+            h.query_all_by_label_contains("github.com/housecatkai/taskcat")
+                .next()
+                .is_some()
+        );
         assert!(h.query_by_label_contains("MIT").is_none());
     }
 
@@ -8960,11 +8964,13 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.2");
-        assert!(h.query_by_label("Version 4.0.2").is_some());
-        assert_eq!(
-            h.query_by_label("What's new in 4.0.2").is_some(),
-            crate::release_notes::has_current_notes()
+        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.3");
+        assert!(h.query_by_label("Version 4.0.3").is_some());
+        assert!(h.query_by_label("What's new in 4.0.3").is_some());
+        assert!(
+            h.query_all_by_label_contains("https://github.com/housecatkai/taskcat")
+                .next()
+                .is_some()
         );
         assert!(h.query_by_label("24/7 Data Defence & Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());

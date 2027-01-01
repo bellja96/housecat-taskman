@@ -110,6 +110,34 @@ fn plain(entry: &str) -> String {
     out
 }
 
+/// Extracts `(label, https_url)` markdown links from a changelog bullet so
+/// official `https://` links render as clickable hyperlinks in the app.
+fn https_links(entry: &str) -> Vec<(String, String)> {
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut rest = entry;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find("](") {
+            let shown = &after[..close];
+            let url_part = &after[close + 2..];
+            if let Some(end) = url_part.find(')') {
+                let target = url_part[..end].trim();
+                if !shown.contains(['[', ']'])
+                    && target.starts_with("https://")
+                    && !links.iter().any(|(_, u)| u == target)
+                {
+                    let clean_label = shown.replace("**", "").replace(['*', '`'], "");
+                    links.push((clean_label, target.to_owned()));
+                }
+                rest = &url_part[end + 1..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    links
+}
+
 /// A card with the notes of this version, its groups expandable.
 pub fn show(ui: &mut Ui) {
     let Some((version, date, groups)) = current() else {
@@ -149,7 +177,17 @@ pub fn show(ui: &mut Ui) {
                 for entry in &group.entries {
                     ui.horizontal_top(|ui| {
                         ui.label("•");
-                        ui.add(egui::Label::new(plain(entry)).wrap());
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(plain(entry)).wrap());
+                            let links = https_links(entry);
+                            if !links.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, url) in links {
+                                        ui.hyperlink_to(label, url);
+                                    }
+                                });
+                            }
+                        });
                     });
                 }
             });

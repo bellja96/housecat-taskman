@@ -140,6 +140,12 @@ pub fn about(
                         }
                     },
                 );
+                ui.add(egui::Hyperlink::from_label_and_url(
+                    RichText::new("GitHub Repository: https://github.com/housecatkai/taskcat")
+                        .size(13.5)
+                        .color(ACCENT),
+                    wtm_core::project::REPOSITORY,
+                ));
                 ui.vertical_centered(|ui| {
                     let status = match update {
                         UpdateState::Unknown => String::new(),
@@ -291,7 +297,11 @@ mod tests {
             });
         h.run();
         assert!(h.query_all_by_label("TaskCat").next().is_some());
-        assert!(h.query_by_label_contains("github").is_none());
+        assert!(
+            h.query_all_by_label_contains("github.com/housecatkai/taskcat")
+                .next()
+                .is_some()
+        );
         assert!(h.query_by_label_contains("MIT").is_none());
         assert!(h.query_by_label_contains("Ersin").is_none());
         assert!(

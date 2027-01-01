@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "4.0.2"
+version = "4.0.3"
 edition = "2024"
 rust-version = "1.99"
 publish = false
 license = "MIT"
 authors = ["Housecat"]
-repository = "https://github.com/housecatkai/housecat-taskman"
-homepage = "https://github.com/housecatkai/housecat-taskman"
+repository = "https://github.com/housecatkai/taskcat"
+homepage = "https://github.com/housecatkai/taskcat"
 
 [workspace.dependencies]
 wtm-sys = { path = "crates/wtm-sys" }

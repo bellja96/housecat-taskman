@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.3] - 2027-01-01
+
+### Added
+
+- **Official GitHub Repository Link in About & Release Notes**:
+  - Added a direct clickable repository link to the new official TaskCat GitHub home at [https://github.com/housecatkai/taskcat](https://github.com/housecatkai/taskcat) right inside the **About** tab and rendered clickable HTTPS repository links inside the in-app **What's new** changelog view.
+
+### Changed
+
+- **New Official GitHub Repository Source (`housecatkai/taskcat`)**:
+  - Migrated TaskCat's canonical GitHub repository, release discovery API, installer metadata, and documentation links to [https://github.com/housecatkai/taskcat](https://github.com/housecatkai/taskcat) (backed by immutable GitHub repository ID fallback so existing installations update seamlessly without interruption).
+
 ## [4.0.1] - 2027-01-01
 
 ### Added

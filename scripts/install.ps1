@@ -47,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # Stable repository identity: follows the existing project through transfers.
-$Repository = 'housecatkai/housecat-taskman'
+$Repository = 'housecatkai/taskcat'
 $RepositoryId = 1495249554
 $Asset = 'housecat-taskman-x86_64-pc-windows-msvc.zip'
 $Binaries = 'housecat-taskman.exe', 'hck.exe', 'hck-service.exe'

@@ -176,13 +176,18 @@ pub fn download(release: &Release, dir: &Path) -> Result<Download, String> {
     let fetch_asset = |url: &str| match fetch(url) {
         Ok(bytes) => Ok(bytes),
         Err(err) => {
-            const LEGACY_PREFIX: &str = "https://github.com/bellja96/housecat-taskman/";
-            const CANONICAL_PREFIX: &str = "https://github.com/housecatkai/housecat-taskman/";
-            if let Some(rest) = url.strip_prefix(LEGACY_PREFIX) {
-                fetch(&format!("{CANONICAL_PREFIX}{rest}")).or(Err(err))
-            } else {
-                Err(err)
+            const CANONICAL_PREFIX: &str = "https://github.com/housecatkai/taskcat/";
+            for legacy in [
+                "https://github.com/housecatkai/housecat-taskman/",
+                "https://github.com/bellja96/housecat-taskman/",
+            ] {
+                if let Some(rest) = url.strip_prefix(legacy)
+                    && let Ok(bytes) = fetch(&format!("{CANONICAL_PREFIX}{rest}"))
+                {
+                    return Ok(bytes);
+                }
             }
+            Err(err)
         }
     };
     let expected = parse_sha256(&String::from_utf8_lossy(&fetch_asset(sha_url)?))
@@ -578,7 +583,7 @@ mod tests {
 
     #[test]
     fn repository_transfer_keeps_discovery_and_asset_pairs_on_the_same_identity() {
-        for repository in ["housecatkai/housecat-taskman", "bellja96/housecat-taskman"] {
+        for repository in ["housecatkai/taskcat", "housecatkai/housecat-taskman"] {
             let base = format!("https://github.com/{repository}/releases");
             let installer = format!("{base}/download/v0.28.0/HousecatTaskMan-0.28.0-x64.msi");
             let json = serde_json::json!({
@@ -591,7 +596,7 @@ mod tests {
             let release = latest_with(|url| {
                 assert_eq!(
                     url, LATEST_URL,
-                    "discovery must check the canonical housecatkai update API first"
+                    "discovery must check the canonical housecatkai/taskcat update API first"
                 );
                 Ok(serde_json::to_vec(&json).unwrap())
             })
@@ -603,13 +608,13 @@ mod tests {
                 Some((installer.clone(), format!("{installer}.sha256")))
             );
         }
-        // Seamless fallback via immutable repository ID while a username rename propagates.
+        // Seamless fallback via immutable repository ID while a repository rename propagates.
         let fallback_json = serde_json::json!({
-            "tag_name": "v4.0.2",
-            "html_url": "https://github.com/housecatkai/housecat-taskman/releases/tag/v4.0.2",
+            "tag_name": "v4.0.3",
+            "html_url": "https://github.com/housecatkai/taskcat/releases/tag/v4.0.3",
             "assets": [
-                {"name":"HousecatTaskMan-4.0.2-x64.msi","browser_download_url":"https://github.com/housecatkai/housecat-taskman/releases/download/v4.0.2/HousecatTaskMan-4.0.2-x64.msi"},
-                {"name":"HousecatTaskMan-4.0.2-x64.msi.sha256","browser_download_url":"https://github.com/housecatkai/housecat-taskman/releases/download/v4.0.2/HousecatTaskMan-4.0.2-x64.msi.sha256"}
+                {"name":"HousecatTaskMan-4.0.3-x64.msi","browser_download_url":"https://github.com/housecatkai/taskcat/releases/download/v4.0.3/HousecatTaskMan-4.0.3-x64.msi"},
+                {"name":"HousecatTaskMan-4.0.3-x64.msi.sha256","browser_download_url":"https://github.com/housecatkai/taskcat/releases/download/v4.0.3/HousecatTaskMan-4.0.3-x64.msi.sha256"}
             ]
         });
         let mut seen_urls = Vec::new();
@@ -623,7 +628,7 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(fallback_release.version, (4, 0, 2));
+        assert_eq!(fallback_release.version, (4, 0, 3));
         assert_eq!(
             seen_urls,
             [LATEST_URL, crate::project::REPOSITORY_ID_RELEASE_API]
