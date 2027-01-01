@@ -846,6 +846,62 @@ pub fn send_to_back(raw: isize) {
     }
 }
 
+fn is_shell_desktop_window(target: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut class = [0u16; 64];
+    // SAFETY: `class` is writable for its length.
+    let len = unsafe { GetClassNameW(target, &mut class) } as usize;
+    let name = String::from_utf16_lossy(&class[..len.min(class.len())]);
+    matches!(
+        name.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// Returns `true` when another interactive user application (not the desktop
+/// wallpaper, taskbar, or our own process) currently owns the foreground window.
+pub fn has_active_foreground_app() -> bool {
+    // SAFETY: read-only Win32 window queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || !IsWindowVisible(fg).as_bool() || is_shell_desktop_window(fg) {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid != 0 && pid != std::process::id()
+    }
+}
+
+/// Places `raw` behind the user's active foreground window without moving,
+/// resizing, or activating `raw`:
+/// - If a full-screen window is active, drops `raw` all the way to `HWND_BOTTOM`.
+/// - If a normal or maximized desktop window is active, inserts `raw` directly
+///   behind that foreground window in Z-order so the active window is never
+///   covered or interrupted.
+pub fn place_behind_foreground(raw: isize) {
+    if foreground_fullscreen().is_some_and(|(_, fullscreen)| fullscreen) {
+        send_to_back(raw);
+        return;
+    }
+    let me = hwnd(raw);
+    // SAFETY: read-only foreground query and non-activating Z-order adjustment.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() && fg != me && !is_shell_desktop_window(fg) {
+            let _ = SetWindowPos(
+                me,
+                Some(fg),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Applies Windows 11 DWM rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE`)
 /// and a custom accent border color (`DWMWA_BORDER_COLOR`) to a borderless
 /// window. Harmless no-op on Windows 10 or where DWM is unavailable.

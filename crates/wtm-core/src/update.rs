@@ -430,7 +430,7 @@ pub fn install(msi: &Download, relaunch: &Path, version: Version) -> Result<(), 
                 relaunch.display(),
                 ver_str
             );
-            return wtm_sys::shell::launch(&temp_updater.to_string_lossy(), &args, true)
+            return wtm_sys::shell::launch_no_activate(&temp_updater.to_string_lossy(), &args, true)
                 .map_err(|e| e.to_string());
         }
     }

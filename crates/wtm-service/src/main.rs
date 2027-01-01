@@ -1,3 +1,6 @@
+// Prevent Windows from allocating a visible conhost/CMD window whenever
+// `msiexec.exe` or the Service Control Manager launches `hck-service.exe`.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 /// Unwraps one `wtm_ipc::Response` variant, failing the test on any other reply.
@@ -103,6 +106,13 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    let first = std::env::args().nth(1);
+    if !matches!(
+        first.as_deref(),
+        Some("service" | "watchdog" | "prepare-maintenance")
+    ) {
+        wtm_sys::shell::attach_parent_console_if_unredirected();
+    }
     run(Cli::parse().command, |stop| {
         ctrlc::set_handler(move || {
             let _ = stop.send(EngineMsg::Stop);

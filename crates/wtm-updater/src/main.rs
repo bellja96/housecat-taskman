@@ -94,7 +94,7 @@ struct UpdaterApp {
     logo_tex: Option<egui::TextureHandle>,
     done_at: Option<Instant>,
     hwnd: Option<isize>,
-    behind_fullscreen: bool,
+    behind_foreground: bool,
     pushed_back_once: bool,
     _instance_lock: Option<InstanceLock>,
 }
@@ -103,7 +103,7 @@ impl UpdaterApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         args: Args,
-        behind_fullscreen: bool,
+        behind_foreground: bool,
         instance_lock: Option<InstanceLock>,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
@@ -118,8 +118,8 @@ impl UpdaterApp {
                 _ => None,
             })
         };
-        if behind_fullscreen && let Some(h) = hwnd {
-            wtm_sys::window::send_to_back(h);
+        if behind_foreground && let Some(h) = hwnd {
+            wtm_sys::window::place_behind_foreground(h);
         }
 
         let initial = if args.post_install {
@@ -159,7 +159,7 @@ impl UpdaterApp {
             logo_tex,
             done_at: None,
             hwnd,
-            behind_fullscreen,
+            behind_foreground,
             pushed_back_once: false,
             _instance_lock: instance_lock,
         }
@@ -168,10 +168,10 @@ impl UpdaterApp {
 
 impl eframe::App for UpdaterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.behind_fullscreen && !self.pushed_back_once {
+        if self.behind_foreground && !self.pushed_back_once {
             self.pushed_back_once = true;
             if let Some(h) = self.hwnd {
-                wtm_sys::window::send_to_back(h);
+                wtm_sys::window::place_behind_foreground(h);
             }
         }
         let ctx = ui.ctx().clone();
@@ -401,9 +401,14 @@ fn live_gui_pids() -> Vec<u32> {
         .unwrap_or_default()
 }
 
-fn spawn_gui_direct(gui_exe: &Path) -> bool {
+fn spawn_gui_direct(gui_exe: &Path, background: bool) -> bool {
     let work_dir = gui_exe.parent().unwrap_or_else(|| Path::new("."));
-    Command::new(gui_exe).current_dir(work_dir).spawn().is_ok()
+    let mut cmd = Command::new(gui_exe);
+    cmd.current_dir(work_dir);
+    if background {
+        cmd.arg("--background");
+    }
+    cmd.spawn().is_ok()
 }
 
 fn cleanup_temp_msi_downloads(explicit_msi: Option<&Path>) {
@@ -597,17 +602,22 @@ fn verify_services_and_relaunch(
     if !gui_ok && let Some(verified_gui) = verified_installed_gui_exe(args.relaunch.as_deref()) {
         let want_admin = wtm_core::gui_startup::settings().administrator;
         let gui_str = verified_gui.to_string_lossy();
+        // When another application currently holds foreground focus, relaunch TaskCat
+        // quietly into the system tray (`--background`) so `hck-updater.exe` is the
+        // ONLY window shown during the update and the user's active app is uninterrupted.
+        let keep_in_background = wtm_sys::window::has_active_foreground_app();
+        let desktop_args = if keep_in_background { "--background" } else { "" };
 
         // Attempt 1: Launch de-elevated via Explorer shell (unless admin startup is configured).
         let mut used_direct = false;
         if want_admin {
             used_direct = true;
-            let _ = spawn_gui_direct(&verified_gui);
-        } else if let Err(err) = wtm_sys::shell::launch_as_desktop_user(&gui_str, "")
+            let _ = spawn_gui_direct(&verified_gui, keep_in_background);
+        } else if let Err(err) = wtm_sys::shell::launch_as_desktop_user(&gui_str, desktop_args)
             && !wtm_sys::shell::is_timeout(&err)
         {
             used_direct = true;
-            let _ = spawn_gui_direct(&verified_gui);
+            let _ = spawn_gui_direct(&verified_gui, keep_in_background);
         }
 
         let first_wait = Instant::now() + Duration::from_secs(3);
@@ -629,7 +639,7 @@ fn verify_services_and_relaunch(
                 "Respawning TaskCat desktop window",
                 0.96,
             );
-            let _ = spawn_gui_direct(&verified_gui);
+            let _ = spawn_gui_direct(&verified_gui, keep_in_background);
             let second_wait = Instant::now() + Duration::from_secs(5);
             while Instant::now() < second_wait {
                 if !live_gui_pids().is_empty() {
@@ -659,7 +669,7 @@ fn verify_services_and_relaunch(
                 }
             }
             if !gui_ok {
-                let _ = spawn_gui_direct(&verified_gui);
+                let _ = spawn_gui_direct(&verified_gui, keep_in_background);
                 let retry_wait = Instant::now() + Duration::from_secs(4);
                 while Instant::now() < retry_wait {
                     if !live_gui_pids().is_empty() {
@@ -844,21 +854,18 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let behind_fullscreen =
-        wtm_sys::window::foreground_fullscreen().is_some_and(|(_, fullscreen)| fullscreen);
-    let mut viewport = egui::ViewportBuilder::default()
+    let behind_foreground = wtm_sys::window::has_active_foreground_app();
+    let viewport = egui::ViewportBuilder::default()
         .with_title("TaskCat Updater")
         .with_decorations(false)
         .with_resizable(false)
+        .with_active(false)
         .with_inner_size([460.0, 175.0])
         .with_icon(Arc::new(egui::IconData {
             rgba: logo::rgba(64),
             width: 64,
             height: 64,
         }));
-    if behind_fullscreen {
-        viewport = viewport.with_active(false);
-    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         centered: true,
@@ -872,7 +879,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(UpdaterApp::new(
                 cc,
                 args,
-                behind_fullscreen,
+                behind_foreground,
                 instance_lock,
             )))
         }),

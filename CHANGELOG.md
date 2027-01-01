@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.4] - 2027-01-01
+
+### Fixed
+
+- **Zero Console/CMD Popups & Non-Intrusive Background Updater**:
+  - Switched `hck-service.exe` to the Windows GUI subsystem (`WINDOWS_GUI`, with automatic parent-console attachment only when invoked interactively from a terminal) so Windows Installer and the Service Control Manager never allocate `conhost.exe` / CMD console windows during updates or uninstalls.
+  - Migrated MSI helper custom actions (`prepare-maintenance`, `cleanup`, and `PawnIO` silent driver setup) to WiX `WixQuietExec64` (`CREATE_NO_WINDOW`) and removed the redundant MSI pre-stop spawn when `hck-updater.exe` is driving the upgrade.
+  - Configured `hck-updater.exe` to always launch non-activating (`SW_SHOWNOACTIVATE` / `with_active(false)`), position itself behind any active foreground window or full-screen game, and relaunch TaskCat quietly into the system tray (`--background`) whenever another application holds foreground focus.
+
 ## [4.0.3] - 2027-01-01
 
 ### Added

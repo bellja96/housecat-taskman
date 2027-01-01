@@ -4,7 +4,9 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::Win32::UI::WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+};
 use windows::core::{PCWSTR, w};
 
 use crate::Result;
@@ -53,9 +55,40 @@ pub fn launch(file: &str, parameters: &str, elevated: bool) -> Result<()> {
     launch_with(file, parameters, elevated, SW_SHOWNORMAL)
 }
 
+/// Like [`launch`], but displays the launched window without stealing keyboard
+/// or mouse focus from the user's active foreground application (`SW_SHOWNOACTIVATE`).
+pub fn launch_no_activate(file: &str, parameters: &str, elevated: bool) -> Result<()> {
+    launch_with(file, parameters, elevated, SW_SHOWNOACTIVATE)
+}
+
 /// Like `launch`, without showing a window (for helper commands).
 pub fn launch_hidden(file: &str, parameters: &str) -> Result<()> {
     launch_with(file, parameters, false, SW_HIDE)
+}
+
+/// Attaches to the parent process's console (`ATTACH_PARENT_PROCESS`) only when
+/// standard output and error are not already redirected to pipes or files.
+///
+/// Used by `windows_subsystem = "windows"` helper/service binaries when invoked
+/// interactively from `pwsh`/`cmd.exe` so CLI messages and `--help` remain
+/// visible without ever creating a new console window when spawned by
+/// `msiexec.exe`, Explorer, or the Service Control Manager, and without
+/// clobbering redirected pipes used by `Command::output()` or `WixQuietExec64`.
+pub fn attach_parent_console_if_unredirected() {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: read-only handle inspection and parent-console attach (never allocates a new console).
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or(INVALID_HANDLE_VALUE);
+        let err = GetStdHandle(STD_ERROR_HANDLE).unwrap_or(INVALID_HANDLE_VALUE);
+        let has_out = !out.is_invalid() && !out.0.is_null();
+        let has_err = !err.is_invalid() && !err.0.is_null();
+        if !has_out && !has_err {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 fn launch_with(file: &str, parameters: &str, elevated: bool, show: SHOW_WINDOW_CMD) -> Result<()> {

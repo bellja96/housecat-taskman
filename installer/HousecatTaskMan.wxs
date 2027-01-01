@@ -170,9 +170,11 @@
                            EndSessionMessage="yes"
                            RebootPrompt="no" />
 
-    <!-- Run the NEW MSI's embedded hck-service.exe as LocalSystem before
-         StopServices to unlock Self-Defense, purge legacy plaintext *.yar files,
-         close any stuck standalone hck-updater.exe window, and stop services. -->
+    <!-- Run the NEW MSI's embedded hck-service.exe (WINDOWS_GUI subsystem, zero console
+         window) as LocalSystem before StopServices on standalone MSI upgrades to unlock
+         Self-Defense, purge legacy plaintext *.yar files, and stop services.
+         Skipped when HCK_FROM_UPDATER is set because hck-updater.exe already performs
+         this step directly in-process before launching msiexec.exe. -->
     <CustomAction Id="HousecatUpgradePreStopStandalone"
                   BinaryRef="NewServiceHelperBin"
                   ExeCommand="prepare-maintenance --standalone-msi"
@@ -180,20 +182,16 @@
                   Impersonate="no"
                   Return="ignore" />
 
-    <CustomAction Id="HousecatUpgradePreStopUpdater"
-                  BinaryRef="NewServiceHelperBin"
-                  ExeCommand="prepare-maintenance"
-                  Execute="deferred"
-                  Impersonate="no"
-                  Return="ignore" />
-
     <!-- Silently install the bundled signed PawnIO sensor driver during install
-         or upgrade (before the governor service starts) so CPU temperatures work
-         out of the box. Return="ignore" ensures a blocked or pre-installed driver
-         never aborts the Housecat TaskMan installation. -->
+         or upgrade via WixQuietExec64 (CREATE_NO_WINDOW, output captured to MSI log).
+         Return="ignore" ensures a blocked or pre-installed driver never aborts install. -->
+    <SetProperty Id="InstallPawnIo"
+                 Value="&quot;[#HardwarePawnIoSetup]&quot; -install -silent"
+                 Before="InstallPawnIo"
+                 Sequence="execute" />
     <CustomAction Id="InstallPawnIo"
-                  FileRef="HardwarePawnIoSetup"
-                  ExeCommand="-install -silent"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
@@ -214,25 +212,31 @@
                   Return="asyncNoWait" />
 
     <!-- Before Windows Installer runs StopServices during an uninstall or
-         major upgrade removal, have hck-service.exe (running as LocalSystem)
-         enter maintenance mode so both services re-advertise SERVICE_ACCEPT_STOP
-         and unlock their SCM/registry DACLs cleanly. -->
+         major upgrade removal, have hck-service.exe (running as LocalSystem via
+         WixQuietExec64 with CREATE_NO_WINDOW) enter maintenance mode so both services
+         re-advertise SERVICE_ACCEPT_STOP and unlock their SCM/registry DACLs cleanly. -->
+    <SetProperty Id="HousecatTaskManPrepareMaintenance"
+                 Value="&quot;[#ServiceExe]&quot; prepare-maintenance"
+                 Before="HousecatTaskManPrepareMaintenance"
+                 Sequence="execute" />
     <CustomAction Id="HousecatTaskManPrepareMaintenance"
-                  FileRef="ServiceExe"
-                  ExeCommand="prepare-maintenance"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
 
     <!-- On a full uninstall (not an upgrade), remove the blocked-program
-         entries and firewall rules Housecat TaskMan made: the entries would keep
-         sending blocked programs to a deleted housecat-taskman.exe. Runs as SYSTEM
-         after the service stopped and before its files go. A cleanup failure
-         keeps installation files so an owned Task Manager redirect cannot
-         point to a deleted program. -->
+         entries and firewall rules Housecat TaskMan made via WixQuietExec64
+         (CREATE_NO_WINDOW). Runs as SYSTEM after the service stopped and before
+         its files go. -->
+    <SetProperty Id="HousecatTaskManCleanup"
+                 Value="&quot;[#ServiceExe]&quot; cleanup"
+                 Before="HousecatTaskManCleanup"
+                 Sequence="execute" />
     <CustomAction Id="HousecatTaskManCleanup"
-                  FileRef="ServiceExe"
-                  ExeCommand="cleanup"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec64"
                   Execute="deferred"
                   Impersonate="no"
                   Return="check" />
@@ -240,9 +244,6 @@
       <Custom Action="HousecatUpgradePreStopStandalone"
               Before="StopServices"
               Condition="NOT HCK_FROM_UPDATER AND NOT (REMOVE~=&quot;ALL&quot;)" />
-      <Custom Action="HousecatUpgradePreStopUpdater"
-              Before="StopServices"
-              Condition="HCK_FROM_UPDATER AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="HousecatTaskManPrepareMaintenance"
               Before="StopServices"
               Condition="REMOVE~=&quot;ALL&quot;" />
