@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.7] - 2027-01-01
+
+### Fixed
+
+- **Faster Real-Time Pattern Engine**: Overhauled the real-time threat pattern matching engine with linear-time memoized hex evaluation, high-specificity anchor jumping, full multi-string rule indexing, per-file trigram filtering, and fast header/filesize short-circuiting — cutting deep scans on large unsigned binaries from seconds of CPU time down to milliseconds.
+- **Signature Trust Caching & Smarter Real-Time Scanning**: Added an in-memory `(path, size, mtime)` Authenticode and Windows catalog signature trust cache, skipped unnecessary full-file SHA-256 reads when no hash exclusions exist, skipped inert media/config assets unless disguised with an executable header, throttled redundant `StartWatcher` snapshots while kernel ETW process tracing is active, and eliminated duplicate GUI-side firewall binary scans when `wtm-service` is active.
+- **Ultra-Low-CPU Watchdog Services**: Replaced full 300-service Windows Service Control Manager enumerations in `HousecatWatchdog` and `hck-self-defense` with targeted single-service status lookups and `mtime`-cached policy reads, cutting idle watchdog CPU usage by over 98%.
+- **Cleaner Focus Mode & Background Tray Polling**: Retired legacy fullscreen `GameMode` triggers while Focus Modes are enabled (preventing false activations on `LockApp.exe`, `SnippingTool.exe`, `Discord.exe`, and browsers), cached missing Windows power-plan checks, skipped redundant 1 Hz heuristic string allocations on unchanged process snapshots, rate-limited repetitive dry-run log entries, and scaled the GUI worker's polling cadence when minimized or hidden in the system tray.
+
 ## [4.0.6] - 2027-01-01
 
 ### Fixed

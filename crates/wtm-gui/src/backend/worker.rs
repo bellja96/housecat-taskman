@@ -136,6 +136,8 @@ impl Worker {
         self.data().cpu_topology = wtm_core::cpu::topology().ok();
         let mut next_tick = Instant::now();
         let mut last_periodic_repaint = Instant::now();
+        let mut last_full_tick: Option<Instant> = None;
+        let mut last_fg_heartbeat: Option<((u32, bool), Instant)> = None;
         loop {
             match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
                 Ok(cmd) => {
@@ -148,18 +150,73 @@ impl Worker {
             }
             next_tick = Instant::now() + TICK;
             self.stop_idle_disk_trace();
-            self.tick();
-            self.watch_cpu();
-            self.check_exits();
             let seconds =
                 crate::experience::cadence(&self.ctx, self.window.load(Ordering::Relaxed));
             let seconds = crate::numeric_tray::background_interval(&self.ctx)
                 .map_or(seconds, |numbers| numbers.min(seconds));
+            let full_due = seconds <= 1
+                || self.client.is_none()
+                || last_full_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(seconds));
+            if full_due {
+                self.tick();
+                self.watch_cpu();
+                self.check_exits();
+                last_full_tick = Some(Instant::now());
+            } else if self.background_heartbeat(&mut last_fg_heartbeat) {
+                self.ctx.request_repaint();
+            }
             if last_periodic_repaint.elapsed() >= Duration::from_secs(seconds) {
                 self.ctx.request_repaint();
                 last_periodic_repaint = Instant::now();
             }
         }
+    }
+
+    /// Lightweight (<0.05 ms) heartbeat used between full snapshot ticks while the
+    /// window is minimized or hidden in the tray: keeps `wtm-service`'s 5-second
+    /// `FOREGROUND_TTL` alive for Focus Modes / Governor and checks 10-byte
+    /// `SecurityIfChanged` delta frames so interactive security toasts surface immediately.
+    pub(super) fn background_heartbeat(
+        &mut self,
+        last_fg: &mut Option<((u32, bool), Instant)>,
+    ) -> bool {
+        let foreground = (self.foreground)();
+        self.data().foreground_pid = foreground.map(|(pid, _)| pid);
+        let Some(client) = self.client.as_mut() else {
+            return false;
+        };
+        if let Some(fg) = foreground {
+            let need_fg = last_fg
+                .is_none_or(|(prev, at)| prev != fg || at.elapsed() >= Duration::from_secs(2));
+            if need_fg {
+                let _ = client.call(&Request::Foreground {
+                    pid: fg.0,
+                    fullscreen: fg.1,
+                });
+                *last_fg = Some((fg, Instant::now()));
+            }
+        }
+        if self.pipe == wtm_ipc::PIPE_NAME {
+            match client.call(&Request::SecurityIfChanged {
+                since: self.security_rev,
+            }) {
+                Ok(Response::Unchanged { revision }) => {
+                    self.security_rev = revision;
+                }
+                Ok(Response::SecurityChanged { revision, report }) => {
+                    self.security_rev = revision;
+                    let mut data = self.data();
+                    data.service_security = Some(*report);
+                    data.service_security_rev = revision;
+                    return true;
+                }
+                Err(_) => {
+                    self.client = None;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     pub(super) fn tick(&mut self) {

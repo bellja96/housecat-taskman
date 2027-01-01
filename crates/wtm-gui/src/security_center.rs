@@ -854,11 +854,18 @@ impl SecurityCenterState {
             self.resume_all_protection();
             ctx.request_repaint();
         }
-        // Periodically refresh live Self-Defense service health (~3s) off the UI thread.
+        // Periodically refresh live Self-Defense service health off the UI thread
+        // (15s when connected to `wtm-service` since `SecurityIfChanged` already streams
+        // `SelfDefenseState`; 5s in standalone local mode).
+        let sd_poll_every = if self.is_service_managed() {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(5)
+        };
         if !self.sd_poll_busy
             && self
                 .last_sd_poll
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                .is_none_or(|t| t.elapsed() >= sd_poll_every)
         {
             self.sd_poll_busy = true;
             self.last_sd_poll = Some(Instant::now());
@@ -1269,8 +1276,10 @@ impl SecurityCenterState {
             }
         }
 
-        // 2. Quiet YARA-X outbound app scan (at most 2 new binaries per connection refresh)
-        if !self.settings.yara_enabled {
+        // 2. Quiet Pattern/YARA outbound app scan (standalone `Mode::Local` fallback only;
+        // when `wtm-service` is active, 24/7 LocalSystem Execution Blocker & File Shield
+        // already inspect running binaries without duplicating YARA scans in the GUI).
+        if !self.settings.yara_enabled || self.is_service_managed() {
             self.last_fw_conns_sig = conns_sig;
             return;
         }
@@ -1315,15 +1324,16 @@ impl SecurityCenterState {
             let tx = self.tx.clone();
             let ctx_bg = ctx.clone();
             std::thread::spawn(move || {
-                let rules = rules_cell.get_or_init(wtm_core::av::load_yara_ruleset);
-                let match_name = if rules.is_empty() {
+                let p_ref = std::path::Path::new(&path_owned);
+                let match_name = if wtm_core::av::is_trusted_microsoft_signed(p_ref) {
                     None
                 } else {
-                    wtm_core::av::scan_single_file_yara_set(
-                        std::path::Path::new(&path_owned),
-                        rules,
-                    )
-                    .map(|d| d.rule)
+                    let rules = rules_cell.get_or_init(wtm_core::av::load_yara_ruleset);
+                    if rules.is_empty() {
+                        None
+                    } else {
+                        wtm_core::av::scan_single_file_yara_set(p_ref, rules).map(|d| d.rule)
+                    }
                 };
                 let _ = tx.send(WorkerEvent::FwYaraVerdict {
                     path: path_owned,

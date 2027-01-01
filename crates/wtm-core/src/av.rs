@@ -4,7 +4,7 @@
 //! - PID- and path-verified loopback resident daemon client (`127.0.0.1:3310`)
 //! - HTTPS-verified, atomic hourly & on-demand signature updater
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -161,11 +161,22 @@ pub struct SignatureStatus {
     pub error_detail: Option<String>,
 }
 
+type SignedTrustCache = HashMap<String, ((u64, u64), bool)>;
+
+fn signed_trust_cache() -> &'static Mutex<SignedTrustCache> {
+    static CACHE: OnceLock<Mutex<SignedTrustCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Returns `true` for binaries with a valid Windows OS catalog signature or a
 /// valid WinVerifyTrust Authenticode signature (excluding abused command-line
 /// LOLBins), preventing large community/auto-generated YARA feeds such as
 /// YARA-Forge Core (`MALPEDIA_*_Auto`) from falsely quarantining legitimate
 /// signed commercial software, updaters, or security agents.
+///
+/// Verdicts are cached in memory by `(lowercase_path, file_size, mtime_secs)`
+/// so repeated real-time and on-demand checks avoid redundant `WinVerifyTrust`
+/// / `CatRoot2` catalog I/O.
 pub fn is_trusted_microsoft_signed(path: &Path) -> bool {
     let fname = path
         .file_name()
@@ -186,10 +197,90 @@ pub fn is_trusted_microsoft_signed(path: &Path) -> bool {
     ) {
         return false;
     }
-    matches!(
+
+    // Fast-skip file extensions that cannot carry WinVerifyTrust PE/MSI/CAB/Catalog signatures.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "txt"
+                | "json"
+                | "jsonl"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "md"
+                | "csv"
+                | "ini"
+                | "cfg"
+                | "log"
+                | "bat"
+                | "cmd"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "hta"
+                | "py"
+                | "rb"
+                | "sh"
+                | "com"
+                | "zip"
+                | "7z"
+                | "rar"
+                | "tar"
+                | "gz"
+                | "iso"
+                | "pdf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "mp3"
+                | "mp4"
+                | "wav"
+                | "yar"
+                | "hcky"
+        )
+    {
+        return false;
+    }
+
+    let fp = fs::metadata(path).ok().map(|meta| {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        (meta.len(), mtime)
+    });
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    if let Some(fp_val) = fp
+        && let Ok(guard) = signed_trust_cache().lock()
+        && let Some(&(cached_fp, trusted)) = guard.get(&key)
+        && cached_fp == fp_val
+    {
+        return trusted;
+    }
+
+    let trusted = matches!(
         signature(&path.to_string_lossy()),
         Signature::Signed { .. }
-    )
+    );
+    if let Some(fp_val) = fp
+        && let Ok(mut guard) = signed_trust_cache().lock()
+    {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(key, (fp_val, trusted));
+    }
+    trusted
 }
 
 pub fn system_signatures_dir() -> Option<PathBuf> {

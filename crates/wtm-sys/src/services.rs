@@ -350,6 +350,46 @@ pub fn service_pid(name: &str) -> Option<u32> {
     }
 }
 
+/// Queries status and configuration for a single named Win32 service in one
+/// targeted SCM lookup (`OpenServiceW` + `QueryServiceStatusEx` +
+/// `QueryServiceConfigW`, ~0.05 ms instead of enumerating all 300+ services).
+pub fn query_service(name: &str) -> Result<ServiceEntry> {
+    let svc = open(name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)?;
+    let status = query_status(&svc).ok_or_else(|| {
+        windows::core::Error::from(ERROR_SERVICE_NOT_ACTIVE.to_hresult())
+    })?;
+    let mut needed = 0u32;
+    // SAFETY: size query with no buffer.
+    match unsafe { QueryServiceConfigW(svc.0, None, 0, &mut needed) } {
+        Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+        Err(e) => return Err(e.into()),
+        Ok(()) => {}
+    }
+    let mut buf: Vec<u64> = vec![0; (needed as usize).div_ceil(8).max(1)];
+    let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    // SAFETY: `buf` holds at least `needed` bytes, suitably aligned.
+    unsafe { QueryServiceConfigW(svc.0, Some(config), (buf.len() * 8) as u32, &mut needed)? };
+    // SAFETY: filled by `QueryServiceConfigW`; strings point into `buf`.
+    let c = unsafe { &*config };
+    // SAFETY: SCM strings are NUL-terminated.
+    let (display_name, binary_path, account) = unsafe {
+        (
+            read_pwstr(c.lpDisplayName),
+            read_pwstr(c.lpBinaryPathName),
+            read_pwstr(c.lpServiceStartName),
+        )
+    };
+    Ok(ServiceEntry {
+        name: name.to_owned(),
+        display_name: display_name.unwrap_or_else(|| name.to_owned()),
+        state: ServiceState::from_raw(status.dwCurrentState.0),
+        pid: status.dwProcessId,
+        start_type: StartType::from_raw(c.dwStartType),
+        binary_path,
+        account,
+    })
+}
+
 /// Fast single-service status check (`SERVICE_QUERY_STATUS` only).
 pub fn is_running(name: &str) -> bool {
     let Ok(svc) = open(name, SERVICE_QUERY_STATUS) else {

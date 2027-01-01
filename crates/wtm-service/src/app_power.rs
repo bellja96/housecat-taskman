@@ -220,6 +220,24 @@ impl PowerKeeper {
         if self.overridden.as_ref() == Some(&request) {
             return;
         }
+        // Fast-path when the request has not changed: avoid re-enumerating all
+        // Windows power schemes every 1s tick when the requested plan is already
+        // known to be absent on this machine (e.g. Modern Standby Balanced-only PCs)
+        // or while running in dry-run preview mode.
+        if !changed && (self.note.is_some() || self.dry_run) {
+            return;
+        }
+        // When a requested plan is already applied and the request has not changed,
+        // check `active_plan()` directly (~1 registry read) instead of enumerating
+        // all schemes unless the user actually switched plans meanwhile.
+        if !changed
+            && let Some(applied) = &self.applied
+            && applied.request == request
+            && let Ok(active) = self.system.active_plan()
+            && same(&active, &applied.guid)
+        {
+            return;
+        }
         let plans = match self.system.plans() {
             Ok(p) => p,
             Err(e) => {

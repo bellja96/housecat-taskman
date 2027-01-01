@@ -65,8 +65,8 @@ pub use wtm_sys::icon::{IconImage, small_icon};
 pub use wtm_sys::modules::{Module, Signature, process_modules, signature};
 pub use wtm_sys::net::{Connection, Protocol, TcpState, close_tcp, connections};
 pub use wtm_sys::services::{
-    ServiceEntry, ServiceState, StartType, list_services, restart_service, set_start_type,
-    start_service, stop_service,
+    ServiceEntry, ServiceState, StartType, list_services, query_service, restart_service,
+    set_start_type, start_service, stop_service,
 };
 pub use wtm_sys::sessions::{
     Session, SessionState, disconnect as disconnect_session, log_off as log_off_session, sessions,

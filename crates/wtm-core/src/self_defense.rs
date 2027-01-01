@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -286,6 +286,32 @@ impl SelfDefenseState {
             return state;
         }
         Self::default()
+    }
+
+    /// High-frequency watchdog variant of [`Self::load`] that caches the parsed
+    /// JSON state by `(file_len, modified_time)` so 250 ms polling loops only
+    /// read and parse `self-defense.json` when the file actually changes on disk.
+    pub fn load_cached() -> Self {
+        type CacheSlot = Option<(Option<(u64, SystemTime)>, SelfDefenseState)>;
+        static CACHE: OnceLock<Mutex<CacheSlot>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+
+        let disk_stamp = Self::program_data_path()
+            .and_then(|p| fs::metadata(p).ok())
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+
+        if let Ok(guard) = cache.lock()
+            && let Some((prev_stamp, cached_state)) = guard.as_ref()
+            && *prev_stamp == disk_stamp
+        {
+            return cached_state.clone();
+        }
+
+        let fresh = Self::load();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((disk_stamp, fresh.clone()));
+        }
+        fresh
     }
 
     /// Atomically persists `self-defense.json` under `%ProgramData%\HousecatTaskMan`

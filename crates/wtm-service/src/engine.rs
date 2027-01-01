@@ -374,6 +374,10 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
     let mut cmdline_cache = PathCache::new();
     // The processes of the current sample, refilled each tick.
     let mut live: HashSet<(u32, i64)> = HashSet::new();
+    // Previously inspected process keys for 24/7 behavioral heuristics so unchanged
+    // ticks avoid cloning 600 path/cmdline strings and re-evaluating identical trees.
+    let mut prev_heuristics_live: HashSet<(u32, i64)> = HashSet::new();
+    let mut last_heuristics_sweep = Instant::now() - Duration::from_secs(60);
     let mut app_limiter =
         AppLimiter::new(config.limits.clone(), config.dry_run, shared.events.clone());
     let mut app_usage = Vec::new();
@@ -682,13 +686,33 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         let mut protected_active_keys = keys.clone();
         protected_active_keys.extend(focus_engine.running_game_keys().iter().copied());
         memory_guard.set_foreground(protected_active_keys.clone());
-        let game = if !focus_engine.running_game_keys().is_empty() {
-            focus_engine
-                .trigger_app()
-                .map(|g_name| (g_name.to_owned(), protected_active_keys.clone()))
+        // When Automated Focus Modes (`FocusEngine`) are enabled (the default in v4.0+),
+        // `FocusEngine` exclusively manages Game/Media/Productivity focus so legacy
+        // `GameMode` does not double-throttle processes or falsely fire on non-game
+        // fullscreen windows (`LockApp.exe`, `SnippingTool.exe`, `Discord.exe`, browsers).
+        let game = if focus_engine.config().enabled {
+            None
         } else {
-            app.filter(|_| fullscreen)
-                .map(|name| (name, keys.clone()))
+            app.filter(|name| {
+                fullscreen
+                    && !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "lockapp.exe"
+                            | "logonui.exe"
+                            | "snippingtool.exe"
+                            | "explorer.exe"
+                            | "sihost.exe"
+                            | "searchhost.exe"
+                            | "shellexperiencehost.exe"
+                            | "discord.exe"
+                            | "chrome.exe"
+                            | "msedge.exe"
+                            | "firefox.exe"
+                            | "helium.exe"
+                            | "brave.exe"
+                    )
+            })
+            .map(|name| (name, keys.clone()))
         };
         governor.set_foreground(protected_active_keys);
         governor.set_capture_exempt(capture_exempt.clone());
@@ -788,22 +812,34 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         }
 
         if live_security {
-            let mut sec_paths = HashMap::with_capacity(snap.processes.len());
-            let mut sec_cmds = HashMap::with_capacity(snap.processes.len());
-            for p in &snap.processes {
-                if p.pid <= 4 {
-                    continue;
+            let has_new_procs = !live.is_subset(&prev_heuristics_live)
+                || last_heuristics_sweep.elapsed() >= Duration::from_secs(15);
+            if has_new_procs {
+                prev_heuristics_live.clone_from(&live);
+                last_heuristics_sweep = Instant::now();
+                let mut sec_paths = HashMap::with_capacity(snap.processes.len());
+                let mut sec_cmds = HashMap::with_capacity(snap.processes.len());
+                for p in &snap.processes {
+                    if p.pid <= 4 {
+                        continue;
+                    }
+                    if let Some(img) = cached_path(&mut paths_cache, p) {
+                        sec_paths.insert((p.pid, p.create_time), img);
+                    }
+                    if let Some(cmd) = cached_command_line(&mut cmdline_cache, p) {
+                        sec_cmds.insert((p.pid, p.create_time), cmd);
+                    }
                 }
-                if let Some(img) = cached_path(&mut paths_cache, p) {
-                    sec_paths.insert((p.pid, p.create_time), img);
-                }
-                if let Some(cmd) = cached_command_line(&mut cmdline_cache, p) {
-                    sec_cmds.insert((p.pid, p.create_time), cmd);
-                }
+                shared
+                    .security
+                    .on_tick(true, true, &snap.processes, &sec_paths, &sec_cmds);
+            } else {
+                prev_heuristics_live.retain(|k| live.contains(k));
+                let empty = HashMap::new();
+                shared
+                    .security
+                    .on_tick(true, false, &snap.processes, &empty, &empty);
             }
-            shared
-                .security
-                .on_tick(true, &snap.processes, &sec_paths, &sec_cmds);
         }
 
         *shared

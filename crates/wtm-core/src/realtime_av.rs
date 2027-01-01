@@ -192,13 +192,24 @@ fn effective_watched_paths(extra: &[String]) -> Vec<PathBuf> {
     paths
 }
 
+fn has_pe_mz_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
 /// Returns `true` when `path` is an in-progress download, compiler/linker
-/// intermediate, database WAL/journal, or local build-tree artifact lacking
-/// Mark-of-the-Web (MOTW) that the Real-Time File Shield should not queue.
+/// intermediate, database WAL/journal, inert media/config asset, or local
+/// build-tree artifact lacking Mark-of-the-Web (MOTW) that the Real-Time File
+/// Shield should not queue.
 fn should_ignore_realtime_shield_event(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str())
-        && matches!(
-            ext.to_ascii_lowercase().as_str(),
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_lo = ext.to_ascii_lowercase();
+        if matches!(
+            ext_lo.as_str(),
             "crdownload"
                 | "part"
                 | "opdownload"
@@ -227,9 +238,44 @@ fn should_ignore_realtime_shield_event(path: &Path) -> bool {
                 | "idx"
                 | "log"
                 | "lock"
-        )
-    {
-        return true;
+                | "etag"
+        ) {
+            return true;
+        }
+        // Skip high-churn inert media/font/config files unless disguised with a PE `MZ` header.
+        if matches!(
+            ext_lo.as_str(),
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "mp3"
+                | "wav"
+                | "ogg"
+                | "flac"
+                | "mp4"
+                | "mkv"
+                | "webm"
+                | "mov"
+                | "ttf"
+                | "otf"
+                | "woff"
+                | "woff2"
+                | "json"
+                | "jsonl"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "ini"
+                | "cfg"
+                | "csv"
+        ) && !has_pe_mz_header(path)
+        {
+            return true;
+        }
     }
 
     let lower = path.to_string_lossy().to_ascii_lowercase();
@@ -302,8 +348,20 @@ impl SharedState {
     }
 
     fn scan_file_now(&self, path: &Path, cfg: &RealtimeConfig) -> Option<AvDetection> {
-        // 1. Instant local threat-hash blocklist & hash exclusion check
-        if let Ok(hash) = file_sha256_hex(path) {
+        // 1. Instant local threat-hash blocklist & hash exclusion check.
+        // Only pay for a full-file SHA-256 read when at least one SHA-256 exclusion
+        // or cached threat hash actually exists.
+        let need_hash_lookup = self
+            .exclusions
+            .lock()
+            .ok()
+            .is_some_and(|ex| !ex.sha256s.is_empty())
+            || self
+                .threat_hashes
+                .lock()
+                .ok()
+                .is_some_and(|th| !th.is_empty());
+        if need_hash_lookup && let Ok(hash) = file_sha256_hex(path) {
             if let Ok(ex) = self.exclusions.lock()
                 && ex.is_excluded(path, Some(&hash))
             {
@@ -321,10 +379,9 @@ impl SharedState {
             }
         }
 
-        // 2. Fast in-memory YARA-X scan (< 2 ms)
-        // Tightened trust guard: only fast-skip YARA on verified Microsoft /
-        // Windows OS catalog-signed binaries (third-party signed binaries are
-        // still scanned by YARA-X!).
+        // 2. Fast in-memory Pattern/YARA scan
+        // Skip verified Authenticode / Windows OS catalog-signed non-LOLBin binaries
+        // (cached by `(path, size, mtime)`).
         if cfg.yara_enabled
             && !is_trusted_microsoft_signed(path)
             && let Ok(rules) = self.yara_rules.lock().map(|g| Arc::clone(&g))
@@ -806,11 +863,14 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
     // Real-time sub-millisecond ETW subscription when running elevated / as LocalSystem.
     let (etw_tx, etw_rx) = mpsc::sync_channel::<u32>(512);
     let _etw_tracer = ProcessStartTracer::start(etw_tx).ok();
-    let wait_interval = if _etw_tracer.is_some() {
-        Duration::from_millis(200)
+    let etw_active = _etw_tracer.is_some();
+    let wait_interval = if etw_active {
+        Duration::from_millis(500)
     } else {
-        Duration::from_millis(45)
+        Duration::from_millis(120)
     };
+    let reconcile_every = Duration::from_secs(3);
+    let mut last_reconcile = Instant::now();
 
     while !shared.stop.load(Ordering::Relaxed) {
         let mut fast_etw_pids = Vec::new();
@@ -827,7 +887,7 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                thread::sleep(Duration::from_millis(45));
+                thread::sleep(Duration::from_millis(120));
             }
         }
 
@@ -836,7 +896,10 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
             Err(_) => break,
         };
         if !cfg.execution_blocker {
-            let _ = watcher.poll();
+            if !etw_active || last_reconcile.elapsed() >= reconcile_every {
+                let _ = watcher.poll();
+                last_reconcile = Instant::now();
+            }
             continue;
         }
 
@@ -865,8 +928,13 @@ fn execution_blocker_loop(shared: Arc<SharedState>) {
             break;
         }
 
-        // 2. Reconcile with StartWatcher so nothing is ever missed.
-        if let Ok(started) = watcher.poll() {
+        // 2. Reconcile with StartWatcher periodically (every 3s when kernel ETW
+        // is active, or each cycle in non-ETW fallback mode) so we don't hammer
+        // `NtQuerySystemInformation` 5+ times per second while ETW is streaming.
+        if (!etw_active || last_reconcile.elapsed() >= reconcile_every)
+            && let Ok(started) = watcher.poll()
+        {
+            last_reconcile = Instant::now();
             for proc_info in started {
                 if shared.stop.load(Ordering::Relaxed) {
                     break;

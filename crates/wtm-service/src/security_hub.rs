@@ -263,11 +263,12 @@ impl SecurityHub {
         (st.busy, st.progress.clone(), st.last_status.clone())
     }
 
-    /// Evaluates behavioral threat heuristics once per service tick (when live)
-    /// and auto-resumes protection once a timed pause expires.
+    /// Evaluates behavioral threat heuristics when new processes appear (or on
+    /// periodic sweeps) and auto-resumes protection once a timed pause expires.
     pub fn on_tick(
         &self,
         live_mode: bool,
+        run_process_heuristics: bool,
         processes: &[ProcessInfo],
         paths: &HashMap<(u32, i64), String>,
         cmdlines: &HashMap<(u32, i64), String>,
@@ -406,8 +407,12 @@ impl SecurityHub {
                 changed = true;
             }
 
-            // 4. Run 24/7 LocalSystem behavioral heuristics when live & unpaused.
-            if live_mode && guard.realtime.is_some() && guard.paused_until.is_none() {
+            // 4. Run 24/7 LocalSystem behavioral heuristics when live, unpaused, and due.
+            if live_mode
+                && run_process_heuristics
+                && guard.realtime.is_some()
+                && guard.paused_until.is_none()
+            {
                 let findings = analyze_processes(processes, paths, cmdlines);
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)

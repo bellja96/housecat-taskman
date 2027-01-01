@@ -6,7 +6,8 @@
 //! when one source rolls back, the others' limits stay in force.
 
 use std::collections::{HashMap, HashSet};
-use std::mem::discriminant;
+use std::mem::{Discriminant, discriminant};
+use std::time::{Duration, Instant};
 
 use wtm_core::control::{
     self, EcoQos, IoPriority, Limiter, Limits, MemoryPriority, PriorityClass, ProcessRef,
@@ -110,12 +111,18 @@ pub struct Executor {
     focus_live: bool,
     limiter: Limiter,
     touched: HashMap<Key, Touched>,
+    /// Rate-limits repetitive `Insight` / `Governor` dry-run log lines across
+    /// short-lived worker PIDs (such as `rustc.exe` during builds) to once per
+    /// 60s per `(source, lowercase_exe_name, action_kind)`.
+    dry_run_throttle: HashMap<(Source, String, Option<Discriminant<Action>>), Instant>,
     events: EventLog,
 }
 
 fn key(t: &ProcessRef) -> Key {
     (t.pid, t.create_time)
 }
+
+const DRY_RUN_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 
 impl Executor {
     pub fn new(dry_run: bool, events: EventLog) -> Self {
@@ -124,6 +131,7 @@ impl Executor {
             focus_live: false,
             limiter: Limiter::new(),
             touched: HashMap::new(),
+            dry_run_throttle: HashMap::new(),
             events,
         }
     }
@@ -160,6 +168,7 @@ impl Executor {
             }
         }
         self.dry_run = dry_run;
+        self.dry_run_throttle.clear();
     }
 
     pub fn managed(&self) -> Vec<Managed> {
@@ -213,6 +222,36 @@ impl Executor {
         }
     }
 
+    fn should_log_dry_run(
+        &mut self,
+        source: Source,
+        target: &ProcessRef,
+        action: Option<&Action>,
+    ) -> bool {
+        // Always log `Rule` and `GameMode` dry-run previews per-PID; rate-limit
+        // `Insight` and `Governor` across rapidly spawning child PIDs of the same app.
+        if !matches!(source, Source::Insight | Source::Governor) {
+            return true;
+        }
+        if self.dry_run_throttle.len() > 512 {
+            self.dry_run_throttle
+                .retain(|_, ts| ts.elapsed() < DRY_RUN_LOG_COOLDOWN);
+        }
+        let k = (
+            source,
+            target.name.to_ascii_lowercase(),
+            action.map(discriminant),
+        );
+        let now = Instant::now();
+        if let Some(last) = self.dry_run_throttle.get(&k)
+            && now.saturating_duration_since(*last) < DRY_RUN_LOG_COOLDOWN
+        {
+            return false;
+        }
+        self.dry_run_throttle.insert(k, now);
+        true
+    }
+
     pub fn execute(&mut self, decision: &Decision) -> Result<(), String> {
         let is_live_source = |source: Source, focus_live: bool| {
             source == Source::Manual || (focus_live && source == Source::FocusMode)
@@ -225,10 +264,12 @@ impl Executor {
                 reason,
             } => {
                 if self.dry_run && !is_live_source(*source, self.focus_live) {
-                    self.events.info(
-                        Some(target),
-                        format!("dry-run: would apply {action} ({reason})"),
-                    );
+                    if self.should_log_dry_run(*source, target, Some(action)) {
+                        self.events.info(
+                            Some(target),
+                            format!("dry-run: would apply {action} ({reason})"),
+                        );
+                    }
                     return Ok(());
                 }
                 self.apply(*source, target, *action, reason)
@@ -239,8 +280,10 @@ impl Executor {
                 reason,
             } => {
                 if self.dry_run && !is_live_source(*source, self.focus_live) {
-                    self.events
-                        .info(Some(target), format!("dry-run: would restore ({reason})"));
+                    if self.should_log_dry_run(*source, target, None) {
+                        self.events
+                            .info(Some(target), format!("dry-run: would restore ({reason})"));
+                    }
                     return Ok(());
                 }
                 self.restore(*source, target, reason)

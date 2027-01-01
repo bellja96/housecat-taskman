@@ -56,8 +56,13 @@ const ERROR_INVALID_SERVICE_CONTROL_CODE: u32 = 1052;
 const PEER_WAIT_SLICE_MS: u32 = 250;
 
 /// Re-asserts process, SCM, registry, and resident `clamd.exe` DACLs every
-/// 20 slices (~5 s) while enforcing so any external ACL drift is healed.
-const LOCK_REASSERT_SLICES: u32 = 20;
+/// 60 slices (~15 s) while enforcing so any external ACL drift is healed.
+const LOCK_REASSERT_SLICES: u32 = 60;
+
+/// Checks peer service `StartType` / running state every 8 slices (~2 s) in
+/// steady state, and immediately (`< 1 ms`) whenever the kernel `SYNCHRONIZE`
+/// handle signals peer exit.
+const PEER_CONFIG_CHECK_SLICES: u32 = 8;
 
 fn watchdog_main(_args: Vec<OsString>) {
     let initial_enforcing = wtm_core::self_defense::SelfDefenseState::load().is_actively_enforcing();
@@ -91,11 +96,12 @@ fn watchdog_main(_args: Vec<OsString>) {
     let started_at = Instant::now();
     let mut last_enforcing: Option<bool> = None;
     let mut slices_since_reassert: u32 = 0;
+    let mut slices_since_peer_check: u32 = PEER_CONFIG_CHECK_SLICES;
     loop {
         if rx.try_recv().is_ok() {
             break;
         }
-        let sd = wtm_core::self_defense::SelfDefenseState::load();
+        let sd = wtm_core::self_defense::SelfDefenseState::load_cached();
         let enforcing = sd.is_actively_enforcing();
         enforcing_flag.store(enforcing, Ordering::Release);
         if last_enforcing != Some(enforcing) {
@@ -104,6 +110,7 @@ fn watchdog_main(_args: Vec<OsString>) {
             wtm_core::self_defense::apply_service_locks(enforcing);
             last_enforcing = Some(enforcing);
             slices_since_reassert = 0;
+            slices_since_peer_check = PEER_CONFIG_CHECK_SLICES;
         } else if enforcing {
             slices_since_reassert = slices_since_reassert.saturating_add(1);
             if slices_since_reassert >= LOCK_REASSERT_SLICES {
@@ -114,15 +121,19 @@ fn watchdog_main(_args: Vec<OsString>) {
         }
 
         if enforcing {
-            let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
-            guard_peer_service(SERVICE_NAME, record_tamper);
+            slices_since_peer_check = slices_since_peer_check.saturating_add(1);
+            if slices_since_peer_check >= PEER_CONFIG_CHECK_SLICES {
+                let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
+                guard_peer_service(SERVICE_NAME, record_tamper);
+                slices_since_peer_check = 0;
+            }
             if rx.try_recv().is_ok() {
                 break;
             }
             if wtm_core::self_defense::wait_for_service_peer(SERVICE_NAME, PEER_WAIT_SLICE_MS)
                 == wtm_core::self_defense::PeerWait::StoppedOrExited
             {
-                // Re-check policy immediately on `< 1 ms` peer exit before resurrecting,
+                // Re-check policy directly from disk on `< 1 ms` peer exit before resurrecting,
                 // so an authorized maintenance shutdown that flipped `self-defense.json`
                 // during the wait slice is respected cleanly.
                 let latest = wtm_core::self_defense::SelfDefenseState::load();
@@ -130,6 +141,7 @@ fn watchdog_main(_args: Vec<OsString>) {
                     let record_now = started_at.elapsed() >= Duration::from_secs(10);
                     guard_peer_service(SERVICE_NAME, record_now);
                 }
+                slices_since_peer_check = 0;
             }
         } else if rx.recv_timeout(Duration::from_millis(u64::from(PEER_WAIT_SLICE_MS))).is_ok() {
             break;
@@ -140,15 +152,12 @@ fn watchdog_main(_args: Vec<OsString>) {
 }
 
 /// Verifies that `peer` Windows service is configured for Automatic start and
-/// running; if tampered (disabled or stopped), immediately restores and
-/// restarts it. During the initial 10-second boot/MSI grace window
-/// (`record_tamper == false`), peer startup is ensured quietly without logging
-/// a false tamper alert.
+/// running using a single targeted SCM lookup; if tampered (disabled or
+/// stopped), immediately restores and restarts it. During the initial 10-second
+/// boot/MSI grace window (`record_tamper == false`), peer startup is ensured
+/// quietly without logging a false tamper alert.
 fn guard_peer_service(peer: &str, record_tamper: bool) {
-    let Ok(svcs) = wtm_core::list_services() else {
-        return;
-    };
-    let Some(svc) = svcs.iter().find(|s| s.name.eq_ignore_ascii_case(peer)) else {
+    let Ok(svc) = wtm_core::query_service(peer) else {
         return;
     };
     if svc.start_type == Some(wtm_core::StartType::Disabled) {
@@ -327,8 +336,9 @@ fn run_service(
             let started_at = Instant::now();
             let mut last_enforcing: Option<bool> = None;
             let mut slices_since_reassert: u32 = 0;
+            let mut slices_since_peer_check: u32 = PEER_CONFIG_CHECK_SLICES;
             while !guard_flag.load(Ordering::Relaxed) {
-                let sd = wtm_core::self_defense::SelfDefenseState::load();
+                let sd = wtm_core::self_defense::SelfDefenseState::load_cached();
                 let enforcing = sd.is_actively_enforcing();
                 enforcing_flag.store(enforcing, Ordering::Release);
                 if last_enforcing != Some(enforcing) {
@@ -338,6 +348,7 @@ fn run_service(
                     wtm_core::self_defense::apply_service_locks(enforcing);
                     last_enforcing = Some(enforcing);
                     slices_since_reassert = 0;
+                    slices_since_peer_check = PEER_CONFIG_CHECK_SLICES;
                 } else if enforcing {
                     slices_since_reassert = slices_since_reassert.saturating_add(1);
                     if slices_since_reassert >= LOCK_REASSERT_SLICES {
@@ -348,8 +359,12 @@ fn run_service(
                 }
 
                 if enforcing {
-                    let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
-                    guard_peer_service(WATCHDOG_SERVICE_NAME, record_tamper);
+                    slices_since_peer_check = slices_since_peer_check.saturating_add(1);
+                    if slices_since_peer_check >= PEER_CONFIG_CHECK_SLICES {
+                        let record_tamper = started_at.elapsed() >= Duration::from_secs(10);
+                        guard_peer_service(WATCHDOG_SERVICE_NAME, record_tamper);
+                        slices_since_peer_check = 0;
+                    }
                     if guard_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -364,6 +379,7 @@ fn run_service(
                             let record_now = started_at.elapsed() >= Duration::from_secs(10);
                             guard_peer_service(WATCHDOG_SERVICE_NAME, record_now);
                         }
+                        slices_since_peer_check = 0;
                     }
                 } else {
                     std::thread::sleep(Duration::from_millis(u64::from(PEER_WAIT_SLICE_MS)));
