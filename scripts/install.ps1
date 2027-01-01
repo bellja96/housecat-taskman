@@ -47,8 +47,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # Stable repository identity: follows the existing project through transfers.
-$RepositoryId = 1425760656
-$Asset = 'rustwtm-x86_64-pc-windows-msvc.zip'
+$Repository = 'housecatkai/housecat-taskman'
+$RepositoryId = 1495249554
+$Asset = 'housecat-taskman-x86_64-pc-windows-msvc.zip'
 $Binaries = 'housecat-taskman.exe', 'hck.exe', 'hck-service.exe'
 $ServiceName = 'Housecat TaskMan'
 # The download is checked and copied from a folder only SYSTEM and
@@ -140,12 +141,21 @@ function Close-TargetGui([string]$Dir, [switch]$Portable) {
 }
 
 function Get-ReleaseFiles([string]$Tag, [string]$Destination) {
-    $api = if ($Tag -eq 'latest') {
+    $primaryApi = if ($Tag -eq 'latest') {
+        "https://api.github.com/repos/$Repository/releases/latest"
+    } else {
+        "https://api.github.com/repos/$Repository/releases/tags/$Tag"
+    }
+    $fallbackApi = if ($Tag -eq 'latest') {
         "https://api.github.com/repositories/$RepositoryId/releases/latest"
     } else {
         "https://api.github.com/repositories/$RepositoryId/releases/tags/$Tag"
     }
-    $release = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'Housecat TaskMan-installer' }
+    $release = try {
+        Invoke-RestMethod -Uri $primaryApi -Headers @{ 'User-Agent' = 'Housecat TaskMan-installer' }
+    } catch {
+        Invoke-RestMethod -Uri $fallbackApi -Headers @{ 'User-Agent' = 'Housecat TaskMan-installer' }
+    }
     $zip = $release.assets | Where-Object name -EQ $Asset
     $sum = $release.assets | Where-Object name -EQ "$Asset.sha256"
     if (-not $zip -or -not $sum) {

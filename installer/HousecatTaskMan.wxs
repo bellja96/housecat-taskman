@@ -24,8 +24,8 @@
 
     <Icon Id="HousecatTaskMan.ico" SourceFile="assets\housecat-taskman.ico" />
     <Property Id="ARPPRODUCTICON" Value="HousecatTaskMan.ico" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/bellja96/housecat-taskman" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/bellja96/housecat-taskman/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/housecatkai/housecat-taskman" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/housecatkai/housecat-taskman/issues" />
     <Property Id="HCK_FROM_UPDATER" Secure="yes" />
     <Property Id="RELAUNCH_APP" Secure="yes" />
 

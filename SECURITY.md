@@ -8,7 +8,7 @@ are treated as first-class engineering requirements.
 
 Please **do not** open a public issue for security vulnerabilities. Report
 privately through
-[GitHub Security Advisories](https://github.com/bellja96/housecat-taskman/security/advisories/new).
+[GitHub Security Advisories](https://github.com/housecatkai/housecat-taskman/security/advisories/new).
 Include steps to reproduce and the affected TaskCat version.
 
 ## Supported Versions

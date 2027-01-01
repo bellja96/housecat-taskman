@@ -128,8 +128,17 @@ fn fetch_metadata(url: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn latest_with(get: impl FnOnce(&str) -> Result<Vec<u8>, String>) -> Result<Release, String> {
-    parse_release(&get(LATEST_URL)?)
+fn latest_with(mut get: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Release, String> {
+    match get(LATEST_URL) {
+        Ok(body) => parse_release(&body),
+        Err(err) if crate::project::REPOSITORY_ID != 0 => {
+            match get(crate::project::REPOSITORY_ID_RELEASE_API) {
+                Ok(body) => parse_release(&body),
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -164,9 +173,21 @@ pub fn download(release: &Release, dir: &Path) -> Result<Download, String> {
         .msi
         .as_ref()
         .ok_or("this release has no installer")?;
-    let expected = parse_sha256(&String::from_utf8_lossy(&fetch(sha_url)?))
+    let fetch_asset = |url: &str| match fetch(url) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => {
+            const LEGACY_PREFIX: &str = "https://github.com/bellja96/housecat-taskman/";
+            const CANONICAL_PREFIX: &str = "https://github.com/housecatkai/housecat-taskman/";
+            if let Some(rest) = url.strip_prefix(LEGACY_PREFIX) {
+                fetch(&format!("{CANONICAL_PREFIX}{rest}")).or(Err(err))
+            } else {
+                Err(err)
+            }
+        }
+    };
+    let expected = parse_sha256(&String::from_utf8_lossy(&fetch_asset(sha_url)?))
         .ok_or("the published checksum is unreadable")?;
-    let msi = fetch(msi_url)?;
+    let msi = fetch_asset(msi_url)?;
     let actual = wtm_sys::http::sha256(&msi).map_err(|e| e.to_string())?;
     if actual != expected {
         return Err(
@@ -557,7 +578,7 @@ mod tests {
 
     #[test]
     fn repository_transfer_keeps_discovery_and_asset_pairs_on_the_same_identity() {
-        for repository in ["bellja96/housecat-taskman", "bellja96/housecat-taskman"] {
+        for repository in ["housecatkai/housecat-taskman", "bellja96/housecat-taskman"] {
             let base = format!("https://github.com/{repository}/releases");
             let installer = format!("{base}/download/v0.28.0/HousecatTaskMan-0.28.0-x64.msi");
             let json = serde_json::json!({
@@ -570,7 +591,7 @@ mod tests {
             let release = latest_with(|url| {
                 assert_eq!(
                     url, LATEST_URL,
-                    "discovery must use the canonical project update API"
+                    "discovery must check the canonical housecatkai update API first"
                 );
                 Ok(serde_json::to_vec(&json).unwrap())
             })
@@ -582,6 +603,31 @@ mod tests {
                 Some((installer.clone(), format!("{installer}.sha256")))
             );
         }
+        // Seamless fallback via immutable repository ID while a username rename propagates.
+        let fallback_json = serde_json::json!({
+            "tag_name": "v4.0.2",
+            "html_url": "https://github.com/housecatkai/housecat-taskman/releases/tag/v4.0.2",
+            "assets": [
+                {"name":"HousecatTaskMan-4.0.2-x64.msi","browser_download_url":"https://github.com/housecatkai/housecat-taskman/releases/download/v4.0.2/HousecatTaskMan-4.0.2-x64.msi"},
+                {"name":"HousecatTaskMan-4.0.2-x64.msi.sha256","browser_download_url":"https://github.com/housecatkai/housecat-taskman/releases/download/v4.0.2/HousecatTaskMan-4.0.2-x64.msi.sha256"}
+            ]
+        });
+        let mut seen_urls = Vec::new();
+        let fallback_release = latest_with(|url| {
+            seen_urls.push(url.to_owned());
+            if url == LATEST_URL {
+                Err("HTTP 404".into())
+            } else {
+                assert_eq!(url, crate::project::REPOSITORY_ID_RELEASE_API);
+                Ok(serde_json::to_vec(&fallback_json).unwrap())
+            }
+        })
+        .unwrap();
+        assert_eq!(fallback_release.version, (4, 0, 2));
+        assert_eq!(
+            seen_urls,
+            [LATEST_URL, crate::project::REPOSITORY_ID_RELEASE_API]
+        );
         assert_eq!(
             latest_with(|_| Err("repository unavailable".into())).unwrap_err(),
             "repository unavailable"

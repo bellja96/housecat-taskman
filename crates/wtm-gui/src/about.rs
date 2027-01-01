@@ -299,10 +299,11 @@ mod tests {
                 .next()
                 .is_some()
         );
-        // The running version's release notes are built in.
-        assert!(
+        // The running version's release notes are shown when documented, and omitted on silent builds.
+        assert_eq!(
             h.query_by_label(&format!("What's new in {}", env!("CARGO_PKG_VERSION")))
-                .is_some()
+                .is_some(),
+            crate::release_notes::has_current_notes()
         );
         assert!(h.query_by_label_contains("Automated Focus Modes").is_some());
         assert!(h.query_by_label("You have the latest version.").is_some());

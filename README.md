@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bellja96/housecat-taskman/releases/latest"><strong>Download Latest Release (v4.0.1)</strong></a>
+  <a href="https://github.com/housecatkai/housecat-taskman/releases/latest"><strong>Download Latest Release (v4.0.2)</strong></a>
 </p>
 
 **TaskCat** is a fast, native Windows 10 & Windows 11 task manager, automated workload performance optimizer, hardware & thermal monitor, and 24/7 real-time Security Center written in Rust. Everything ships in one clean Windows MSI installer — including the signed **PawnIO** hardware sensor driver, the bundled **Housecat Security Engine**, dual tamper-protected background services, and a branded auto-updater.
@@ -21,7 +21,7 @@
 
 TaskCat supports 64-bit **Windows 10 (1809+)** and **Windows 11**.
 
-1. Download **`HousecatTaskMan-4.0.1-x64.msi`** (or the portable ZIP) from the [latest GitHub Release](https://github.com/bellja96/housecat-taskman/releases/latest).
+1. Download **`HousecatTaskMan-4.0.2-x64.msi`** (or the portable ZIP) from the [latest GitHub Release](https://github.com/housecatkai/housecat-taskman/releases/latest).
 2. Run the MSI installer — it installs TaskCat to `C:\Program Files\Housecat TaskMan`, stages the signed **PawnIO** sensor driver and **Housecat Security Engine**, and starts the elevated `HousecatTaskMan` and `HousecatWatchdog` background services.
 3. **Verified Seamless Auto-Updates**: TaskCat checks for new releases automatically and hands off upgrades to **`hck-updater.exe`**, which verifies the package SHA-256 and publisher signature, upgrades silently, confirms both background services have respawned, and relaunches TaskCat automatically with all your settings preserved.
 
