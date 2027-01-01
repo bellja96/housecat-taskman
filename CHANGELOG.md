@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.1] - 2027-01-01
+
+### Added
+
+- **Windowed Game Detection via Discord Rich Presence Master Catalog**:
+  - Embedded a curated, $O(1)$ Discord Rich Presence detectable games master catalog (~9,950 unique game executables and ~9,100 game folder/executable subpaths, plus Minecraft Java runtime paths, Unreal shipping binaries, and game launcher libraries) so **Game Focus** detects **windowed**, **borderless**, and **full-screen** games alike with zero runtime network latency and zero OS/CLI false positives.
+
+### Changed
+
+- **Persistent Game Focus Across `Alt+Tab` & Background Window Switches**:
+  - **Game Focus** now stays active for the **entire time a game process remains open** — even when switching to Discord, a web browser, or another desktop window to check messages — keeping the open game boosted (`AboveNormal`) and protected from both background calming and CPU throttling until the game exits.
+- **Clickable Focus Mode Cards, 1-Hour Auto-Return & Header Auto Toggle**:
+  - Removed the per-card `"Use this mode"` buttons and made each entire Focus Mode card directly clickable with hover highlight and pointer feedback.
+  - Manually selecting a Focus Mode now automatically returns to **Auto Mode** after **1 hour** (enforced in the 24/7 background service with a live countdown badge), or immediately via the new **Turn Auto Mode On** button placed right next to **Disable Auto-Profiles**.
+
 ## [4.0.0] - 2027-01-01
 
 ### Added

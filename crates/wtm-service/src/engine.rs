@@ -633,33 +633,37 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
         let fg_path = active_fg_pid
             .and_then(|pid| snap.processes.iter().find(|p| p.pid == pid))
             .and_then(|p| cached_path(&mut paths_cache, p));
-        // Resolve running screen-recording, streaming, and screenshare processes
-        // (including install-path matches for Medal.TV, OBS, Discord, etc. and child encoders)
-        // so they are never deprioritized by Game Mode, Focus Modes, or CPU Governor.
-        let mut capture_paths: HashMap<(u32, i64), String> = HashMap::new();
+        // Resolve image paths once per interactive user-session process (cached by `(pid, create_time)`)
+        // so both windowed games (Discord detectable catalog & library folders) and screen-recording /
+        // screenshare apps (Medal.TV, OBS, Discord, etc.) are recognized even while in the background.
+        let mut session_paths: HashMap<(u32, i64), String> = HashMap::new();
         for p in &snap.processes {
             if p.session_id != 0
                 && p.pid > 4
-                && (p.cpu_percent >= 1.0 || wtm_policy::is_screen_capture_or_comms(&p.name, None))
                 && let Some(img) = cached_path(&mut paths_cache, p)
             {
-                capture_paths.insert((p.pid, p.create_time), img);
+                session_paths.insert((p.pid, p.create_time), img);
             }
         }
         let capture_exempt = wtm_policy::collect_capture_and_comms_keys(&snap.processes, |p| {
-            capture_paths
+            session_paths
                 .get(&(p.pid, p.create_time))
                 .map(String::as_str)
         });
-        memory_guard.set_foreground(keys.clone());
-        let game = app
-            .clone()
-            .filter(|_| fullscreen)
-            .map(|name| (name, keys.clone()));
-        governor.set_foreground(keys.clone());
-        governor.set_capture_exempt(capture_exempt.clone());
-        foreground_app = app;
-        let mut decisions = governor.tick(now, &snap);
+
+        // Automatically return any manually pinned Focus Mode back to Auto after 1 hour.
+        if focus_engine.check_manual_expiry(unix_now().max(0) as u64) {
+            let json = focus_engine.config().to_json();
+            if std::fs::write(&paths.focus, json).is_ok() {
+                let _ = wtm_sys::security::set_dacl(&paths.focus, wtm_policy::FOCUS_SDDL);
+            }
+            shared.events.info(
+                None,
+                "Focus mode: 1-hour manual selection expired; returned to Auto mode",
+            );
+        }
+
+        foreground_app = app.clone();
         let (focus_decisions, focus_change) = focus_engine.tick(
             wtm_policy::FocusTickInput {
                 foreground_pid: active_fg_pid,
@@ -668,9 +672,27 @@ pub fn run(paths: &Paths, tx: Sender<EngineMsg>, rx: &Receiver<EngineMsg>) -> an
                 foreground_keys: &keys,
                 fullscreen,
                 capture_exempt_keys: Some(&capture_exempt),
+                process_paths: Some(&session_paths),
             },
             &snap.processes,
         );
+
+        // Protect BOTH the active foreground window AND any currently open game process
+        // from MemoryGuard and Governor so Alt+Tabbing to Discord never throttles an open game!
+        let mut protected_active_keys = keys.clone();
+        protected_active_keys.extend(focus_engine.running_game_keys().iter().copied());
+        memory_guard.set_foreground(protected_active_keys.clone());
+        let game = if !focus_engine.running_game_keys().is_empty() {
+            focus_engine
+                .trigger_app()
+                .map(|g_name| (g_name.to_owned(), protected_active_keys.clone()))
+        } else {
+            app.filter(|_| fullscreen)
+                .map(|name| (name, keys.clone()))
+        };
+        governor.set_foreground(protected_active_keys);
+        governor.set_capture_exempt(capture_exempt.clone());
+        let mut decisions = governor.tick(now, &snap);
         decisions.extend(focus_decisions);
         if let Some(fc) = focus_change {
             let suffix = fc

@@ -30,7 +30,7 @@ pub const SERVICE_NAME: &str = "HousecatTaskMan";
 /// nobody else can serve its name alongside the service.
 pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12008b;;;IU)";
 
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// A service answered Hello with a different protocol version.
 #[derive(Debug)]

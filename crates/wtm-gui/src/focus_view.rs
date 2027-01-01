@@ -3,7 +3,9 @@
 //! background task calming, and safe non-essential Windows service pausing.
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Ui};
-use wtm_policy::{FocusMode, FocusPolicyConfig, classify_foreground};
+use wtm_policy::{
+    FocusMode, FocusPolicyConfig, MANUAL_OVERRIDE_SECS, classify_foreground, is_detectable_game,
+};
 
 use crate::backend::{Data, Mode, UiCommand};
 use crate::processes::Intent;
@@ -170,6 +172,34 @@ pub fn focus_tab(
         .or_else(|| service_focus.map(|f| f.config.clone()))
         .unwrap_or_default();
 
+    let now_unix = wtm_core::hardware::unix_ms() / 1000;
+    let mut cfg_changed = false;
+
+    // Auto-expire manual mode locally after 1 hour when previewing without the service.
+    if !connected_service
+        && cfg.enabled
+        && !cfg.auto_detect
+        && cfg.manual_until_unix.is_some_and(|until| now_unix >= until)
+    {
+        cfg.auto_detect = true;
+        cfg.manual_until_unix = None;
+        cfg_changed = true;
+    }
+
+    let local_open_game = data.snapshot.as_ref().and_then(|snap| {
+        snap.processes
+            .iter()
+            .filter(|p| p.session_id != 0 && p.pid > 4)
+            .find(|p| {
+                let path = data
+                    .image_paths
+                    .get(&(p.pid, p.create_time))
+                    .map(String::as_str);
+                is_detectable_game(&p.name, path)
+            })
+            .map(|p| p.name.clone())
+    });
+
     let local_fg_name = data
         .foreground_pid
         .and_then(|pid| {
@@ -183,6 +213,7 @@ pub fn focus_tab(
 
     let detected_mode = service_focus
         .map(|f| f.detected_mode)
+        .or_else(|| local_open_game.as_ref().map(|_| FocusMode::Game))
         .or_else(|| local_fg_name.as_deref().map(|n| classify_foreground(n, None, false)))
         .unwrap_or(FocusMode::General);
 
@@ -198,6 +229,7 @@ pub fn focus_tab(
 
     let trigger_app = service_focus
         .and_then(|f| f.trigger_app.clone())
+        .or(local_open_game)
         .or_else(|| data.status.as_ref().and_then(|s| s.foreground.clone()))
         .or(local_fg_name);
 
@@ -246,8 +278,13 @@ pub fn focus_tab(
         ui.add_space(8.0);
     }
 
-    let mut cfg_changed = false;
     let can_edit = admin_service || !connected_service;
+    let manual_mins_left = (!cfg.auto_detect)
+        .then(|| {
+            cfg.manual_until_unix
+                .map(|until| until.saturating_sub(now_unix).div_ceil(60).max(1))
+                .unwrap_or(60)
+        });
 
     // 1. Active Focus Hero Card
     egui::Frame::group(ui.style())
@@ -290,9 +327,11 @@ pub fn focus_tab(
                         if !cfg.enabled {
                             status_pill(ui, "Disabled", WARN);
                         } else if cfg.auto_detect {
-                            status_pill(ui, "Auto-Detect On", GOOD);
+                            status_pill(ui, "Auto Mode", GOOD);
+                        } else if let Some(mins) = manual_mins_left {
+                            status_pill(ui, &format!("Manual · Auto in {mins}m"), ACCENT);
                         } else {
-                            status_pill(ui, "Manually Pinned", ACCENT);
+                            status_pill(ui, "Manual Mode", ACCENT);
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -315,12 +354,18 @@ pub fn focus_tab(
                                         .add_enabled(
                                             can_edit,
                                             egui::Button::new(
-                                                RichText::new("Resume Auto-Detect").strong(),
+                                                RichText::new("Turn Auto Mode On")
+                                                    .strong()
+                                                    .color(crate::theme::text_color(ui, GOOD)),
                                             ),
+                                        )
+                                        .on_hover_text(
+                                            "Switch back to automatic workload detection immediately instead of waiting for the 1-hour timer.",
                                         )
                                         .clicked()
                                 {
                                     cfg.auto_detect = true;
+                                    cfg.manual_until_unix = None;
                                     cfg_changed = true;
                                 }
                             } else if ui
@@ -334,6 +379,7 @@ pub fn focus_tab(
                             {
                                 cfg.enabled = true;
                                 cfg.auto_detect = true;
+                                cfg.manual_until_unix = None;
                                 cfg_changed = true;
                             }
                         });
@@ -352,7 +398,12 @@ pub fn focus_tab(
                     if cfg.enabled {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(app) = &trigger_app {
-                                status_pill(ui, &format!("Active window: {app}"), hero_col);
+                                let label = if active_mode == FocusMode::Game {
+                                    format!("Running game: {app}")
+                                } else {
+                                    format!("Active window: {app}")
+                                };
+                                status_pill(ui, &label, hero_col);
                             }
                             if let Some(sf) = service_focus {
                                 if sf.foreground_boosted {
@@ -432,7 +483,7 @@ pub fn focus_tab(
                     .inner_margin(egui::Margin::same(14))
                     .show(col_ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.set_min_height(148.0);
+                        ui.set_min_height(132.0);
                         ui.horizontal(|ui| {
                             paint_mode_icon(ui, mode, mcol, 38.0);
                             ui.add_space(6.0);
@@ -449,7 +500,7 @@ pub fn focus_tab(
                                             }),
                                     );
                                     if is_pinned {
-                                        status_pill(ui, "Pinned", mcol);
+                                        status_pill(ui, "Manual (1h)", mcol);
                                     } else if is_active {
                                         status_pill(ui, "Active", GOOD);
                                     }
@@ -463,27 +514,51 @@ pub fn focus_tab(
                             )
                             .wrap(),
                         );
-                        ui.add_space(8.0);
-                        let btn_text = if is_pinned {
-                            "Pinned (Click for Auto)"
-                        } else {
-                            "Use this mode"
-                        };
-                        if ui
-                            .add_enabled(can_edit, egui::Button::new(btn_text).small())
-                            .clicked()
-                        {
-                            cfg.enabled = true;
-                            if is_pinned {
-                                cfg.auto_detect = true;
-                            } else {
-                                cfg.auto_detect = false;
-                                cfg.manual_mode = mode;
-                            }
-                            cfg_changed = true;
-                        }
                     });
-                crate::theme::paint_specular_top_edge(col_ui, frame.response.rect, 10.0);
+                let card_rect = frame.response.rect;
+                let card_id = col_ui.scope_id().with(("focus_mode_card", mode as u8));
+                let card_resp = col_ui.interact(
+                    card_rect,
+                    card_id,
+                    if can_edit {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
+                );
+                let a11y_label = format!("Switch to {} mode", mode.label());
+                card_resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        can_edit,
+                        is_pinned || is_active,
+                        &a11y_label,
+                    )
+                });
+                if can_edit && card_resp.hovered() {
+                    col_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    col_ui.painter().rect_stroke(
+                        card_rect,
+                        10.0,
+                        Stroke::new(1.8, mcol.gamma_multiply(0.90)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                crate::theme::paint_specular_top_edge(col_ui, card_rect, 10.0);
+                if can_edit
+                    && card_resp
+                        .on_hover_text(format!(
+                            "Click to switch to {} Focus (automatically returns to Auto mode after 1 hour)",
+                            mode.label()
+                        ))
+                        .clicked()
+                {
+                    cfg.enabled = true;
+                    cfg.auto_detect = false;
+                    cfg.manual_mode = mode;
+                    cfg.manual_until_unix = Some(now_unix + MANUAL_OVERRIDE_SECS);
+                    cfg_changed = true;
+                }
             }
         });
         ui.add_space(8.0);
@@ -522,14 +597,21 @@ pub fn focus_tab(
                     &mut cfg.enabled,
                 );
                 ui.add_enabled_ui(cfg.enabled, |ui| {
-                    cfg_changed |= crate::theme::ios_toggle_row(
+                    if crate::theme::ios_toggle_row(
                         ui,
                         "Automatic Workload Detection",
-                        "Automatically switches between Game, Productivity, Media, and General based on your active window.",
+                        "Automatically switches between Game, Productivity, Media, and General (and keeps Game Focus on while any game is open).",
                         GOOD,
                         None,
                         &mut cfg.auto_detect,
-                    );
+                    ) {
+                        cfg.manual_until_unix = if cfg.auto_detect {
+                            None
+                        } else {
+                            Some(now_unix + MANUAL_OVERRIDE_SECS)
+                        };
+                        cfg_changed = true;
+                    }
                     cfg_changed |= crate::theme::ios_toggle_row(
                         ui,
                         "Prioritize Foreground Window",

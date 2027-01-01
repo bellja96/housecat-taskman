@@ -19,6 +19,9 @@ use crate::{Action, Decision, Key, PriorityLevel, Source, glob_match};
 /// SDDL for `focus.json`: SYSTEM and Administrators full control; interactive users read.
 pub const FOCUS_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)";
 
+/// Duration (1 hour) after which a manually selected Focus Mode automatically returns to Auto mode.
+pub const MANUAL_OVERRIDE_SECS: u64 = 3600;
+
 /// TaskCat's own executables — never calmed or treated as games.
 const OWN_IMAGES: [&str; 4] = [
     "housecat-taskman.exe",
@@ -393,7 +396,9 @@ impl FocusMode {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Self::Game => "Maximum frame stability for full-screen & borderless games",
+            Self::Game => {
+                "Stays active while your game is open — fullscreen, borderless, or windowed"
+            }
             Self::Productivity => "Responsive workspace for Office, coding, and creative apps",
             Self::Media => "Uninterrupted playback for full-screen video and streaming",
             Self::General => "Balanced everyday browsing and desktop responsiveness",
@@ -403,7 +408,7 @@ impl FocusMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::Game => {
-                "Boosts your active game, calms background CPU hogs (while sparing Medal.TV, OBS, Discord & screen recorders), engages High Performance power, and pauses indexing & telemetry."
+                "Detects fullscreen, borderless & windowed games, keeps Game Focus active while you Alt+Tab to Discord, spares OBS & Medal.TV, and pauses background bloat."
             }
             Self::Productivity => {
                 "Prioritizes Word, Excel, PowerPoint, IDEs, and creative tools while keeping Windows Search & printing ready and pausing background telemetry."
@@ -462,6 +467,9 @@ pub struct FocusPolicyConfig {
     pub auto_detect: bool,
     /// Pinned mode used whenever `auto_detect == false`.
     pub manual_mode: FocusMode,
+    /// Unix timestamp (seconds) when a manual mode selection automatically returns to `auto_detect = true` (1 hour).
+    #[serde(default)]
+    pub manual_until_unix: Option<u64>,
     /// Give `AboveNormal` scheduling priority to the active foreground window in focused modes.
     #[serde(default = "default_true")]
     pub boost_foreground: bool,
@@ -482,6 +490,7 @@ impl Default for FocusPolicyConfig {
             enabled: true,
             auto_detect: true,
             manual_mode: FocusMode::General,
+            manual_until_unix: None,
             boost_foreground: true,
             calm_background_apps: true,
             pause_nonessential_services: true,
@@ -501,6 +510,19 @@ impl FocusPolicyConfig {
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
     }
+}
+
+/// Returns `true` when `lower_name` (already lowercased) is a known non-game
+/// application (TaskCat, browser, media player, productivity app, game launcher
+/// shell, OS shell, or screen-recording / voice-comms tool).
+pub(crate) fn is_non_game_app(lower_name: &str, exe_path: Option<&str>) -> bool {
+    OWN_IMAGES.contains(&lower_name)
+        || PRODUCTIVITY_EXES.contains(&lower_name)
+        || MEDIA_PLAYER_EXES.contains(&lower_name)
+        || BROWSER_EXES.contains(&lower_name)
+        || GAME_LAUNCHER_EXES.contains(&lower_name)
+        || SHELL_OR_UTILITY_EXES.contains(&lower_name)
+        || is_screen_capture_or_comms(lower_name, exe_path)
 }
 
 /// Classifies the foreground application into one of the 4 Focus Modes.
@@ -537,7 +559,11 @@ pub fn classify_foreground(exe_name: &str, exe_path: Option<&str>, fullscreen: b
         return FocusMode::General;
     }
 
-    // 5. Installed inside a known game library folder (SteamApps, Epic Games, XboxGames, etc.)
+    // 5. Discord Rich Presence detectable games catalog & game library directories (windowed, borderless, or fullscreen)
+    if crate::detectable_games::is_detectable_game(&name, exe_path) {
+        return FocusMode::Game;
+    }
+
     if let Some(p) = exe_path {
         let lower_path = p.to_ascii_lowercase();
         if GAME_LIBRARY_PATH_MARKERS
@@ -573,6 +599,10 @@ pub struct FocusTickInput<'a> {
     /// Optional precomputed `(pid, create_time)` set of screen-recording,
     /// streaming, and screenshare processes (resolved with full image paths).
     pub capture_exempt_keys: Option<&'a HashSet<Key>>,
+    /// Optional `(pid, create_time) -> exe_path` map for running user-session
+    /// processes so windowed games in library/subpath folders stay detected
+    /// even while in the background.
+    pub process_paths: Option<&'a HashMap<Key, String>>,
 }
 
 /// Consecutive 1 Hz ticks required before entering a new auto-detected focus mode.
@@ -590,6 +620,11 @@ pub struct FocusEngine {
     pending_candidate: Option<(FocusMode, u8)>,
     boosted_foreground: Option<(Key, ProcessRef)>,
     calmed_background: HashMap<Key, ProcessRef>,
+    /// Games latched when they entered Game Focus (including custom fullscreen 3D games)
+    /// so Game Focus stays active for the entire lifetime of the game process.
+    latched_games: HashMap<Key, String>,
+    /// All currently open game processes + their child processes (never calmed or throttled).
+    running_game_keys: HashSet<Key>,
 }
 
 impl FocusEngine {
@@ -607,6 +642,8 @@ impl FocusEngine {
             pending_candidate: None,
             boosted_foreground: None,
             calmed_background: HashMap::new(),
+            latched_games: HashMap::new(),
+            running_game_keys: HashSet::new(),
         }
     }
 
@@ -614,11 +651,42 @@ impl FocusEngine {
         &self.cfg
     }
 
-    pub fn set_config(&mut self, cfg: FocusPolicyConfig) {
+    pub fn set_config(&mut self, mut cfg: FocusPolicyConfig) {
+        if cfg.auto_detect {
+            cfg.manual_until_unix = None;
+        }
         if !cfg.enabled || !cfg.auto_detect {
             self.pending_candidate = None;
         }
         self.cfg = cfg;
+    }
+
+    /// Checks whether a manual Focus Mode override has reached its 1-hour expiry
+    /// (`manual_until_unix <= now_unix`), automatically returning to `auto_detect = true`.
+    /// Returns `true` when `self.cfg` changed and should be persisted to disk.
+    pub fn check_manual_expiry(&mut self, now_unix: u64) -> bool {
+        if !self.cfg.enabled || self.cfg.auto_detect {
+            return false;
+        }
+        match self.cfg.manual_until_unix {
+            Some(until) if now_unix >= until => {
+                self.cfg.auto_detect = true;
+                self.cfg.manual_until_unix = None;
+                self.pending_candidate = None;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.cfg.manual_until_unix = Some(now_unix.saturating_add(MANUAL_OVERRIDE_SECS));
+                true
+            }
+        }
+    }
+
+    /// Running game `(pid, create_time)` keys (including child processes) so
+    /// callers like `Governor` also protect open games when `Alt+Tab`bed.
+    pub fn running_game_keys(&self) -> &HashSet<Key> {
+        &self.running_game_keys
     }
 
     pub fn active_mode(&self) -> FocusMode {
@@ -669,12 +737,6 @@ impl FocusEngine {
         input: FocusTickInput<'_>,
         procs: &[ProcessInfo],
     ) -> (Vec<Decision>, Option<FocusChange>) {
-        let raw_detected = match input.foreground_name {
-            Some(name) => classify_foreground(name, input.foreground_path, input.fullscreen),
-            None => FocusMode::General,
-        };
-        self.detected_mode = raw_detected;
-
         let live: HashSet<Key> = procs.iter().map(|p| (p.pid, p.create_time)).collect();
         if let Some((k, _)) = &self.boosted_foreground
             && !live.contains(k)
@@ -682,6 +744,90 @@ impl FocusEngine {
             self.boosted_foreground = None;
         }
         self.calmed_background.retain(|k, _| live.contains(k));
+        self.latched_games.retain(|k, _| live.contains(k));
+
+        // Discover every currently open game process in the interactive user session
+        // (windowed, borderless, or fullscreen via Discord's detectable games catalog,
+        // game library paths, or previously latched fullscreen games).
+        let mut game_roots: HashMap<u32, i64> = HashMap::new();
+        let mut open_games: Vec<&ProcessInfo> = Vec::new();
+        for p in procs {
+            if p.session_id == 0 || p.pid <= 4 || protection_reason(p.pid, &p.name).is_some() {
+                continue;
+            }
+            let key = (p.pid, p.create_time);
+            let path = input
+                .process_paths
+                .and_then(|m| m.get(&key).map(String::as_str))
+                .or_else(|| {
+                    (input.foreground_pid == Some(p.pid))
+                        .then_some(input.foreground_path)
+                        .flatten()
+                });
+            if self.latched_games.contains_key(&key)
+                || crate::detectable_games::is_detectable_game(&p.name, path)
+            {
+                game_roots.insert(p.pid, p.create_time);
+                open_games.push(p);
+            }
+        }
+
+        // Rebuild `running_game_keys` including child helper/renderer processes of open games.
+        self.running_game_keys.clear();
+        for (&pid, &ct) in &game_roots {
+            self.running_game_keys.insert((pid, ct));
+        }
+        if !game_roots.is_empty() {
+            let mut tree_pids = game_roots;
+            for _ in 0..3 {
+                let mut added = false;
+                for p in procs {
+                    let key = (p.pid, p.create_time);
+                    if self.running_game_keys.contains(&key) || p.parent_pid <= 4 {
+                        continue;
+                    }
+                    if let Some(&parent_ct) = tree_pids.get(&p.parent_pid)
+                        && parent_ct <= p.create_time
+                    {
+                        tree_pids.insert(p.pid, p.create_time);
+                        self.running_game_keys.insert(key);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+
+        // Pick the primary open game (prefer foreground game if focused, else busiest running game).
+        let primary_open_game: Option<&ProcessInfo> = if !open_games.is_empty() {
+            input
+                .foreground_pid
+                .and_then(|fg_pid| open_games.iter().copied().find(|p| p.pid == fg_pid))
+                .or_else(|| {
+                    open_games
+                        .iter()
+                        .copied()
+                        .max_by(|a, b| a.cpu_percent.total_cmp(&b.cpu_percent))
+                })
+        } else {
+            None
+        };
+
+        let fg_classified = match input.foreground_name {
+            Some(name) => classify_foreground(name, input.foreground_path, input.fullscreen),
+            None => FocusMode::General,
+        };
+
+        // Game Focus stays detected the ENTIRE time any game process remains open,
+        // even when the user switches to Discord, a browser, or another app!
+        let raw_detected = if primary_open_game.is_some() {
+            FocusMode::Game
+        } else {
+            fg_classified
+        };
+        self.detected_mode = raw_detected;
 
         // When Focus Modes are disabled by the user, roll back any active boost/calming immediately.
         if !self.cfg.enabled {
@@ -721,6 +867,8 @@ impl FocusEngine {
             self.active_mode
         } else {
             let needed = if raw_detected == FocusMode::General {
+                // If we were in Game Focus and the last open game just exited, return cleanly after hysteresis;
+                // while any game is still open, `raw_detected` stays `FocusMode::Game` above!
                 EXIT_TO_GENERAL_TICKS
             } else {
                 ENTER_HYSTERESIS_TICKS
@@ -738,8 +886,33 @@ impl FocusEngine {
             }
         };
 
+        // Latch any newly confirmed foreground game (including custom fullscreen 3D games not in the static catalog)
+        // so Game Focus remains active when the user Alt+Tabs to Discord or a browser while the game stays open!
+        if next_mode == FocusMode::Game
+            && fg_classified == FocusMode::Game
+            && let Some(fg_pid) = input.foreground_pid
+            && let Some(fg_p) = procs.iter().find(|p| p.pid == fg_pid && p.session_id != 0)
+        {
+            let key = (fg_p.pid, fg_p.create_time);
+            self.latched_games
+                .entry(key)
+                .or_insert_with(|| fg_p.name.clone());
+            self.running_game_keys.insert(key);
+        }
+
+        let effective_open_game: Option<&ProcessInfo> = primary_open_game.or_else(|| {
+            procs
+                .iter()
+                .filter(|p| self.latched_games.contains_key(&(p.pid, p.create_time)))
+                .max_by(|a, b| a.cpu_percent.total_cmp(&b.cpu_percent))
+        });
+
         self.active_mode = next_mode;
-        if next_mode == FocusMode::General {
+        if next_mode == FocusMode::Game
+            && let Some(g) = effective_open_game
+        {
+            self.trigger_app = Some(g.name.clone());
+        } else if next_mode == FocusMode::General {
             self.trigger_app = input.foreground_name.map(str::to_owned);
         } else if (!self.cfg.auto_detect || raw_detected == next_mode || self.trigger_app.is_none())
             && let Some(name) = input.foreground_name
@@ -766,21 +939,31 @@ impl FocusEngine {
 
         let mut decisions = Vec::new();
 
-        // 1. Foreground process priority boost (`AboveNormal` in Game / Productivity / Media).
-        let fg_proc = input
-            .foreground_pid
-            .and_then(|pid| procs.iter().find(|p| p.pid == pid))
-            .filter(|p| {
-                p.session_id != 0
-                    && protection_reason(p.pid, &p.name).is_none()
-                    && !OWN_IMAGES.iter().any(|o| o.eq_ignore_ascii_case(&p.name))
-                    && !SHELL_OR_UTILITY_EXES
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(&p.name))
-            });
+        // 1. Priority boost (`AboveNormal`):
+        //    In Game Focus, keep the open game process boosted even while Alt+Tabbed to Discord!
+        //    In Productivity / Media Focus, boost the active foreground window.
+        let target_boost_proc = if self.active_mode == FocusMode::Game {
+            effective_open_game.or_else(|| {
+                input
+                    .foreground_pid
+                    .and_then(|pid| procs.iter().find(|p| p.pid == pid))
+            })
+        } else {
+            input
+                .foreground_pid
+                .and_then(|pid| procs.iter().find(|p| p.pid == pid))
+        }
+        .filter(|p| {
+            p.session_id != 0
+                && protection_reason(p.pid, &p.name).is_none()
+                && !OWN_IMAGES.iter().any(|o| o.eq_ignore_ascii_case(&p.name))
+                && !SHELL_OR_UTILITY_EXES
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&p.name))
+        });
 
         let want_boost = self.cfg.boost_foreground && self.active_mode != FocusMode::General;
-        let desired_fg = fg_proc
+        let desired_fg = target_boost_proc
             .filter(|_| want_boost)
             .map(|p| ((p.pid, p.create_time), ProcessRef::from(p)));
 
@@ -849,11 +1032,15 @@ impl FocusEngine {
             }
         };
 
-        // Release any process that joined the foreground tree or is a protected screen-recorder / comms app.
+        // Release any process that joined the foreground tree, is an open game, or is a protected screen-recorder / comms app.
         let joined: Vec<Key> = self
             .calmed_background
             .keys()
-            .filter(|k| input.foreground_keys.contains(k) || capture_exempt.contains(k))
+            .filter(|k| {
+                input.foreground_keys.contains(k)
+                    || self.running_game_keys.contains(k)
+                    || capture_exempt.contains(k)
+            })
             .copied()
             .collect();
         for k in joined {
@@ -861,7 +1048,7 @@ impl FocusEngine {
                 decisions.push(Decision::Restore {
                     source: Source::FocusMode,
                     target,
-                    reason: "exempt foreground or screen-recording app".into(),
+                    reason: "exempt foreground, running game, or screen-recording app".into(),
                 });
             }
         }
@@ -869,12 +1056,14 @@ impl FocusEngine {
         let fg_session = input
             .foreground_pid
             .and_then(|pid| procs.iter().find(|p| p.pid == pid))
+            .or(effective_open_game)
             .map(|p| p.session_id)
             .filter(|&s| s != 0);
 
         for p in procs {
             let key = (p.pid, p.create_time);
             if input.foreground_keys.contains(&key)
+                || self.running_game_keys.contains(&key)
                 || capture_exempt.contains(&key)
                 || fg_session.is_some_and(|s| p.session_id != s)
                 || p.session_id == 0
@@ -998,6 +1187,7 @@ mod tests {
                 foreground_keys: &fg_keys,
                 fullscreen: true,
                 capture_exempt_keys: None,
+                process_paths: None,
             },
             &procs,
         );
@@ -1013,6 +1203,7 @@ mod tests {
                 foreground_keys: &fg_keys,
                 fullscreen: true,
                 capture_exempt_keys: None,
+                process_paths: None,
             },
             &procs,
         );
@@ -1054,6 +1245,7 @@ mod tests {
                 foreground_keys: &fg_keys,
                 fullscreen: false,
                 capture_exempt_keys: None,
+                process_paths: None,
             },
             &procs,
         );
@@ -1133,6 +1325,7 @@ mod tests {
                     foreground_keys: &fg_keys,
                     fullscreen: true,
                     capture_exempt_keys: Some(&exempt),
+                    process_paths: None,
                 },
                 &procs,
             );
@@ -1155,6 +1348,7 @@ mod tests {
                 foreground_keys: &fg_keys,
                 fullscreen: true,
                 capture_exempt_keys: Some(&exempt),
+                process_paths: None,
             },
             &procs,
         );
@@ -1166,5 +1360,95 @@ mod tests {
         assert!(engine.desired_paused_services().is_empty());
         assert!(d_off.iter().any(|d| matches!(d, Decision::Restore { target, .. } if target.pid == 10)));
         assert!(d_off.iter().any(|d| matches!(d, Decision::Restore { target, .. } if target.pid == 20)));
+    }
+
+    #[test]
+    fn windowed_game_stays_in_game_focus_while_alt_tabbed_to_discord_and_manual_override_expires_after_1h() {
+        // Windowed game (cs2.exe, fullscreen = false) running alongside Discord and a background updater.
+        let procs_while_open = [
+            proc(10, "cs2.exe", 48.0),
+            proc(20, "Discord.exe", 4.5),
+            proc(30, "WINWORD.EXE", 2.0),
+            proc(40, "background-updater.exe", 11.0),
+        ];
+        let mut engine = FocusEngine::new(FocusPolicyConfig::default());
+
+        // Even if the user is already looking at Discord (`fullscreen: false`) when a windowed game opens,
+        // Discord's detectable games catalog recognizes `cs2.exe` in `procs` and enters Game Focus!
+        let discord_fg: HashSet<Key> = [(20, 20)].into_iter().collect();
+        for _ in 0..2 {
+            let _ = engine.tick(
+                FocusTickInput {
+                    foreground_pid: Some(20),
+                    foreground_name: Some("Discord.exe"),
+                    foreground_path: None,
+                    foreground_keys: &discord_fg,
+                    fullscreen: false,
+                    capture_exempt_keys: None,
+                    process_paths: None,
+                },
+                &procs_while_open,
+            );
+        }
+        assert_eq!(engine.active_mode(), FocusMode::Game);
+        assert_eq!(engine.trigger_app(), Some("cs2.exe"));
+        assert!(engine.is_foreground_boosted(), "open game keeps AboveNormal boost");
+        assert!(engine.running_game_keys().contains(&(10, 10)));
+
+        // Switching to Word or Chrome for 10+ ticks while cs2.exe is still open NEVER drops out of Game Focus
+        // and NEVER calms cs2.exe!
+        let word_fg: HashSet<Key> = [(30, 30)].into_iter().collect();
+        for _ in 0..10 {
+            let _ = engine.tick(
+                FocusTickInput {
+                    foreground_pid: Some(30),
+                    foreground_name: Some("WINWORD.EXE"),
+                    foreground_path: None,
+                    foreground_keys: &word_fg,
+                    fullscreen: false,
+                    capture_exempt_keys: None,
+                    process_paths: None,
+                },
+                &procs_while_open,
+            );
+            assert_eq!(engine.active_mode(), FocusMode::Game);
+            assert!(!engine.calmed_background.contains_key(&(10, 10)));
+        }
+
+        // Once cs2.exe closes, FocusEngine transitions cleanly out of Game Focus to Word's Productivity mode!
+        let procs_after_close = [
+            proc(20, "Discord.exe", 4.5),
+            proc(30, "WINWORD.EXE", 2.0),
+            proc(40, "background-updater.exe", 11.0),
+        ];
+        for _ in 0..2 {
+            let _ = engine.tick(
+                FocusTickInput {
+                    foreground_pid: Some(30),
+                    foreground_name: Some("WINWORD.EXE"),
+                    foreground_path: None,
+                    foreground_keys: &word_fg,
+                    fullscreen: false,
+                    capture_exempt_keys: None,
+                    process_paths: None,
+                },
+                &procs_after_close,
+            );
+        }
+        assert_eq!(engine.active_mode(), FocusMode::Productivity);
+
+        // 1-hour manual mode auto-return test:
+        engine.set_config(FocusPolicyConfig {
+            enabled: true,
+            auto_detect: false,
+            manual_mode: FocusMode::Media,
+            manual_until_unix: Some(10_000 + MANUAL_OVERRIDE_SECS),
+            ..FocusPolicyConfig::default()
+        });
+        assert!(!engine.check_manual_expiry(10_000 + 3599));
+        assert!(!engine.config().auto_detect);
+        assert!(engine.check_manual_expiry(10_000 + 3600));
+        assert!(engine.config().auto_detect);
+        assert_eq!(engine.config().manual_until_unix, None);
     }
 }

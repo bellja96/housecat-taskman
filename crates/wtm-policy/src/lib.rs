@@ -12,6 +12,7 @@ mod app_power;
 mod bench;
 mod config;
 mod cooling;
+mod detectable_games;
 mod focus;
 mod game;
 mod glob;
@@ -35,10 +36,11 @@ pub use app_power::{
 };
 pub use config::{Config, ConfigError, DEFAULT_CONFIG_TOML, GovernorConfig, set_config_value};
 pub use cooling::{CoolingMode, CoolingProfile, CurvePoint, smooth_duty};
+pub use detectable_games::{detectable_game_exe_count, is_detectable_game};
 pub use focus::{
     FOCUS_SDDL, FocusChange, FocusEngine, FocusMode, FocusPolicyConfig, FocusTickInput,
-    classify_foreground, collect_capture_and_comms_keys, collect_capture_and_comms_keys_by_name,
-    is_screen_capture_or_comms,
+    MANUAL_OVERRIDE_SECS, classify_foreground, collect_capture_and_comms_keys,
+    collect_capture_and_comms_keys_by_name, is_screen_capture_or_comms,
 };
 pub use game::{GameChange, GameMode, GameModeConfig};
 pub use glob::glob_match;

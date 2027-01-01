@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bellja96/housecat-taskman/releases/latest"><strong>Download Latest Release (v4.0.0)</strong></a>
+  <a href="https://github.com/bellja96/housecat-taskman/releases/latest"><strong>Download Latest Release (v4.0.1)</strong></a>
 </p>
 
 **TaskCat** is a fast, native Windows 10 & Windows 11 task manager, automated workload performance optimizer, hardware & thermal monitor, and 24/7 real-time Security Center written in Rust. Everything ships in one clean Windows MSI installer — including the signed **PawnIO** hardware sensor driver, the bundled **Housecat Security Engine**, dual tamper-protected background services, and a branded auto-updater.
@@ -21,7 +21,7 @@
 
 TaskCat supports 64-bit **Windows 10 (1809+)** and **Windows 11**.
 
-1. Download **`HousecatTaskMan-4.0.0-x64.msi`** (or the portable ZIP) from the [latest GitHub Release](https://github.com/bellja96/housecat-taskman/releases/latest).
+1. Download **`HousecatTaskMan-4.0.1-x64.msi`** (or the portable ZIP) from the [latest GitHub Release](https://github.com/bellja96/housecat-taskman/releases/latest).
 2. Run the MSI installer — it installs TaskCat to `C:\Program Files\Housecat TaskMan`, stages the signed **PawnIO** sensor driver and **Housecat Security Engine**, and starts the elevated `HousecatTaskMan` and `HousecatWatchdog` background services.
 3. **Verified Seamless Auto-Updates**: TaskCat checks for new releases automatically and hands off upgrades to **`hck-updater.exe`**, which verifies the package SHA-256 and publisher signature, upgrades silently, confirms both background services have respawned, and relaunches TaskCat automatically with all your settings preserved.
 
@@ -42,8 +42,9 @@ TaskCat `v4.0` organizes everything into a responsive **Obsidian Command Deck** 
 
 ### ⚡ Performance & Automated Focus Modes
 - **Default-On Automated Workload Profiles (`Performance → Focus Modes`)**:
-  - Automatically detects what you are doing and switches smoothly between **`Game`** (full-screen/borderless games and Steam, Epic, Xbox, Riot, GOG, Ubisoft, or EA game libraries), **`Productivity`** (Word, Excel, PowerPoint, Outlook, VS Code, Visual Studio, JetBrains IDEs, Adobe & creative tools), **`Media`** (full-screen video in browsers or dedicated players like VLC, mpv, Plex, Kodi), and **`General`** (everyday browsing and desktop use).
-  - Enabled out of the box with anti-flap hysteresis, one-click manual mode pinning, and a one-click **Disable Auto-Profiles** master switch whenever you want stock Windows behavior.
+  - Automatically detects what you are doing and switches smoothly between **`Game`** (fullscreen, borderless, and **windowed** games backed by Discord's Rich Presence detectable games master catalog plus Steam, Epic, Xbox, Riot, GOG, Ubisoft, Battle.net, and EA libraries), **`Productivity`** (Word, Excel, PowerPoint, Outlook, VS Code, Visual Studio, JetBrains IDEs, Adobe & creative tools), **`Media`** (full-screen video in browsers or dedicated players like VLC, mpv, Plex, Kodi), and **`General`** (everyday browsing and desktop use).
+  - **Persistent Game Focus**: Game Focus stays active for the **entire time your game remains open** — even when you `Alt+Tab` to Discord, a browser, or another app to check messages — keeping your open game boosted and never throttled until you close it.
+  - **Clickable Mode Cards & 1-Hour Auto-Return**: Click any Focus Mode card directly to switch to that mode for 1 hour (automatically returning to **Auto Mode** after 1 hour, or immediately via the **Turn Auto Mode On** button right next to **Disable Auto-Profiles**).
 - **Active Window Boost, Background Calming & Crash-Safe Service Pausing**:
   - Boosts your active foreground application (`AboveNormal`), lowers noisy background CPU hogs (`BelowNormal` + `EcoQoS` Efficiency Mode), engages **High Performance** power during gaming, and keeps your screen awake during full-screen video and presentations.
   - Safely pauses an allowlist of non-essential background Windows services (`WSearch`, `SysMain`, `DiagTrack`, `MapsBroker`, `fhsvc`, `WerSvc`) while keeping search/printing available in `Productivity`, backed by a crash-safe lease journal (`focus-services-lease.json`) that restores paused services automatically on mode exit, service stop, or reboot.
@@ -117,7 +118,7 @@ hck config show
 | `wtm-sys` | Library | Safe Win32 & NT kernel wrappers (ETW, `ReadDirectoryChangesW`, SCM, Job Objects, CPU Sets, Power, WinVerifyTrust, CNG AES-256-GCM, DPAPI, Named Pipes) — the workspace's only `unsafe` crate |
 | `wtm-core` | Library | Process/system sampling, PawnIO & `Wtm.Hardware` bridge, Anti-Virus & pattern compiler, Data Defence engine, AES-256-GCM Quarantine Vault, Threat Heuristics, Firewall/DNS monitor, Windows tweaks, and verified updater helpers |
 | `wtm-policy` | Library | Automated Performance Focus Modes (`Game`, `Productivity`, `Media`, `General`), screen-recorder protection, background CPU protection, Discord config validation, cooling curves, and historical usage analysis |
-| `wtm-ipc` | Library | Versioned named-pipe protocol (`\\.\pipe\HousecatTaskMan`, `Protocol v25`) and client |
+| `wtm-ipc` | Library | Versioned named-pipe protocol (`\\.\pipe\HousecatTaskMan`, `Protocol v26`) and client |
 | `wtm-service` | `hck-service.exe` | Elevated 24/7 `LocalSystem` performance, hardware, Data Defence, real-time Anti-Virus, Discord alert notifier, and `HousecatWatchdog` service |
 | `wtm-gui` | `housecat-taskman.exe` | Native `eframe`/`egui` Obsidian Command Deck desktop interface and system tray monitor |
 | `wtm-updater` | `hck-updater.exe` | Branded borderless SHA-256-verified elevated MSI auto-updater with post-install service & app respawn verification |
@@ -135,7 +136,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
 Produces:
-- `dist\HousecatTaskMan-4.0.0-x64.msi` (+ `.sha256`)
+- `dist\HousecatTaskMan-4.0.1-x64.msi` (+ `.sha256`)
 - `dist\housecat-taskman-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
 
 ---

@@ -3125,7 +3125,7 @@
                 performance(ui, &d);
             });
         h.run_steps(2);
-        assert!(h.query_by_label("Auto-Detect On").is_some());
+        assert!(h.query_by_label("Auto Mode").is_some());
         assert!(h.query_by_label_contains("(0%)").is_some());
     }
 
@@ -8960,9 +8960,9 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.0");
-        assert!(h.query_by_label("Version 4.0.0").is_some());
-        assert!(h.query_by_label("What's new in 4.0.0").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.1");
+        assert!(h.query_by_label("Version 4.0.1").is_some());
+        assert!(h.query_by_label("What's new in 4.0.1").is_some());
         assert!(h.query_by_label("24/7 Data Defence & Security").is_some());
         assert!(h.query_by_label("Encrypted Quarantine & Self-Defense").is_some());
         assert!(h.state().state.security_center.is_service_managed());
@@ -9241,14 +9241,15 @@ o-such-folder",
         assert!(h.query_by_label("General").is_some());
         assert!(h.query_by_label_contains("Governor").is_none());
 
-        // Auto-profiles are enabled by default and protect screen recorders.
-        assert!(h.query_by_label("Auto-Detect On").is_some());
+        // Auto-profiles are enabled by default, protect screen recorders, and cards have no inner "Use this mode" buttons.
+        assert!(h.query_by_label("Auto Mode").is_some());
         assert!(h.query_by_label("Screen Recorders Protected").is_some());
         assert!(h.query_by_label("Disable Auto-Profiles").is_some());
+        assert!(h.query_by_label("Use this mode").is_none());
 
-        // Pinning Game mode sends SetFocusConfig(enabled=true, auto_detect=false, manual_mode=Game).
+        // Clicking the entire Game card switches to Game Focus with a 1-hour auto-return timer.
         rx.try_iter().for_each(drop);
-        h.get_all_by_label("Use this mode").next().unwrap().click();
+        h.get_by_label("Switch to Game mode").click();
         h.run_steps(2);
         let sent: Vec<String> = rx.try_iter().map(describe_command).collect();
         assert!(
@@ -9256,7 +9257,21 @@ o-such-folder",
                 .any(|c| c == "focus enabled=true auto=false mode=Game"),
             "expected SetFocusConfig command, got {sent:?}"
         );
-        assert!(h.query_by_label("Resume Auto-Detect").is_some());
+        assert!(h.query_by_label_contains("Manual · Auto in").is_some());
+        assert!(h.query_by_label("Turn Auto Mode On").is_some());
+
+        // Clicking "Turn Auto Mode On" next to "Disable Auto-Profiles" immediately restores Auto mode.
+        rx.try_iter().for_each(drop);
+        h.get_by_label("Turn Auto Mode On").click();
+        h.run_steps(2);
+        let sent: Vec<String> = rx.try_iter().map(describe_command).collect();
+        assert!(
+            sent.iter()
+                .any(|c| c == "focus enabled=true auto=true mode=Game"),
+            "expected SetFocusConfig return-to-auto command, got {sent:?}"
+        );
+        assert!(h.query_by_label("Auto Mode").is_some());
+        assert!(h.query_by_label("Turn Auto Mode On").is_none());
 
         // User can disable Auto-Profiles completely in one click and re-enable them.
         rx.try_iter().for_each(drop);
@@ -9265,7 +9280,7 @@ o-such-folder",
         let sent: Vec<String> = rx.try_iter().map(describe_command).collect();
         assert!(
             sent.iter()
-                .any(|c| c == "focus enabled=false auto=false mode=Game"),
+                .any(|c| c == "focus enabled=false auto=true mode=Game"),
             "expected SetFocusConfig disable command, got {sent:?}"
         );
         assert!(h.query_by_label("Performance Auto-Profiles Disabled").is_some());
