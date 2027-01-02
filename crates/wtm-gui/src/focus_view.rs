@@ -4,7 +4,8 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Ui};
 use wtm_policy::{
-    FocusMode, FocusPolicyConfig, MANUAL_OVERRIDE_SECS, classify_foreground, is_detectable_game,
+    FocusMode, FocusPolicyConfig, MANUAL_OVERRIDE_SECS, classify_foreground,
+    collect_non_game_descendant_keys, is_detectable_game,
 };
 
 use crate::backend::{Data, Mode, UiCommand};
@@ -187,9 +188,14 @@ pub fn focus_tab(
     }
 
     let local_open_game = data.snapshot.as_ref().and_then(|snap| {
+        let non_game_children = collect_non_game_descendant_keys(&snap.processes);
         snap.processes
             .iter()
-            .filter(|p| p.session_id != 0 && p.pid > 4)
+            .filter(|p| {
+                p.session_id != 0
+                    && p.pid > 4
+                    && !non_game_children.contains(&(p.pid, p.create_time))
+            })
             .find(|p| {
                 let path = data
                     .image_paths
@@ -200,21 +206,28 @@ pub fn focus_tab(
             .map(|p| p.name.clone())
     });
 
-    let local_fg_name = data
-        .foreground_pid
-        .and_then(|pid| {
-            data.snapshot
-                .as_ref()?
-                .processes
-                .iter()
-                .find(|p| p.pid == pid)
-        })
-        .map(|p| p.name.clone());
+    let local_fg_proc = data.foreground_pid.and_then(|pid| {
+        data.snapshot
+            .as_ref()?
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+    });
+    let local_fg_name = local_fg_proc.map(|p| p.name.clone());
+    let local_fg_path = local_fg_proc.and_then(|p| {
+        data.image_paths
+            .get(&(p.pid, p.create_time))
+            .map(String::as_str)
+    });
 
     let detected_mode = service_focus
         .map(|f| f.detected_mode)
         .or_else(|| local_open_game.as_ref().map(|_| FocusMode::Game))
-        .or_else(|| local_fg_name.as_deref().map(|n| classify_foreground(n, None, false)))
+        .or_else(|| {
+            local_fg_name
+                .as_deref()
+                .map(|n| classify_foreground(n, local_fg_path, false))
+        })
         .unwrap_or(FocusMode::General);
 
     let active_mode = if !cfg.enabled {

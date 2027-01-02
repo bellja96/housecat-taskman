@@ -8964,9 +8964,9 @@ o-such-folder",
         h.state_mut().state.tab = Tab::About;
         h.set_size(egui::vec2(1400.0, 1400.0));
         h.run_steps(4);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.7");
-        assert!(h.query_by_label("Version 4.0.7").is_some());
-        assert!(h.query_by_label("What's new in 4.0.7").is_some());
+        assert_eq!(env!("CARGO_PKG_VERSION"), "4.0.8");
+        assert!(h.query_by_label("Version 4.0.8").is_some());
+        assert!(h.query_by_label("What's new in 4.0.8").is_some());
         assert!(
             h.query_all_by_label_contains("https://github.com/housecatkai/taskcat")
                 .next()

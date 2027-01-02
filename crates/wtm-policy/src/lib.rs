@@ -38,9 +38,10 @@ pub use config::{Config, ConfigError, DEFAULT_CONFIG_TOML, GovernorConfig, set_c
 pub use cooling::{CoolingMode, CoolingProfile, CurvePoint, smooth_duty};
 pub use detectable_games::{detectable_game_exe_count, is_detectable_game};
 pub use focus::{
-    FOCUS_SDDL, FocusChange, FocusEngine, FocusMode, FocusPolicyConfig, FocusTickInput,
+     FOCUS_SDDL, FocusChange, FocusEngine, FocusMode, FocusPolicyConfig, FocusTickInput,
     MANUAL_OVERRIDE_SECS, classify_foreground, collect_capture_and_comms_keys,
-    collect_capture_and_comms_keys_by_name, is_screen_capture_or_comms,
+    collect_capture_and_comms_keys_by_name, collect_non_game_descendant_keys,
+    is_non_game_install_path, is_screen_capture_or_comms,
 };
 pub use game::{GameChange, GameMode, GameModeConfig};
 pub use glob::glob_match;

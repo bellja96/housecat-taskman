@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [4.0.8] - 2027-01-02
+
+### Fixed
+
+- **Eliminated False Game Focus Triggers (`ShellHost.exe`, `ai.exe`, `sh.exe`, `rc.exe`)**:
+  - Added path-aware OS, Office, IDE, developer-SDK, and security install-tree exclusions (`C:\Windows\`, `\Microsoft Office\`, `\Microsoft Shared\`, `\Git\`, `\Windows Kits\`, `\Microsoft Visual Studio\`, `\Bitdefender\`, and inbox Windows Store OS packages) so system shell components and desktop tools never trigger or latch **Game Focus**.
+  - Required folder-subpath or game-library verification for short 1–2 letter executable stems (`ai.exe`, `sh.exe`, `rc.exe`, `mc.exe`, `ml.exe`, `dd.exe`) and generic utility names (`LMS.exe`, `downloader.exe`, `updatemanager.exe`, `host.exe`, `service.exe`) that collided with indie entries in Discord's Rich Presence game catalog — while keeping real games like *Alien: Isolation*, *SUPERHOT*, and *Radio Commander* detected via their game folders.
+  - Prevented Windows 11 borderless XAML shell overlays (`ShellHost.exe`, Quick Settings, Notification Center, Task View, system tray flyouts, and embedded `msedgewebview2.exe`) from being classified or permanently latched as full-screen games.
+- **Reliable Productivity Focus for Microsoft Word, Office & IDEs**:
+  - Added parent-process workload propagation so background helper processes spawned by Office apps, IDEs, or system services (such as Microsoft Word's `ai.exe` Copilot worker or VS Code / Visual Studio build tools) are recognized as part of that parent workload and never override **Productivity Focus** with **Game Focus**.
+- **Protected Core Windows Desktop UX & UAC from Background Calming**:
+  - Exempted core interactive Windows shell, text/IME input, Settings, and UAC elevation processes (`consent.exe`, `ShellHost.exe`, `TextInputHost.exe`, `SearchHost.exe`, `StartMenuExperienceHost.exe`, `ShellExperienceHost.exe`, `SystemSettings.exe`, `ApplicationFrameHost.exe`, `RuntimeBroker.exe`) from `BelowNormal` / `EcoQoS` background calming so desktop menus, keyboard input, and UAC prompts always stay instant.
+
 ## [4.0.7] - 2027-01-01
 
 ### Fixed

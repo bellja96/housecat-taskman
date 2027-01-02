@@ -262,7 +262,7 @@ const MEDIA_PLAYER_EXES: [&str; 16] = [
 ];
 
 /// Office, IDE, creative production, and work-call apps (`Productivity` focus).
-const PRODUCTIVITY_EXES: [&str; 50] = [
+const PRODUCTIVITY_EXES: &[&str] = &[
     // Office & documents
     "winword.exe",
     "excel.exe",
@@ -284,6 +284,7 @@ const PRODUCTIVITY_EXES: [&str; 50] = [
     "code.exe",
     "cursor.exe",
     "windsurf.exe",
+    "antigravity.exe",
     "devenv.exe",
     "rider64.exe",
     "idea64.exe",
@@ -351,25 +352,279 @@ const GAME_LIBRARY_PATH_MARKERS: [&str; 11] = [
     r"\minecraft\",
 ];
 
-/// Shell, terminal, and utility windows that should never trigger `Game` mode even if maximized/fullscreen.
-const SHELL_OR_UTILITY_EXES: [&str; 16] = [
+/// Shell, terminal, overlay, UAC, and utility windows that should never trigger
+/// `Game` mode even if borderless/fullscreen.
+const SHELL_OR_UTILITY_EXES: &[&str] = &[
     "explorer.exe",
+    "shellhost.exe",
     "searchhost.exe",
     "shellexperiencehost.exe",
     "startmenuexperiencehost.exe",
+    "textinputhost.exe",
     "lockapp.exe",
     "applicationframehost.exe",
     "systemsettings.exe",
+    "runtimebroker.exe",
+    "consent.exe",
+    "credentialuibroker.exe",
+    "useroobebroker.exe",
+    "dllhost.exe",
+    "backgroundtaskhost.exe",
+    "taskhostw.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+    "fontdrvhost.exe",
+    "dwm.exe",
+    "audiodg.exe",
+    "widgets.exe",
+    "widgetservice.exe",
+    "phoneexperiencehost.exe",
+    "crossdeviceresume.exe",
+    "mspcmanagerservice.exe",
+    "securityhealthsystray.exe",
+    "securityhealthhost.exe",
+    "smartscreen.exe",
+    "winlogon.exe",
+    "logonui.exe",
+    "snippingtool.exe",
+    "screenclippinghost.exe",
+    "pickerhost.exe",
+    "prevhost.exe",
+    "filecoauth.exe",
+    "gameinputsvc.exe",
+    "chsime.exe",
+    "searchindexer.exe",
+    "searchprotocolhost.exe",
+    "searchfilterhost.exe",
     "taskmgr.exe",
     "windowsterminal.exe",
+    "wt.exe",
+    "openconsole.exe",
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
     "conhost.exe",
+    "msiexec.exe",
+    "werfault.exe",
+    "wermgr.exe",
+    "svchost.exe",
+    "wmiprvse.exe",
+    "msedgewebview2.exe",
     "discord.exe",
     "telegram.exe",
     "spotify.exe",
 ];
+
+/// Core interactive Windows desktop shell, Start Menu, text/IME input, Settings,
+/// and UAC elevation processes that must NEVER be calmed (`BelowNormal` + `EcoQoS`)
+/// in the background while Focus Modes are active.
+const WINDOWS_CORE_UX_EXES: &[&str] = &[
+    "explorer.exe",
+    "shellhost.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+    "systemsettings.exe",
+    "runtimebroker.exe",
+    "consent.exe",
+    "credentialuibroker.exe",
+    "useroobebroker.exe",
+    "taskhostw.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+    "fontdrvhost.exe",
+    "dwm.exe",
+    "audiodg.exe",
+    "securityhealthsystray.exe",
+    "securityhealthhost.exe",
+    "smartscreen.exe",
+    "winlogon.exe",
+    "logonui.exe",
+    "snippingtool.exe",
+    "screenclippinghost.exe",
+    "pickerhost.exe",
+    "chsime.exe",
+    "taskmgr.exe",
+];
+
+/// Non-game parent processes whose spawned helper/worker children (such as
+/// Microsoft Word's `ai.exe` Copilot process or VS Code / Visual Studio build
+/// tools like `sh.exe`, `rc.exe`, `ml.exe`) belong to that non-game workload
+/// and must never be auto-detected as standalone background games unless the
+/// child binary actually lives inside a dedicated game library folder.
+///
+/// Note: `explorer.exe` and `GAME_LAUNCHER_EXES` (`steam.exe`, etc.) are
+/// intentionally excluded here because users launch real standalone games from
+/// Explorer and game launchers.
+const NON_GAME_PARENT_HOSTS: &[&str] = &[
+    "services.exe",
+    "svchost.exe",
+    "wmiprvse.exe",
+    "msiexec.exe",
+    "taskhostw.exe",
+    "dllhost.exe",
+    "runtimebroker.exe",
+    "backgroundtaskhost.exe",
+    "shellhost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "systemsettings.exe",
+    "searchindexer.exe",
+];
+
+/// Installation path substrings that belong to Windows OS components, inbox
+/// Windows Store system apps, Microsoft Office/Productivity suites, IDEs,
+/// developer toolchains/SDKs, or security/driver utilities — never games.
+const NON_GAME_INSTALL_PATH_MARKERS: &[&str] = &[
+    // Windows system & Microsoft shared components
+    "/system32/",
+    "/syswow64/",
+    "/systemapps/",
+    "/immersivecontrolpanel/",
+    "/winsxs/",
+    "/programdata/microsoft/",
+    "/program files/windows defender/",
+    "/program files (x86)/windows defender/",
+    "/program files/windows security/",
+    "/program files/windows nt/",
+    "/program files/windows mail/",
+    "/program files/windows photo viewer/",
+    "/program files/internet explorer/",
+    "/common files/microsoft shared/",
+    "/microsoft shared/",
+    // Inbox Windows Store OS & Microsoft utility packages (excludes Xbox game packages)
+    "/windowsapps/microsoft.windows",
+    "/windowsapps/microsoftwindows.",
+    "/windowsapps/microsoft.ui.",
+    "/windowsapps/microsoft.net.",
+    "/windowsapps/microsoft.vclibs",
+    "/windowsapps/microsoft.desktopappinstaller",
+    "/windowsapps/microsoft.commandpalette",
+    "/windowsapps/microsoft.powertoys",
+    "/windowsapps/microsoft.todos",
+    "/windowsapps/microsoft.office",
+    "/windowsapps/microsoft.outlook",
+    "/windowsapps/microsoft.onenote",
+    "/windowsapps/microsoft.teams",
+    "/windowsapps/microsoft.paint",
+    "/windowsapps/microsoft.screensketch",
+    "/windowsapps/microsoft.yourphone",
+    "/windowsapps/microsoft.bing",
+    "/windowsapps/microsoft.copilot",
+    "/windowsapps/microsoft.widgets",
+    "/windowsapps/microsoft.edge",
+    // Office, Productivity, Creative & IDE suites
+    "/microsoft office/",
+    "/office16/",
+    "/office15/",
+    "/libreoffice/",
+    "/openoffice/",
+    "/adobe/",
+    "/jetbrains/",
+    "/microsoft vs code/",
+    "/vscode/",
+    "/cursor/",
+    "/windsurf/",
+    "/antigravity/",
+    "/notepad++/",
+    "/sublime text/",
+    "/obsidian/",
+    "/notion/",
+    "/figma/",
+    // Developer toolchains, shells & SDKs
+    "/git/",
+    "/msys64/",
+    "/msys2/",
+    "/mingw",
+    "/cygwin",
+    "/windows kits/",
+    "/microsoft visual studio/",
+    "/microsoft sdks/",
+    "/dotnet/",
+    "/nodejs/",
+    "/.cargo/",
+    "/.rustup/",
+    "/.vscode/",
+    "/cmake/",
+    "/llvm/",
+    "/anaconda3/",
+    "/miniconda3/",
+    "/docker/",
+    // Security, VPN, Cloud Sync & Hardware Utility suites
+    "/housecat taskman/",
+    "/housecattaskman/",
+    "/bitdefender/",
+    "/malwarebytes/",
+    "/kaspersky/",
+    "/norton/",
+    "/mcafee/",
+    "/avast/",
+    "/avg/",
+    "/eset/",
+    "/crowdstrike/",
+    "/sentinelone/",
+    "/proton/",
+    "/mullvad/",
+    "/nordvpn/",
+    "/tailscale/",
+    "/wireguard/",
+    "/cloudflare/",
+    "/1password/",
+    "/bitwarden/",
+    "/syncthing/",
+    "/dropbox/",
+    "/onedrive/",
+    "/google/drive",
+    "/nvidia corporation/",
+    "/intel/driver",
+    "/intel/icls",
+    "/realtek/",
+    "/elgato/",
+    "/lghub/",
+    "/logitech/",
+    "/razer/synapse",
+    "/corsair/",
+];
+
+/// Returns `true` when `exe_path` points inside Windows OS directories
+/// (`C:\Windows\...`), Microsoft Office / Shared folders, IDEs, developer
+/// toolchains (`\Git\`, `\Windows Kits\`, `\Microsoft Visual Studio\`), or
+/// security/system utility suites (while always allowing dedicated game
+/// library folders like `\steamapps\common\` or `\XboxGames\`).
+pub fn is_non_game_install_path(exe_path: Option<&str>) -> bool {
+    let Some(raw) = exe_path else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = trimmed.to_ascii_lowercase().replace('\\', "/");
+
+    // Dedicated game library folders always take precedence so a game installed
+    // inside Steam, Epic, XboxGames, GOG, Riot, etc. is never excluded.
+    if crate::detectable_games::GAME_LIBRARY_PATH_MARKERS
+        .iter()
+        .any(|m| norm.contains(m))
+    {
+        return false;
+    }
+
+    // Any `<drive>:/windows/...` or `\Device\...\Windows\...` OS binary (e.g. `C:\Windows\System32\shellhost.exe`).
+    let is_windows_os_dir = norm.starts_with("/windows/")
+        || (norm.as_bytes().get(1) == Some(&b':') && norm[2..].starts_with("/windows/"));
+    if is_windows_os_dir {
+        return true;
+    }
+
+    NON_GAME_INSTALL_PATH_MARKERS
+        .iter()
+        .any(|marker| norm.contains(marker))
+}
 
 /// Automated workload Focus Mode.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -514,7 +769,8 @@ impl FocusPolicyConfig {
 
 /// Returns `true` when `lower_name` (already lowercased) is a known non-game
 /// application (TaskCat, browser, media player, productivity app, game launcher
-/// shell, OS shell, or screen-recording / voice-comms tool).
+/// shell, OS shell, screen-recording / voice-comms tool, or an executable
+/// located inside a Windows OS / Office / IDE / developer / security directory).
 pub(crate) fn is_non_game_app(lower_name: &str, exe_path: Option<&str>) -> bool {
     OWN_IMAGES.contains(&lower_name)
         || PRODUCTIVITY_EXES.contains(&lower_name)
@@ -523,6 +779,76 @@ pub(crate) fn is_non_game_app(lower_name: &str, exe_path: Option<&str>) -> bool 
         || GAME_LAUNCHER_EXES.contains(&lower_name)
         || SHELL_OR_UTILITY_EXES.contains(&lower_name)
         || is_screen_capture_or_comms(lower_name, exe_path)
+        || is_non_game_install_path(exe_path)
+}
+
+fn is_windows_core_ux_exe(exe_name: &str) -> bool {
+    WINDOWS_CORE_UX_EXES
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(exe_name))
+}
+
+fn is_non_game_workload_parent(lower_name: &str) -> bool {
+    OWN_IMAGES.contains(&lower_name)
+        || PRODUCTIVITY_EXES.contains(&lower_name)
+        || MEDIA_PLAYER_EXES.contains(&lower_name)
+        || NON_GAME_PARENT_HOSTS.contains(&lower_name)
+}
+
+/// Collects `(pid, create_time)` keys of child/descendant helper processes
+/// spawned by known non-game workloads (e.g. `WINWORD.EXE` spawning `ai.exe`,
+/// or `Code.exe` / `devenv.exe` spawning `sh.exe` / `rc.exe` / `ml.exe`).
+pub fn collect_non_game_descendant_keys(procs: &[ProcessInfo]) -> HashSet<Key> {
+    let mut parent_tree: HashMap<u32, i64> = HashMap::new();
+    for p in procs {
+        let lower = p.name.trim().to_ascii_lowercase();
+        if is_non_game_workload_parent(&lower) {
+            parent_tree.insert(p.pid, p.create_time);
+        }
+    }
+    let mut descendants = HashSet::new();
+    if parent_tree.is_empty() {
+        return descendants;
+    }
+    for _ in 0..4 {
+        let mut added = false;
+        for p in procs {
+            let key = (p.pid, p.create_time);
+            if descendants.contains(&key) || p.parent_pid <= 4 {
+                continue;
+            }
+            if let Some(&parent_ct) = parent_tree.get(&p.parent_pid)
+                && parent_ct <= p.create_time
+            {
+                parent_tree.insert(p.pid, p.create_time);
+                descendants.insert(key);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    descendants
+}
+
+fn is_explicit_game_library_or_minecraft_path(lower_name: &str, exe_path: Option<&str>) -> bool {
+    let Some(raw) = exe_path else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    let norm = raw.trim().to_ascii_lowercase().replace('\\', "/");
+    crate::detectable_games::is_minecraft_java_path(lower_name, &norm)
+        || (crate::detectable_games::GAME_LIBRARY_PATH_MARKERS
+            .iter()
+            .any(|m| norm.contains(m))
+            && !lower_name.contains("launcher")
+            && !lower_name.contains("updater")
+            && !lower_name.contains("crash")
+            && !lower_name.contains("unins")
+            && !lower_name.contains("setup"))
 }
 
 /// Classifies the foreground application into one of the 4 Focus Modes.
@@ -551,10 +877,13 @@ pub fn classify_foreground(exe_name: &str, exe_path: Option<&str>, fullscreen: b
         };
     }
 
-    // 4. Game launcher UIs, OS shells, and screen-recording / voice-comms tools stay General
+    // 4. Game launcher UIs, OS shells/overlays (`ShellHost.exe`, `consent.exe`, etc.),
+    //    screen-recording / voice-comms tools, and any executable inside Windows OS,
+    //    Office, IDE, developer SDK, or security directories stay General (never Game!).
     if GAME_LAUNCHER_EXES.iter().any(|l| *l == name)
         || SHELL_OR_UTILITY_EXES.iter().any(|s| *s == name)
         || is_screen_capture_or_comms(&name, exe_path)
+        || is_non_game_install_path(exe_path)
     {
         return FocusMode::General;
     }
@@ -574,7 +903,7 @@ pub fn classify_foreground(exe_name: &str, exe_path: Option<&str>, fullscreen: b
         }
     }
 
-    // 6. Any other full-screen or borderless-fullscreen 3D/desktop app -> Game
+    // 6. Any other non-system full-screen or borderless-fullscreen 3D/desktop app -> Game
     if fullscreen {
         return FocusMode::Game;
     }
@@ -746,6 +1075,8 @@ impl FocusEngine {
         self.calmed_background.retain(|k, _| live.contains(k));
         self.latched_games.retain(|k, _| live.contains(k));
 
+        let non_game_children = collect_non_game_descendant_keys(procs);
+
         // Discover every currently open game process in the interactive user session
         // (windowed, borderless, or fullscreen via Discord's detectable games catalog,
         // game library paths, or previously latched fullscreen games).
@@ -756,6 +1087,7 @@ impl FocusEngine {
                 continue;
             }
             let key = (p.pid, p.create_time);
+            let lower_name = p.name.trim().to_ascii_lowercase();
             let path = input
                 .process_paths
                 .and_then(|m| m.get(&key).map(String::as_str))
@@ -764,6 +1096,20 @@ impl FocusEngine {
                         .then_some(input.foreground_path)
                         .flatten()
                 });
+            if is_non_game_app(&lower_name, path) {
+                self.latched_games.remove(&key);
+                continue;
+            }
+            // Helper/child processes spawned by Office, IDEs, media players, or Windows
+            // service hosts (e.g. `WINWORD.EXE` -> `ai.exe`, `Code.exe` -> `sh.exe`/`rc.exe`)
+            // are part of that parent workload — never standalone games unless their binary
+            // explicitly resides inside a dedicated game library folder.
+            if non_game_children.contains(&key)
+                && !is_explicit_game_library_or_minecraft_path(&lower_name, path)
+            {
+                self.latched_games.remove(&key);
+                continue;
+            }
             if self.latched_games.contains_key(&key)
                 || crate::detectable_games::is_detectable_game(&p.name, path)
             {
@@ -894,10 +1240,19 @@ impl FocusEngine {
             && let Some(fg_p) = procs.iter().find(|p| p.pid == fg_pid && p.session_id != 0)
         {
             let key = (fg_p.pid, fg_p.create_time);
-            self.latched_games
-                .entry(key)
-                .or_insert_with(|| fg_p.name.clone());
-            self.running_game_keys.insert(key);
+            let fg_lower = fg_p.name.trim().to_ascii_lowercase();
+            let fg_path = input
+                .foreground_path
+                .or_else(|| input.process_paths.and_then(|m| m.get(&key).map(String::as_str)));
+            if !is_non_game_app(&fg_lower, fg_path)
+                && (!non_game_children.contains(&key)
+                    || is_explicit_game_library_or_minecraft_path(&fg_lower, fg_path))
+            {
+                self.latched_games
+                    .entry(key)
+                    .or_insert_with(|| fg_p.name.clone());
+                self.running_game_keys.insert(key);
+            }
         }
 
         let effective_open_game: Option<&ProcessInfo> = primary_open_game.or_else(|| {
@@ -1072,6 +1427,7 @@ impl FocusEngine {
                 || p.cpu_percent < min_cpu
                 || protection_reason(p.pid, &p.name).is_some()
                 || OWN_IMAGES.iter().any(|n| n.eq_ignore_ascii_case(&p.name))
+                || is_windows_core_ux_exe(&p.name)
                 || is_screen_capture_or_comms(&p.name, None)
             {
                 continue;
@@ -1450,5 +1806,149 @@ mod tests {
         assert!(engine.check_manual_expiry(10_000 + 3600));
         assert!(engine.config().auto_detect);
         assert_eq!(engine.config().manual_until_unix, None);
+    }
+
+    #[test]
+    fn word_spawning_ai_exe_and_shellhost_overlay_enter_productivity_not_game_and_spare_core_ux() {
+        // Reproduces the exact Windows 11 + Microsoft Office session:
+        // - `ShellHost.exe` (`C:\Windows\System32\shellhost.exe`) running in Session 1 (even if briefly fullscreen)
+        // - `WINWORD.EXE` (PID 15324) open in the foreground
+        // - `ai.exe` (PID 7404, parent_pid = 15324, Office Copilot worker) running in Session 1
+        // - `sh.exe` (Git shell) and `rc.exe` (Windows SDK Resource Compiler) running in Session 1
+        // - `consent.exe` (UAC) and `TextInputHost.exe` active in Session 1 (must NEVER be calmed)
+        // - `noisy-thirdparty-helper.exe` (8.5% CPU) in Session 1 (SHOULD be calmed in Productivity Focus)
+        let mut shell_host = proc(14704, "ShellHost.exe", 3.5);
+        shell_host.create_time = 10;
+
+        let mut word = proc(15324, "WINWORD.EXE", 4.2);
+        word.create_time = 100;
+
+        let mut office_ai = proc(7404, "ai.exe", 12.0);
+        office_ai.parent_pid = 15324;
+        office_ai.create_time = 105;
+
+        let mut git_sh = proc(8532, "sh.exe", 6.0);
+        git_sh.create_time = 110;
+
+        let mut sdk_rc = proc(23860, "rc.exe", 7.0);
+        sdk_rc.create_time = 115;
+
+        let consent = proc(9001, "consent.exe", 9.0);
+        let text_input = proc(9002, "TextInputHost.exe", 6.5);
+        let search_host = proc(9003, "SearchHost.exe", 7.5);
+        let noisy_bg = proc(9500, "noisy-thirdparty-helper.exe", 8.5);
+
+        let procs = [
+            shell_host,
+            word,
+            office_ai,
+            git_sh,
+            sdk_rc,
+            consent,
+            text_input,
+            search_host,
+            noisy_bg,
+        ];
+
+        let paths: HashMap<Key, String> = [
+            (
+                (14704, 10),
+                r"C:\Windows\System32\shellhost.exe".to_string(),
+            ),
+            (
+                (15324, 100),
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE".to_string(),
+            ),
+            (
+                (7404, 105),
+                r"C:\Program Files\Microsoft Office\root\vfs\ProgramFilesCommonX64\Microsoft Shared\Office16\AI\ai.exe".to_string(),
+            ),
+            (
+                (8532, 110),
+                r"C:\Program Files\Git\usr\bin\sh.exe".to_string(),
+            ),
+            (
+                (23860, 115),
+                r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut engine = FocusEngine::new(FocusPolicyConfig::default());
+
+        // Step 1: Even if ShellHost.exe briefly covers the monitor (`fullscreen: true`),
+        // it stays in General focus and is NEVER latched as a game!
+        let shell_fg: HashSet<Key> = [(14704, 10)].into_iter().collect();
+        for _ in 0..3 {
+            let _ = engine.tick(
+                FocusTickInput {
+                    foreground_pid: Some(14704),
+                    foreground_name: Some("ShellHost.exe"),
+                    foreground_path: Some(r"C:\Windows\System32\shellhost.exe"),
+                    foreground_keys: &shell_fg,
+                    fullscreen: true,
+                    capture_exempt_keys: None,
+                    process_paths: Some(&paths),
+                },
+                &procs,
+            );
+        }
+        assert_eq!(engine.active_mode(), FocusMode::General);
+        assert!(engine.running_game_keys().is_empty());
+
+        // Step 2: User focuses Microsoft Word (`WINWORD.EXE`, with child `ai.exe` in foreground tree).
+        // FocusEngine enters Productivity Focus (NOT Game Focus!), boosts WINWORD.EXE (15324),
+        // and never calms `consent.exe`, `TextInputHost.exe`, `SearchHost.exe`, or `ShellHost.exe`.
+        let word_fg: HashSet<Key> = [(15324, 100), (7404, 105)].into_iter().collect();
+        let mut last_decisions = Vec::new();
+        for _ in 0..2 {
+            let (d, _) = engine.tick(
+                FocusTickInput {
+                    foreground_pid: Some(15324),
+                    foreground_name: Some("WINWORD.EXE"),
+                    foreground_path: Some(
+                        r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+                    ),
+                    foreground_keys: &word_fg,
+                    fullscreen: false,
+                    capture_exempt_keys: None,
+                    process_paths: Some(&paths),
+                },
+                &procs,
+            );
+            last_decisions = d;
+        }
+
+        assert_eq!(engine.active_mode(), FocusMode::Productivity);
+        assert_eq!(engine.trigger_app(), Some("WINWORD.EXE"));
+        assert!(engine.running_game_keys().is_empty());
+        assert!(last_decisions.iter().any(|d| matches!(
+            d,
+            Decision::Apply {
+                source: Source::FocusMode,
+                target,
+                action: Action::Priority(PriorityLevel::AboveNormal),
+                ..
+            } if target.pid == 15324
+        )));
+
+        // Core Windows UX & UAC processes were NEVER calmed:
+        for core_ux_pid in [14704, 9001, 9002, 9003] {
+            assert!(
+                !engine
+                    .calmed_background
+                    .keys()
+                    .any(|(pid, _)| *pid == core_ux_pid),
+                "Windows core UX/UAC PID {core_ux_pid} must never be calmed"
+            );
+        }
+        // Unrelated busy third-party background tasks ARE still calmed:
+        assert!(
+            engine
+                .calmed_background
+                .keys()
+                .any(|(pid, _)| *pid == 9500)
+        );
     }
 }

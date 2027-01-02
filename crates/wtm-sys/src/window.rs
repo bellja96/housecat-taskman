@@ -71,6 +71,11 @@ pub fn foreground_fullscreen() -> Option<(u32, bool)> {
         "WorkerW",
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
+        "MultitaskingViewFrame",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "ControlCenterWindow",
+        "ForegroundStaging",
     ]
     .contains(&class.as_str())
     {
